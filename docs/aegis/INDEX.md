@@ -1,0 +1,19 @@
+# Aegis Workspace Index
+
+This index tracks files created under this project's `docs/aegis/` workspace.
+Entries are workspace records, not authoritative runtime decisions.
+
+| Date | Kind | Path | Title |
+| --- | --- | --- | --- |
+| 2026-12-20 | plan | docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md | GridMapHelper — план реализации Rust GUI MVP |
+| 2026-12-20 | work | docs/aegis/work/2026-12-20-rust-mvp-execution/10-intent.md | Исполнение плана Rust GUI MVP GridMapHelper intent |
+| 2026-12-20 | work | docs/aegis/work/2026-12-20-rust-mvp-execution/20-checkpoint.md | Исполнение плана Rust GUI MVP GridMapHelper checkpoint |
+| 2026-12-20 | work | docs/aegis/work/2026-12-20-rust-mvp-execution/90-evidence.md | Исполнение плана Rust GUI MVP GridMapHelper evidence |
+| 2026-12-20 | work | docs/aegis/work/2026-12-20-rust-mvp-execution/99-reflection.md | Исполнение плана Rust GUI MVP GridMapHelper reflection |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/task-intent-draft.json | Исполнение плана Rust GUI MVP GridMapHelper task intent draft |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/baseline-read-set-hint.json | Исполнение плана Rust GUI MVP GridMapHelper baseline read-set hint |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/baseline-usage-draft.json | Исполнение плана Rust GUI MVP GridMapHelper baseline usage draft |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/impact-statement-draft.json | Исполнение плана Rust GUI MVP GridMapHelper impact statement draft |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/todo-checkpoint-draft.json | Исполнение плана Rust GUI MVP GridMapHelper todo checkpoint draft |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/drift-check-draft.json | Исполнение плана Rust GUI MVP GridMapHelper drift check draft |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task0.json | 2026-12-20-rust-mvp-execution evidence task0 |

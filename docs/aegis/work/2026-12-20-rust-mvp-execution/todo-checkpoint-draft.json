@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "taskId": "rust-mvp",
+  "currentTodo": "Task 0 выполнен; baseline-коммит и создание веток/worktrees",
+  "completedTodos": [],
+  "activeSlice": "prep-baseline",
+  "evidenceRefs": [],
+  "blockedOn": null,
+  "nextStep": "Зафиксировать baseline в master, создать пять веток и sibling worktrees, затем выдать Task 1 агенту core-data и AVIF smoke-тест агенту qa.",
+  "updatedAt": "2026-12-20"
+}

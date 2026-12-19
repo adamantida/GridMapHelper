@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "taskId": "rust-mvp",
+  "requiredBaselineRefs": [
+    "docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md",
+    "AGENTS.md",
+    "design/prototype.html"
+  ],
+  "deliveredContextRefs": [],
+  "acknowledgedBeforePlanRefs": [
+    "docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md",
+    "AGENTS.md"
+  ],
+  "citedInPlanRefs": [
+    "docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md",
+    "AGENTS.md",
+    "design/prototype.html"
+  ],
+  "missingRefs": [],
+  "decision": "continue"
+}

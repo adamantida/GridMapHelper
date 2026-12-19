@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "taskId": "rust-mvp",
+  "taskIntentRef": "docs/aegis/work/2026-12-20-rust-mvp-execution/task-intent-draft.json",
+  "baselineRefs": [
+    "docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md",
+    "AGENTS.md",
+    "design/prototype.html"
+  ],
+  "scopeStatus": "not-yet-verified",
+  "compatStatus": "not-yet-verified",
+  "retirementStatus": "not-yet-verified",
+  "newRiskSignals": [
+    "high"
+  ],
+  "decision": "needs-baseline-readback"
+}

@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "affectedLayers": [
+    "model,persistence,assets,geometry,routes,theme,canvas,app,ui,tests"
+  ],
+  "owners": [
+    "lead"
+  ],
+  "invariants": [
+    "Один владелец на понятие; модель и тесты отдельно; .gridmap v1 совместим; только лид запускает cargo и коммитит."
+  ],
+  "compatBoundary": ".gridmap v1 с необязательными полями travelHours/shape/routing/waypoints/zIndex/groupId/groups/attachedTo/attachU/attachV; data URL PNG/JPEG/WebP/GIF/BMP/SVG/AVIF.",
+  "nonGoals": [
+    "Облако, совместная работа, rich-text, вложенные группы, ZIP/.gridmap v2, анимированные GIF/WebP, установщик, автообновление, CI, подпись кода, не-русская локализация."
+  ]
+}
