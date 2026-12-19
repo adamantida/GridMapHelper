@@ -95,13 +95,11 @@ fn find_ftyp_box(data: &[u8]) -> Option<FtypBox> {
             let major_brand: [u8; 4] = payload.get(..4)?.try_into().ok()?;
             // Bytes 4..8 are the minor version; compatible brands follow.
             let compatible_bytes = payload.get(8..)?;
-            if !compatible_bytes.len().is_multiple_of(4) {
+            let (brands, remainder) = compatible_bytes.as_chunks::<4>();
+            if !remainder.is_empty() {
                 return None;
             }
-            let compatible_brands = compatible_bytes
-                .chunks_exact(4)
-                .map(|brand| <[u8; 4]>::try_from(brand).ok())
-                .collect::<Option<Vec<_>>>()?;
+            let compatible_brands = brands.to_vec();
             return Some(FtypBox {
                 offset,
                 major_brand,
@@ -188,7 +186,7 @@ fn ravif_q75_encodes_and_av1oxide_image_decodes_rgba() {
 
     for (index, (source, decoded_pixel)) in pixels
         .iter()
-        .zip(decoded_bytes.chunks_exact(CHANNELS))
+        .zip(decoded_bytes.as_chunks::<CHANNELS>().0.iter())
         .enumerate()
     {
         let source_channels = [source.r, source.g, source.b, source.a];
