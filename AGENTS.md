@@ -105,7 +105,7 @@
 - Rust skeleton only: `cargo check`, `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, and `cargo fmt -- --check` pass.
 - Task 0 verified: Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains. Runtime behavior of the Rust binary is still unverified.
 - HTML prototype is implemented and verified with browser DOM scripts (anchor invariants, paths, notes, save/load, responsive layout, crisp text at zoom, compact ledger statistics, right-click context menus). No automated test suite is committed yet.
-- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`; baseline commit and agent branches/worktrees are being created next.
+- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`: baseline commit `0040491` is on `master`, and the five agent branches/worktrees exist under `..\GridMapHelper-wt\<agent>`; implementation starts with Task 1.
 
 ## Terminology
 | Term | Means |
