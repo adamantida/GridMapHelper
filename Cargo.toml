@@ -2,5 +2,39 @@
 name = "GridMapHelper"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+
+[lib]
+# Snake-case crate name keeps `-D warnings` free of `non_snake_case` in the
+# binary and in QA integration tests; the package and binary stay GridMapHelper.
+name = "gridmap_helper"
+path = "src/lib.rs"
 
 [dependencies]
+# GUI: only the wgpu renderer is enabled (no `glow`), with built-in fonts,
+# accessibility, clipboard and link-opening support kept from the defaults.
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "links"] }
+egui = "0.38.1"
+
+# Serialization (.gridmap v1)
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+# Images and AVIF
+base64 = "0.23.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+resvg = "0.51.0"
+# `asm` (default) needs NASM; `threading` keeps ravif multi-threaded in pure Rust.
+ravif = { version = "0.13.0", default-features = false, features = ["threading"] }
+# 0.2.x requires rustc >= 1.100.1; the toolchain here is rustc 1.100.0.
+av1oxide-image = "=0.1.1"
+
+# Desktop and infrastructure
+rfd = "0.18.0"
+thiserror = "2.0.21"
+chrono = "0.4.46"
+uuid = { version = "1.29.3", features = ["v4"] }
+sha2 = "0.11.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
