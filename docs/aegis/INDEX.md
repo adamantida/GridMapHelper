@@ -17,3 +17,5 @@ Entries are workspace records, not authoritative runtime decisions.
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/todo-checkpoint-draft.json | Исполнение плана Rust GUI MVP GridMapHelper todo checkpoint draft |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/drift-check-draft.json | Исполнение плана Rust GUI MVP GridMapHelper drift check draft |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task0.json | 2026-12-20-rust-mvp-execution evidence task0 |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/resume-state-hint.json | 2026-12-20-rust-mvp-execution resume state hint |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task1-bootstrap.json | 2026-12-20-rust-mvp-execution evidence task1-bootstrap |

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "artifactKey": "task1-bootstrap-checks",
+  "type": "command",
+  "source": "lead in worktree core-data: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo test; cargo build; manual window launch",
+  "summary": "Task 1 checks exit 0: fmt, clippy all-targets -D warnings, test avif_smoke 1 passed, build; window GridMapHelper launched, title present and responding. Cargo unused-dependency warnings remain for future tasks.",
+  "verifier": "lead",
+  "sliceId": "task1-bootstrap",
+  "evidenceStatus": "evidence-finalized",
+  "updatedAt": "2026-12-20"
+}

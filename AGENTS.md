@@ -14,7 +14,7 @@
 | Check | `cargo check` | <1s |
 | Build | `cargo build` | <1s |
 | Test | `cargo test` | <1s |
-| Lint | `cargo clippy -- -D warnings` | <1s |
+| Lint | `cargo clippy --all-targets -- -D warnings` | <1s |
 | Format check | `cargo fmt -- --check` | <1s |
 | Prototype | open `design/prototype.html` in a browser | no build |
 
@@ -38,8 +38,9 @@
 - Read-only Codegraph queries are allowed to all agents. Do not run `codegraph init`, `codegraph index`, or `codegraph uninit` without user approval; index maintenance is the lead's responsibility.
 
 ## File Map
-- `Cargo.toml`, `Cargo.lock` — Rust package `GridMapHelper`, edition 2024, no dependencies yet.
-- `src/main.rs` — placeholder binary (`Hello, world!`); no GUI or canvas code yet.
+- `Cargo.toml`, `Cargo.lock` — Rust package `GridMapHelper` (lib crate `gridmap_helper`), edition 2024, `rust-version = "1.100"`; eframe/egui 0.38.1 with `wgpu` (no `glow`) and the dependencies from plan §4. `ravif` uses `default-features = false, features = ["threading"]`; `av1oxide-image = "=0.1.1"` because 0.2.x requires rustc ≥ 1.100.1.
+- `src/lib.rs`, `src/main.rs`, `src/app/mod.rs` — Task 1 bootstrap: library declares nine top-level modules; binary calls `gridmap_helper::app::run()`; minimal dark `GridMapApp` 1440×900 (min 1100×700). In eframe 0.38.1 `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame)`, not `update`.
+- `tests/avif_smoke.rs` — QA smoke test for `ravif` q75 → `av1oxide-image` roundtrip.
 - `design/prototype.html` — self-contained interactive HTML prototype of the D&D game-master atlas: framed locations, fixed image anchors, labeled arrows with travel time, notes, save/load. No build step, no external assets.
 - `design/AGENTS.md` — prototype-specific rules and data contracts.
 - `docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md` — approved implementation plan: architecture, `.gridmap` v1 extensions, tasks, ownership matrix, branches, QA process.
@@ -47,7 +48,7 @@
 
 ## Golden Samples / Patterns to Follow
 - `design/prototype.html` — single-file, zero-dependency HTML/CSS/JS. Keep the prototype self-contained and offline.
-- No production Rust patterns exist yet; do not invent architecture documents before implementation starts.
+- `src/app/mod.rs` — minimal eframe 0.38.1 bootstrap pattern (dark theme, `App::ui`, `run_native`). Domain modules are still stubs until Tasks 2–12; follow plan §5 for their contracts.
 
 ## Team Workflow & Branches
 - **Lead (coordinator):** does not write Rust code. Owns the plan, `AGENTS.md`, git baseline/branches/worktrees, commits, merges, all `cargo`/build/check/test/lint/format commands, manual acceptance, and final reporting. **Only the lead commits.**
@@ -102,10 +103,10 @@
 - Let agents edit files outside their ownership matrix, edit tests (developers) or production code (QA), or ignore open QA findings.
 
 ## Codebase State
-- Rust skeleton only: `cargo check`, `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, and `cargo fmt -- --check` pass.
+- Task 1 merged into `master`: bootstrap and dependencies compile; `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build`, and `cargo test` pass; `tests/avif_smoke.rs` passes (1 test); the bootstrap window launches and responds. Cargo still warns about dependencies reserved for later tasks.
 - Task 0 verified: Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains. Runtime behavior of the Rust binary is still unverified.
 - HTML prototype is implemented and verified with browser DOM scripts (anchor invariants, paths, notes, save/load, responsive layout, crisp text at zoom, compact ledger statistics, right-click context menus). No automated test suite is committed yet.
-- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`: baseline commit `0040491` is on `master`, and the five agent branches/worktrees exist under `..\GridMapHelper-wt\<agent>`; implementation starts with Task 1.
+- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`: baseline `0040491`, Task 1 merged into `master`; Task 2 (domain model and QA tests) is next.
 
 ## Terminology
 | Term | Means |
