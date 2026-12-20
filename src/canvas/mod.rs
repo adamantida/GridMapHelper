@@ -4,11 +4,14 @@
 //! LRU-кэш текстур ([`texture_cache`]) и рендерер полотна ([`render`]).
 //! Task 10: ввод и инструменты ([`input`]), inline-редактирование ([`inline_edit`]),
 //! контекстные меню ([`context_menu`]) и плавающая панель инструментов
-//! ([`tool_rail`]). Публичный API всех модулей реэкспортируется здесь.
+//! ([`tool_rail`]); общая раскладка текста ([`layout`]) и модалка подтверждения
+//! удаления ([`confirm`]). Публичный API всех модулей реэкспортируется здесь.
 
+pub mod confirm;
 pub mod context_menu;
 pub mod inline_edit;
 pub mod input;
+pub mod layout;
 pub mod render;
 pub mod text;
 pub mod texture_cache;

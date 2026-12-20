@@ -57,6 +57,8 @@ pub const CONTEXT_MENU_EDGE_MARGIN: f32 = 8.0;
 pub const CONTEXT_MENU_RADIUS: u8 = 11;
 /// Радиус скругления пункта (`border-radius: 7px`).
 pub const CONTEXT_ITEM_RADIUS: f32 = 7.0;
+/// Высота строки-индикатора скрытых пунктов («▲ Скрыто выше: N»).
+pub const CONTEXT_SCROLL_INDICATOR_HEIGHT: f32 = 21.0;
 
 // ----------------------------------------------------------------------
 // Чистая модель
@@ -309,6 +311,128 @@ impl ContextMenuModel {
     }
 }
 
+/// Видимое окно пунктов меню при ограничении высоты размерами окна приложения.
+///
+/// Если полная высота меню не помещается в `max_height`, показывается окно
+/// пунктов `start..end`; скрытые пункты доступны клавиатурой (подсветка
+/// автоматически прокручивает окно) и мышью через строки-индикаторы
+/// «▲ Скрыто выше» / «▼ Скрыто ниже».
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MenuWindow {
+    /// Индекс первого видимого пункта в `items`.
+    pub start: usize,
+    /// Индекс за последним видимым пунктом.
+    pub end: usize,
+    /// Сколько пунктов скрыто выше окна.
+    pub hidden_above: usize,
+    /// Сколько пунктов скрыто ниже окна.
+    pub hidden_below: usize,
+    /// Суммарная высота видимых пунктов.
+    pub items_height: f32,
+    /// Суммарная высота строк-индикаторов (0, 21 или 42).
+    pub indicators_height: f32,
+}
+
+impl MenuWindow {
+    /// Полная высота меню с учётом шапки, отступов и индикаторов прокрутки.
+    #[must_use]
+    pub fn height(&self) -> f32 {
+        CONTEXT_MENU_PADDING * 2.0
+            + CONTEXT_HEADER_HEIGHT
+            + self.items_height
+            + self.indicators_height
+    }
+}
+
+fn window_end(items: &[ContextMenuItem], start: usize, budget: f32) -> usize {
+    let mut used = 0.0;
+    let mut end = start;
+    while end < items.len() {
+        let height = item_height(items[end].kind);
+        if end > start && used + height > budget {
+            break;
+        }
+        used += height;
+        end += 1;
+    }
+    end.max((start + 1).min(items.len()))
+}
+
+/// Вычисляет видимое окно пунктов меню для ограничения высоты `max_height`.
+///
+/// Если все пункты помещаются, возвращает полное окно `0..items.len()` без
+/// индикаторов. Иначе окно следует за `highlighted` (подсветка всегда видима) и
+/// `scroll_top`; при отсутствии подсветки начинается с `scroll_top`.
+#[must_use]
+pub fn menu_window(
+    items: &[ContextMenuItem],
+    highlighted: Option<usize>,
+    scroll_top: usize,
+    max_height: f32,
+) -> MenuWindow {
+    let len = items.len();
+    let total: f32 = items.iter().map(|item| item_height(item.kind)).sum();
+    let base_budget = (max_height - CONTEXT_MENU_PADDING * 2.0 - CONTEXT_HEADER_HEIGHT).max(0.0);
+    if len == 0 || total <= base_budget {
+        return MenuWindow {
+            start: 0,
+            end: len,
+            hidden_above: 0,
+            hidden_below: 0,
+            items_height: total,
+            indicators_height: 0.0,
+        };
+    }
+    let budget = (base_budget - 2.0 * CONTEXT_SCROLL_INDICATOR_HEIGHT).max(CONTEXT_ITEM_HEIGHT);
+    let mut start = scroll_top.min(len - 1);
+    if let Some(highlight) = highlighted {
+        let highlight = highlight.min(len - 1);
+        if highlight < start {
+            start = highlight;
+        }
+        loop {
+            let end = window_end(items, start, budget);
+            if highlight < end || start >= highlight {
+                break;
+            }
+            start += 1;
+        }
+    }
+    let end = window_end(items, start, budget);
+    let items_height: f32 = items[start..end]
+        .iter()
+        .map(|item| item_height(item.kind))
+        .sum();
+    let hidden_above = start;
+    let hidden_below = len.saturating_sub(end);
+    let mut indicators_height = 0.0;
+    if hidden_above > 0 {
+        indicators_height += CONTEXT_SCROLL_INDICATOR_HEIGHT;
+    }
+    if hidden_below > 0 {
+        indicators_height += CONTEXT_SCROLL_INDICATOR_HEIGHT;
+    }
+    MenuWindow {
+        start,
+        end,
+        hidden_above,
+        hidden_below,
+        items_height,
+        indicators_height,
+    }
+}
+
+/// Первый доступный для активации пункт в диапазоне `start..end`.
+#[must_use]
+pub fn first_actionable_in_range(
+    items: &[ContextMenuItem],
+    start: usize,
+    end: usize,
+) -> Option<usize> {
+    let end = end.min(items.len());
+    (start.min(end)..end).find(|&index| items[index].is_actionable())
+}
+
 /// Открытое контекстное меню: модель, позиция открытия и подсветка.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenuState {
@@ -324,6 +448,8 @@ pub struct ContextMenuState {
     pub screen_pos: Pos2,
     /// Индекс подсвеченного пункта в `items` (всегда указывает на доступный пункт).
     pub highlighted: Option<usize>,
+    /// Индекс первого видимого пункта при прокрутке длинного меню.
+    pub scroll_top: usize,
     /// Экранный прямоугольник меню после отрисовки.
     pub rect: Option<Rect>,
     /// Границы окна, в которых ограничивается меню.
@@ -344,6 +470,7 @@ impl ContextMenuState {
             items: model.items,
             screen_pos,
             highlighted,
+            scroll_top: 0,
             rect: None,
             bounds: None,
             fresh: true,
@@ -1381,6 +1508,32 @@ fn draw_item(ui: &mut Ui, width: f32, item: &ContextMenuItem, highlighted: bool)
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollDirection {
+    Up,
+    Down,
+}
+
+fn draw_scroll_indicator(ui: &mut Ui, width: f32, label: &str) -> bool {
+    let p = &ATLAS_MASTER;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, CONTEXT_SCROLL_INDICATOR_HEIGHT), Sense::click());
+    let hovered = response.hovered();
+    let clicked = response.clicked_by(egui::PointerButton::Primary);
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CONTEXT_ITEM_RADIUS, with_alpha(Color32::WHITE, 14));
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontRole::SansBold.font_id(9.5),
+        if hovered { p.text } else { p.muted },
+    );
+    clicked
+}
+
 /// Показывает открытое контекстное меню (`state.context_menu`) поверх полотна.
 ///
 /// Обрабатывает только указатель: клик по пункту выполняет команду и закрывает
@@ -1430,11 +1583,15 @@ pub fn show_context_menu(
     }
     let pointer_moved =
         ctx.input(|input| input.pointer.delta() != Vec2::ZERO || input.pointer.any_pressed());
-    let height = context_menu_height(&menu.items);
+    let max_height = (bounds.height() - 2.0 * CONTEXT_MENU_EDGE_MARGIN)
+        .max(CONTEXT_MENU_PADDING * 2.0 + CONTEXT_HEADER_HEIGHT + CONTEXT_ITEM_HEIGHT);
+    let window = menu_window(&menu.items, menu.highlighted, menu.scroll_top, max_height);
+    let height = window.height();
     let pos = clamp_menu_pos(menu.screen_pos, vec2(CONTEXT_MENU_WIDTH, height), bounds);
     let content_width = CONTEXT_MENU_WIDTH - CONTEXT_MENU_PADDING * 2.0;
     let mut clicked: Option<ContextCommand> = None;
     let mut hovered_actionable: Option<usize> = None;
+    let mut scroll_click: Option<ScrollDirection> = None;
     let area = egui::Area::new(Id::unique("gridmap_context_menu"))
         .order(Order::Foreground)
         .fixed_pos(pos)
@@ -1482,7 +1639,14 @@ pub fn show_context_menu(
                 ],
                 Stroke::new(1.0, p.line),
             );
-            for (index, item) in menu.items.iter().enumerate() {
+            if window.hidden_above > 0 {
+                let label = format!("▲ Скрыто выше: {}", window.hidden_above);
+                if draw_scroll_indicator(ui, content_width, &label) {
+                    scroll_click = Some(ScrollDirection::Up);
+                }
+            }
+            for index in window.start..window.end {
+                let item = &menu.items[index];
                 match item.kind {
                     ContextMenuItemKind::Section => draw_section(ui, content_width, &item.label),
                     ContextMenuItemKind::Separator => draw_separator(ui, content_width),
@@ -1499,15 +1663,38 @@ pub fn show_context_menu(
                     }
                 }
             }
+            if window.hidden_below > 0 {
+                let label = format!("▼ Скрыто ниже: {}", window.hidden_below);
+                if draw_scroll_indicator(ui, content_width, &label) {
+                    scroll_click = Some(ScrollDirection::Down);
+                }
+            }
         });
     });
     let rect = inner.response.rect;
     if let Some(open) = &mut state.context_menu {
         open.rect = Some(rect);
+        open.scroll_top = window.start;
     }
     if let Some(command) = clicked {
         state.context_menu = None;
         outcome.merge(apply_context_command(tab, state, viewport, command));
+        outcome.repaint = true;
+        return outcome;
+    }
+    if let Some(direction) = scroll_click {
+        if let Some(open) = &mut state.context_menu {
+            let page = window.end.saturating_sub(window.start).max(1);
+            let last_index = menu.items.len().saturating_sub(1);
+            let new_start = match direction {
+                ScrollDirection::Up => window.start.saturating_sub(page),
+                ScrollDirection::Down => (window.start + page).min(last_index),
+            };
+            let target_window = menu_window(&menu.items, None, new_start, max_height);
+            open.scroll_top = target_window.start;
+            open.highlighted =
+                first_actionable_in_range(&menu.items, target_window.start, target_window.end);
+        }
         outcome.repaint = true;
         return outcome;
     }
