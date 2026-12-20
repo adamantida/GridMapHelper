@@ -4184,10 +4184,10 @@ mod task11_app_tests {
     use crate::persistence::{read_project_file, write_project_file};
     use crate::routes::{RouteGraph, alternative_routes};
     use crate::ui::{
-        ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
-        RouteTab, SaveDialogAction, SaveDialogError, SaveDialogState, SaveMode, SaveTarget,
-        check_target_not_open_elsewhere, plan_save, plan_save_for_tabs, status_text,
-        window_chrome, window_title,
+        ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest, RouteTab,
+        SaveDialogAction, SaveDialogError, SaveDialogState, SaveMode, SaveTarget,
+        check_target_not_open_elsewhere, plan_save, plan_save_for_tabs, status_text, window_chrome,
+        window_title,
     };
 
     fn task11_assert_close(actual: f32, expected: f32) {
@@ -8153,7 +8153,10 @@ mod task11_app_tests {
         );
         assert_eq!(error.message(), expected);
         assert_eq!(error.to_string(), error.message());
-        assert_eq!(check_target_not_open_elsewhere(&target, first, &tabs), Ok(()));
+        assert_eq!(
+            check_target_not_open_elsewhere(&target, first, &tabs),
+            Ok(())
+        );
         let canonical_target = SaveTarget {
             path: shared_dot,
             mode: SaveMode::NewFile,
@@ -8168,7 +8171,10 @@ mod task11_app_tests {
             mode: SaveMode::NewFile,
             name: "fresh.gridmap".to_owned(),
         };
-        assert_eq!(check_target_not_open_elsewhere(&other_target, second, &tabs), Ok(()));
+        assert_eq!(
+            check_target_not_open_elsewhere(&other_target, second, &tabs),
+            Ok(())
+        );
 
         let mut state = SaveDialogState {
             folder: Some(dir.path().to_path_buf()),
@@ -8212,10 +8218,7 @@ mod task11_app_tests {
         std::fs::write(&shared, "original-F-content").expect("existing target must be written");
         let mut app = GridMapApp::new_headless();
         let first_id = app.tabs.active_id().expect("demo tab");
-        app.tabs
-            .get_mut(first_id)
-            .expect("first tab")
-            .current_path = Some(shared.clone());
+        app.tabs.get_mut(first_id).expect("first tab").current_path = Some(shared.clone());
         app.new_tab();
         let second_id = app.tabs.active_id().expect("second tab");
         assert_ne!(second_id, first_id);
@@ -8224,12 +8227,7 @@ mod task11_app_tests {
         assert_eq!(app.save_dialog.other_open_paths, vec![shared.clone()]);
         app.save_dialog.folder = Some(dir.path().to_path_buf());
         app.save_dialog.file_name = "shared".to_owned();
-        let second_project_before = app
-            .tabs
-            .get(second_id)
-            .expect("second tab")
-            .project
-            .clone();
+        let second_project_before = app.tabs.get(second_id).expect("second tab").project.clone();
         let expected = SaveDialogError::PathAlreadyOpen(shared.clone()).message();
 
         // Inline error from clicking «Создать и сохранить» in the dialog.
@@ -8275,7 +8273,11 @@ mod task11_app_tests {
             },
         );
         assert!(app.save_dialog.open);
-        let error = app.save_dialog.error.clone().expect("inline collision error");
+        let error = app
+            .save_dialog
+            .error
+            .clone()
+            .expect("inline collision error");
         assert_eq!(error, expected);
         assert!(!app.save_dialog.overwrite_pending);
         assert_eq!(
@@ -8453,10 +8455,7 @@ mod task11_app_tests {
             app.tabs.get(demo_id).expect("demo tab").route_highlight,
             None
         );
-        assert_eq!(
-            app.tabs.get(new_id).expect("new tab").route_highlight,
-            None
-        );
+        assert_eq!(app.tabs.get(new_id).expect("new tab").route_highlight, None);
     }
 
     #[test]
@@ -8660,7 +8659,11 @@ mod task11_app_tests {
             assert_eq!(tab.history.undo_len(), 1);
         }
         assert!(app.pending_imports.is_empty());
-        assert_eq!(app.active_encoding(), None, "rejected import starts no encode");
+        assert_eq!(
+            app.active_encoding(),
+            None,
+            "rejected import starts no encode"
+        );
         assert_eq!(app.worker_pool.active_jobs(), 0);
         let toast = app.toasts.last().expect("limit toast");
         assert_eq!(toast.kind, ToastKind::Alert);
@@ -8698,7 +8701,10 @@ mod task11_app_tests {
         {
             let tab = app.tabs.get_mut(demo_id).expect("demo tab");
             assert_eq!(tab.history.undo_len(), 1);
-            assert!(begin_inline_edit(tab, InlineTarget::LocationTitle(pass_id.clone())));
+            assert!(begin_inline_edit(
+                tab,
+                InlineTarget::LocationTitle(pass_id.clone())
+            ));
             assert!(update_inline_edit(tab, "Черновик inline"));
             assert_eq!(task11_location(tab, DEMO_PASS_ID).title, "Черновик inline");
             assert!(tab.inline_edit.is_some());
@@ -8737,7 +8743,10 @@ mod task11_app_tests {
         // Redo with a non-empty stack cancels the new inline draft, then redoes.
         {
             let tab = app.tabs.get_mut(demo_id).expect("demo tab");
-            assert!(begin_inline_edit(tab, InlineTarget::LocationTitle(pass_id.clone())));
+            assert!(begin_inline_edit(
+                tab,
+                InlineTarget::LocationTitle(pass_id.clone())
+            ));
             assert!(update_inline_edit(tab, "Черновик для redo"));
             assert_eq!(
                 task11_location(tab, DEMO_PASS_ID).title,
