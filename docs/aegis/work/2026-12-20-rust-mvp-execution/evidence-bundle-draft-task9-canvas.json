@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "artifactKey": "task9-canvas-checks",
+  "type": "command",
+  "source": "lead in canvas-ui: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; CARGO_PROFILE_TEST_DEBUG=0 cargo nextest run",
+  "summary": "Task 9 sign-off after F-01..F-07 closed incl. WorkerPool integration; 262 tests passed, 6.931s; merged master bf1aa75.",
+  "verifier": "lead + qa-canvas-review",
+  "sliceId": "task9-canvas",
+  "evidenceStatus": "evidence-finalized",
+  "updatedAt": "2026-12-20"
+}

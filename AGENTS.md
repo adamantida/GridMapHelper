@@ -109,10 +109,10 @@
 - Let agents edit files outside their ownership matrix, edit tests (developers) or production code (QA), or ignore open QA findings.
 
 ## Codebase State
-- Task 1 and Task 2 are merged into `master`: bootstrap, dependencies and domain model compile; `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build`, and `cargo test` pass; `tests/avif_smoke.rs` passes (1 test) and `src/model/tests.rs` passes (35 tests). The bootstrap window launches and responds. Cargo still warns about dependencies reserved for later tasks.
-- Task 0 verified: Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains. Runtime behavior of the Rust binary is still unverified.
+- Tasks 1–9 are merged into `master`: model, assets/persistence/AVIF pipeline, geometry/routes, app state/actions/history/tabs, theme/fonts/renderer/texture cache. `cargo fmt -- --check` and `cargo clippy --all-targets -- -D warnings` pass; `cargo nextest run` passes 262 tests (with `CARGO_PROFILE_TEST_DEBUG=0` on this machine to keep the MSVC link within memory). `sccache` is wired through `.cargo/config.toml`.
+- Task 0 verified: Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains. Runtime behavior of the final Rust GUI is still unverified (bootstrap window launched earlier).
 - HTML prototype is implemented and verified with browser DOM scripts (anchor invariants, paths, notes, save/load, responsive layout, crisp text at zoom, compact ledger statistics, right-click context menus). No automated test suite is committed yet.
-- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`: baseline `0040491`; Tasks 1–2 merged into `master` with QA sign-off (Task 2 findings F-01/F-02 closed). Next: stage 2 — core-data Tasks 5–6, geometry-routes Tasks 3/4/7, shell-ui Task 8, canvas-ui Task 9, QA integration tests.
+- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`: baseline `0040491`; Tasks 1–9 merged with QA sign-off. Next: Tasks 10–12 (input/context menus/tool rail, window chrome/save dialog/App integration, inspector/calculator/demo/modals) with fresh agents, then Task 13 final QA, manual acceptance and docs.
 
 ## Terminology
 | Term | Means |
