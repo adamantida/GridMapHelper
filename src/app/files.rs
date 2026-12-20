@@ -31,6 +31,10 @@ pub struct PendingImport {
     pub y: f32,
     /// Ширина локации в мировых единицах.
     pub width: f32,
+    /// Ассет создан именно этим импортом (`true`) или уже существовал в хранилище
+    /// до него (`false`, например, на него ссылается снимок Undo). При откате по
+    /// лимиту локаций удаляется только созданный этим импортом ассет.
+    pub created_asset: bool,
 }
 
 /// Итог регистрации файлов для фонового импорта.
@@ -119,6 +123,37 @@ pub fn find_open_tab(tabs: &TabSet, path: &Path) -> Option<TabId> {
                 == Some(canonical.as_path())
         })
         .map(|tab| tab.tab_id)
+}
+
+/// Канонический идентификатор пути для сравнения файлов.
+///
+/// Для существующего файла — `canonicalize`; для ещё не созданного — канонизация
+/// родительской папки (или `.`) плюс имя файла. `None`, если у пути нет имени или
+/// родитель недоступен.
+#[must_use]
+pub fn path_identity(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = std::fs::canonicalize(parent).ok()?;
+    Some(canonical_parent.join(name))
+}
+
+/// Указывают ли два пути на один и тот же файл (с учётом канонизации).
+#[must_use]
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (path_identity(a), path_identity(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// Открывает папку или выделяет файл в системном файловом менеджере.

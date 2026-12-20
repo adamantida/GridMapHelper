@@ -15,8 +15,9 @@ use eframe::egui;
 use egui::{Frame, Margin, Pos2, Rect, vec2};
 
 use crate::assets::{
-    AssetStatus, DecodedImage, JobToken, PipelineEvent, WorkerPool, encode_data_url,
-    insert_image_from_bytes, register_pending_image_from_bytes, sniff_image_media_type,
+    AssetStatus, DecodedImage, JobToken, PipelineEvent, WorkerPool, asset_id_for_bytes,
+    encode_data_url, insert_image_from_bytes, register_pending_image_from_bytes,
+    sniff_image_media_type,
 };
 use crate::canvas::{
     CanvasOverlay, CanvasRenderState, CanvasState, InputOutcome, TextureCache, ZOOM_BUTTON_FACTOR,
@@ -32,10 +33,10 @@ use crate::theme::palette;
 use crate::ui::{
     CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
     InspectorState, RouteDialogState, SaveDialogAction, SaveDialogState, SaveError, SaveMode,
-    TOP_BAR_HEIGHT, add_recent_folder, save_tab_to, show_about_dialog, show_confirm_dialog,
-    show_empty_state, show_error_dialog, show_inspector_panel, show_resize_borders,
-    show_route_calculator, show_save_dialog, show_shortcuts_dialog, show_toasts, show_top_bar,
-    window_chrome, window_title,
+    TOP_BAR_HEIGHT, add_recent_folder, check_target_not_open_elsewhere, save_tab_to,
+    show_about_dialog, show_confirm_dialog, show_empty_state, show_error_dialog,
+    show_inspector_panel, show_resize_borders, show_route_calculator, show_save_dialog,
+    show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome, window_title,
 };
 
 pub mod actions;
@@ -175,6 +176,9 @@ pub struct GridMapApp {
     pub inspector: InspectorState,
     /// Окно калькулятора маршрутов; `None` — закрыто.
     pub route_dialog: Option<RouteDialogState>,
+    /// Состояния калькулятора неактивных вкладок (активная хранится в `route_dialog`):
+    /// переключение вкладок сохраняет выбранный маршрут и его подсветку.
+    pub route_dialogs: HashMap<TabId, RouteDialogState>,
     /// Ожидающее подтверждение закрытия вкладки/окна.
     pub confirm: Option<ConfirmDialog>,
     /// Модальное окно ошибки.
@@ -226,6 +230,7 @@ impl GridMapApp {
             textures: TextureCache::new(),
             inspector: InspectorState::default(),
             route_dialog: None,
+            route_dialogs: HashMap::new(),
             confirm: None,
             error: None,
             save_dialog: SaveDialogState::default(),
@@ -314,12 +319,13 @@ impl GridMapApp {
 
     /// Создаёт новую пустую вкладку «Новый атлас» и делает её активной.
     pub fn new_tab(&mut self) {
+        let from = self.tabs.active_id();
         if let Some(tab) = self.tabs.active_mut() {
             self.inspector.commit_pending(tab);
         }
-        self.tabs.new_tab();
+        let new_id = self.tabs.new_tab();
         self.canvas = CanvasState::new();
-        self.close_route_dialog();
+        self.switch_route_dialog(from, Some(new_id));
     }
 
     /// Переключает активную вкладку, фиксируя черновик инспектора прежней вкладки.
@@ -330,9 +336,10 @@ impl GridMapApp {
         if let Some(current) = self.tabs.active_mut() {
             self.inspector.commit_pending(current);
         }
+        let from = self.tabs.active_id();
         if self.tabs.activate(tab_id) {
             self.canvas = CanvasState::new();
-            self.close_route_dialog();
+            self.switch_route_dialog(from, Some(tab_id));
         }
     }
 
@@ -364,14 +371,20 @@ impl GridMapApp {
         let _ = self.encoding.remove(&tab_id);
         self.pending_imports.retain(|job, _| job.tab_id != tab_id);
         self.inspector.remove_tab(tab_id);
+        let _ = self.route_dialogs.remove(&tab_id);
+        if was_active {
+            // Состояние закрытой активной вкладки больше не нужно; ниже восстановим
+            // сессию калькулятора новой активной вкладки.
+            self.route_dialog = None;
+        }
         if self.tabs.is_empty() {
             // Последняя вкладка закрыта — оставляем пустой «Новый атлас».
             self.tabs.new_tab();
             self.canvas = CanvasState::new();
-            self.close_route_dialog();
+            self.restore_route_dialog_for_active();
         } else if was_active {
             self.canvas = CanvasState::new();
-            self.close_route_dialog();
+            self.restore_route_dialog_for_active();
         }
         self.push_toast(Toast::info("Вкладка закрыта"));
     }
@@ -419,6 +432,7 @@ impl GridMapApp {
         }
         self.encoding.clear();
         self.pending_imports.clear();
+        self.route_dialogs.clear();
         self.textures.clear();
         self.save_dialog.close();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -447,9 +461,10 @@ impl GridMapApp {
                             if let Some(current) = self.tabs.active_mut() {
                                 self.inspector.commit_pending(current);
                             }
+                            let from = self.tabs.active_id();
                             self.tabs.activate(tab_id);
                             self.canvas = CanvasState::new();
-                            self.close_route_dialog();
+                            self.switch_route_dialog(from, Some(tab_id));
                         }
                         self.pending_after_save = Some(ConfirmAction::CloseTab(tab_id));
                         self.open_save_dialog();
@@ -466,12 +481,13 @@ impl GridMapApp {
                     } else {
                         self.tabs.dirty_tabs().first().map(|tab| tab.tab_id)
                     };
+                    let from = self.tabs.active_id();
                     if let Some(tab_id) = target
                         && self.tabs.active_id() != Some(tab_id)
                         && self.tabs.activate(tab_id)
                     {
                         self.canvas = CanvasState::new();
-                        self.close_route_dialog();
+                        self.switch_route_dialog(from, Some(tab_id));
                     }
                     self.pending_after_save = Some(ConfirmAction::CloseWindow { dirty_titles });
                     self.open_save_dialog();
@@ -481,21 +497,74 @@ impl GridMapApp {
         ctx.request_repaint();
     }
 
+    /// Восстанавливает состояние калькулятора для текущей активной вкладки.
+    fn restore_route_dialog_for_active(&mut self) {
+        if !self.ui.route_calculator_open {
+            self.route_dialog = None;
+            return;
+        }
+        let active_id = self.tabs.active_id();
+        self.route_dialog = Some(
+            active_id
+                .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
+                .unwrap_or_default(),
+        );
+    }
+
+    /// Запоминает состояние калькулятора покидаемой вкладки и восстанавливает
+    /// состояние новой активной вкладки. Подсветка маршрута остаётся на вкладке и
+    /// соответствует восстановленному выбору маршрута.
+    fn switch_route_dialog(&mut self, from: Option<TabId>, to: Option<TabId>) {
+        if from == to {
+            return;
+        }
+        if let Some(from_id) = from
+            && let Some(state) = self.route_dialog.take()
+        {
+            let _ = self.route_dialogs.insert(from_id, state);
+        }
+        if let Some(to_id) = to {
+            if self.ui.route_calculator_open {
+                self.route_dialog = Some(self.route_dialogs.remove(&to_id).unwrap_or_default());
+            } else {
+                let _ = self.route_dialogs.remove(&to_id);
+                self.route_dialog = None;
+            }
+        } else {
+            self.route_dialog = None;
+        }
+    }
+
+    /// Полностью закрывает калькулятор: удаляет сессии всех вкладок и снимает
+    /// подсветку маршрута на всех вкладках.
     fn close_route_dialog(&mut self) {
         self.route_dialog = None;
         self.ui.route_calculator_open = false;
+        self.route_dialogs.clear();
+        self.clear_all_route_highlights();
+    }
+
+    fn clear_all_route_highlights(&mut self) {
+        let tab_ids: Vec<TabId> = self.tabs.tabs().iter().map(|tab| tab.tab_id).collect();
+        for tab_id in tab_ids {
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                tab.clear_route_highlight();
+            }
+        }
     }
 
     /// Переключает плавающее окно калькулятора маршрутов.
     pub fn toggle_route_calculator(&mut self) {
         if self.ui.route_calculator_open || self.route_dialog.is_some() {
             self.close_route_dialog();
-            if let Some(tab) = self.tabs.active_mut() {
-                tab.clear_route_highlight();
-            }
         } else {
             self.ui.route_calculator_open = true;
-            self.route_dialog = Some(RouteDialogState::default());
+            let active_id = self.tabs.active_id();
+            self.route_dialog = Some(
+                active_id
+                    .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
+                    .unwrap_or_default(),
+            );
         }
     }
 
@@ -509,8 +578,15 @@ impl GridMapApp {
         } = self;
         if let Some(tab) = tabs.active_mut() {
             let committed = inspector.commit_pending(tab);
+            // Отмена во время inline-редактирования: сначала отменяем черновик
+            // inline (не коммитим его скрыто), затем отменяем предыдущее действие.
+            let cancelled_inline = if tab.inline_edit.is_some() {
+                cancel_inline_edit(tab)
+            } else {
+                false
+            };
             let undone = tab.undo();
-            if committed || undone {
+            if committed || cancelled_inline || undone {
                 *canvas = CanvasState::new();
             }
         }
@@ -526,8 +602,15 @@ impl GridMapApp {
         } = self;
         if let Some(tab) = tabs.active_mut() {
             let committed = inspector.commit_pending(tab);
+            // Повтор во время inline-редактирования: отменяем черновик inline, чтобы
+            // он не закоммитился скрыто при потере фокуса, затем выполняем redo.
+            let cancelled_inline = if tab.inline_edit.is_some() {
+                cancel_inline_edit(tab)
+            } else {
+                false
+            };
             let redone = tab.redo();
-            if committed || redone {
+            if committed || cancelled_inline || redone {
                 *canvas = CanvasState::new();
             }
         }
@@ -547,12 +630,22 @@ impl GridMapApp {
             encoding,
             ..
         } = self;
+        let Some(active_id) = tabs.active_id() else {
+            return;
+        };
+        let other_open_paths: Vec<PathBuf> = tabs
+            .tabs()
+            .iter()
+            .filter(|other| other.tab_id != active_id)
+            .filter_map(|other| other.current_path.clone())
+            .collect();
         let Some(tab) = tabs.active_mut() else {
             return;
         };
         inspector.commit_pending(tab);
         let progress = encoding_status_for(tab, encoding);
         save_dialog.open_for(tab, recent_folders.as_slice(), progress);
+        save_dialog.other_open_paths = other_open_paths;
     }
 
     /// Применяет результат окна сохранения: отмена, успешная запись или inline-ошибка.
@@ -569,6 +662,14 @@ impl GridMapApp {
                 target,
                 title,
             } => {
+                // Файл, уже открытый в другой вкладке, перезаписывать нельзя.
+                if let Err(error) = check_target_not_open_elsewhere(&target, tab_id, &self.tabs)
+                {
+                    self.save_dialog.error = Some(error.message());
+                    self.save_dialog.overwrite_pending = false;
+                    ctx.request_repaint();
+                    return;
+                }
                 let result: Option<Result<(), SaveError>> = {
                     let Self {
                         tabs, inspector, ..
@@ -691,6 +792,7 @@ impl GridMapApp {
                 let title = loaded.project.title.clone();
                 let viewport = loaded.viewport;
                 let fit_rect = self.last_viewport;
+                let from = self.tabs.active_id();
                 let tab_id = self
                     .tabs
                     .open_project(loaded.project, loaded.assets, path.clone());
@@ -703,7 +805,7 @@ impl GridMapApp {
                     }
                 }
                 self.canvas = CanvasState::new();
-                self.close_route_dialog();
+                self.switch_route_dialog(from, Some(tab_id));
                 let label = if title.trim().is_empty() {
                     path.file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -826,6 +928,9 @@ impl GridMapApp {
         let tab = tabs
             .active_mut()
             .ok_or_else(|| "нет открытой вкладки".to_owned())?;
+        // Дедупликация могла вернуть существующий ассет (например, из снимка Undo):
+        // при откате по лимиту локаций удаляем только созданный этим импортом.
+        let preexisting = tab.assets.contains_key(&asset_id_for_bytes(bytes));
         let asset_id = register_pending_image_from_bytes(&mut tab.assets, &data_url, bytes)
             .map_err(|error| format!("не удалось зарегистрировать изображение: {error}"))?;
         let location_width = 340.0_f32;
@@ -857,6 +962,7 @@ impl GridMapApp {
                 x,
                 y,
                 width: location_width,
+                created_asset: !preexisting,
             },
         );
         Ok(job)
@@ -880,6 +986,7 @@ impl GridMapApp {
             1.0
         };
         let import = self.pending_imports.remove(&job);
+        let had_import = import.is_some();
         let mut added = false;
         let mut error_toast: Option<Toast> = None;
         {
@@ -926,7 +1033,7 @@ impl GridMapApp {
                             .locations
                             .iter()
                             .any(|location| &location.image == asset_id);
-                        if !referenced {
+                        if import.created_asset && !referenced {
                             let _ = tab.assets.remove(asset_id);
                         }
                         error_toast = Some(Toast::alert(format!(
@@ -936,7 +1043,7 @@ impl GridMapApp {
                     }
                 }
             }
-            if tab.assets.contains_key(asset_id) {
+            if (!had_import || added) && tab.assets.contains_key(asset_id) {
                 let tab_id = tab.tab_id;
                 if worker_pool
                     .enqueue_encode_asset(tab_id, asset_id, &mut tab.assets)
@@ -987,6 +1094,7 @@ impl GridMapApp {
         let tab = tabs
             .active_mut()
             .ok_or_else(|| "нет открытой вкладки".to_owned())?;
+        let preexisting = tab.assets.contains_key(&asset_id_for_bytes(bytes));
         let asset_id = insert_image_from_bytes(&mut tab.assets, &data_url, bytes)
             .map_err(|error| format!("не удалось декодировать изображение: {error}"))?;
         let (width, height) = match tab.assets.get(&asset_id) {
@@ -1018,7 +1126,8 @@ impl GridMapApp {
         let Some(location_id) =
             add_location(tab, title, asset_id.clone(), x, y, location_width, aspect)
         else {
-            if !tab
+            if !preexisting
+                && !tab
                 .project
                 .locations
                 .iter()
@@ -1226,6 +1335,11 @@ impl GridMapApp {
                     if self.worker_pool.is_current(job.tab_id, job.generation) {
                         let pending = self.pending_imports.remove(job);
                         let title = pending.as_ref().map(|import| import.title.clone());
+                        // Ассет, существовавший до импорта (например, в снимке Undo),
+                        // не удаляем — только помечаем Failed.
+                        let created_asset = pending
+                            .as_ref()
+                            .is_some_and(|import| import.created_asset);
                         let target_asset = asset_id
                             .clone()
                             .or_else(|| pending.as_ref().map(|import| import.asset_id.clone()));
@@ -1240,7 +1354,7 @@ impl GridMapApp {
                             let still_pending = self.pending_imports.values().any(|import| {
                                 import.tab_id == job.tab_id && import.asset_id == asset_id
                             });
-                            if (referenced || still_pending)
+                            if (referenced || still_pending || !created_asset)
                                 && let Some(asset) = tab.assets.get_mut(&asset_id)
                             {
                                 asset.status = AssetStatus::Failed;
@@ -1359,7 +1473,14 @@ impl GridMapApp {
                     encoding,
                     ..
                 } = self;
-                let target = save_dialog.tab_id.and_then(|tab_id| tabs.get_mut(tab_id));
+                let target_id = save_dialog.tab_id;
+                save_dialog.other_open_paths = tabs
+                    .tabs()
+                    .iter()
+                    .filter(|other| Some(other.tab_id) != target_id)
+                    .filter_map(|other| other.current_path.clone())
+                    .collect();
+                let target = target_id.and_then(|tab_id| tabs.get_mut(tab_id));
                 if let Some(tab) = target {
                     match encoding_status_for(tab, encoding) {
                         Some((done, total)) => {
@@ -1512,6 +1633,7 @@ impl eframe::App for GridMapApp {
         self.handle_input_outcome(&ctx, canvas_outcome);
 
         // 5. Калькулятор маршрутов (плавающее окно).
+        let mut route_window_closed = false;
         if self.ui.route_calculator_open {
             let Self {
                 tabs,
@@ -1528,7 +1650,14 @@ impl eframe::App for GridMapApp {
             if closed {
                 *route_dialog = None;
                 ui_state.route_calculator_open = false;
+                route_window_closed = true;
             }
+        }
+        if route_window_closed {
+            // Закрытие окна калькулятора завершает сессии маршрутов на всех вкладках:
+            // сохранённые состояния удаляются, подсветка снимается.
+            self.route_dialogs.clear();
+            self.clear_all_route_highlights();
         }
 
         // 6. Модальные и справочные окна, тосты.
