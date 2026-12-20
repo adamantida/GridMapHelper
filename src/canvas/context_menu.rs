@@ -1399,12 +1399,14 @@ pub fn show_context_menu(
     };
     let p = &ATLAS_MASTER;
     let bounds = ctx.content_rect();
+    // Закрываем меню только по факту события колеса, а не по остаточному
+    // `smooth_scroll_delta`: egui сглаживает прокрутку ещё несколько кадров, и
+    // меню, открытое сразу после прокрутки, иначе закрывалось бы без нового колеса.
     let wheel = ctx.input(|input| {
-        input.smooth_scroll_delta != Vec2::ZERO
-            || input
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::MouseWheel { .. }))
+        input
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::MouseWheel { .. }))
     });
     let focus_lost = ctx.input(|input| {
         input
