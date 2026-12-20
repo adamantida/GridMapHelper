@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "artifactKey": "task5-persistence-checks",
+  "type": "command",
+  "source": "lead in core-data worktree and master: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo test; QA review",
+  "summary": "Task 5 checks passed on core-data and merged master: fmt/clippy clean; 70 lib tests (35 model+20 assets+17 persistence minus filters) + 1 avif_smoke + 7 persistence_roundtrip passed; QA sign-off 0 findings; merged c6ab878.",
+  "verifier": "lead + qa-acceptance",
+  "sliceId": "task5-persistence",
+  "evidenceStatus": "evidence-finalized",
+  "updatedAt": "2026-12-20"
+}

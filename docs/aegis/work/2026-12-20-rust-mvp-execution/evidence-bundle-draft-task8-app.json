@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "artifactKey": "task8-app-checks",
+  "type": "command",
+  "source": "lead in shell-ui: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo nextest run",
+  "summary": "Task 8 sign-off 0 findings after F-01..F-07 closed; 205 tests passed on branch, 3.911s; merged master 8daa9e4.",
+  "verifier": "lead + qa-app-review",
+  "sliceId": "task8-app",
+  "evidenceStatus": "evidence-finalized",
+  "updatedAt": "2026-12-20"
+}

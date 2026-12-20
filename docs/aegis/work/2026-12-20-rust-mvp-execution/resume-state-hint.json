@@ -2,12 +2,9 @@
   "schemaVersion": "aegis.schema.v0",
   "taskId": "rust-mvp",
   "lastCheckpointRef": "docs/aegis/work/2026-12-20-rust-mvp-execution/todo-checkpoint-draft.json",
-  "resumeInstruction": "Сверить git log/status, QA-отчёт Task 2 и evidence; при нуле находок влить feat/core-data --no-ff в master, синхронизировать ветки и запускать этап 2 по плану 12.4.",
+  "resumeInstruction": "Прочитать AGENTS, план 12.4, git log/status; master bf1aa75 + docs; ветки canvas-ui/shell-ui содержат незакоммиченную работу Task 10/12.",
   "knownPartialWork": [
-    "Task 0 MSVC/link",
-    "baseline + worktrees + Codegraph indexes",
-    "Task 1 bootstrap + AVIF smoke",
-    "Task 2 model implementation + 35 QA tests + checks"
+    "Tasks 0–9 + QA sign-off"
   ],
   "mustReadBeforeContinuing": [
     "docs/aegis/work/2026-12-20-rust-mvp-execution/10-intent.md",
@@ -15,6 +12,6 @@
     "docs/aegis/work/2026-12-20-rust-mvp-execution/todo-checkpoint-draft.json"
   ],
   "unsafeToAssume": [
-    "Не считать Task 2 принятым до QA sign-off; core-data warnings unused dependency временные."
+    "Task 10/12 не приняты; GUI-приёмка не проводилась; финальный QA не начат."
   ]
 }

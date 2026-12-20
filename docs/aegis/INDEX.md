@@ -20,3 +20,8 @@ Entries are workspace records, not authoritative runtime decisions.
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/resume-state-hint.json | 2026-12-20-rust-mvp-execution resume state hint |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task1-bootstrap.json | 2026-12-20-rust-mvp-execution evidence task1-bootstrap |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task2-model.json | 2026-12-20-rust-mvp-execution evidence task2-model |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task5-persistence.json | 2026-12-20-rust-mvp-execution evidence task5-persistence |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task3-4-7-geometry.json | 2026-12-20-rust-mvp-execution evidence task3-4-7-geometry |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task6-avif.json | 2026-12-20-rust-mvp-execution evidence task6-avif |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task8-app.json | 2026-12-20-rust-mvp-execution evidence task8-app |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task9-canvas.json | 2026-12-20-rust-mvp-execution evidence task9-canvas |
