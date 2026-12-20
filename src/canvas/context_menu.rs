@@ -880,7 +880,6 @@ fn canvas_menu(project: &Project, world: [f32; 2], selection: &Selection) -> Con
             ContextCommand::CreateNoteAt { world },
         ),
         ContextMenuItem::action("Добавить изображение", ContextCommand::AddImage),
-        ContextMenuItem::separator(),
         ContextMenuItem::action("Вписать весь атлас", ContextCommand::FitAtlas).hint("F"),
         ContextMenuItem::action("Масштаб 100%", ContextCommand::ZoomReset),
     ];
@@ -1374,7 +1373,12 @@ fn draw_item(ui: &mut Ui, width: f32, item: &ContextMenuItem, highlighted: bool)
             p.accent_bright,
         );
     }
-    (response.clicked() && item.enabled, hovered)
+    // Только указатель: клавиатурную активацию (Enter/Space по сфокусированному
+    // пункту) обрабатывает handle_canvas_input, а не отрисовка меню.
+    (
+        response.clicked_by(egui::PointerButton::Primary) && item.enabled,
+        hovered,
+    )
 }
 
 /// Показывает открытое контекстное меню (`state.context_menu`) поверх полотна.
