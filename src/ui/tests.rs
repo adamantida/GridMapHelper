@@ -2380,11 +2380,7 @@ mod task11_ui_tests {
             ("ЩУКА", "schuka"),
             ("ЁЖ", "ezh"),
         ] {
-            assert_eq!(
-                file_slug(input),
-                expected,
-                "transliteration of {input:?}"
-            );
+            assert_eq!(file_slug(input), expected, "transliteration of {input:?}");
         }
     }
 
@@ -2527,7 +2523,9 @@ mod task11_ui_tests {
                 "trailing dot: {input:?}"
             );
         }
-        for name in ["CON", "con", "Con", "PRN", "prn", "AUX", "aux", "NUL", "nul"] {
+        for name in [
+            "CON", "con", "Con", "PRN", "prn", "AUX", "aux", "NUL", "nul",
+        ] {
             assert_eq!(
                 validate_save_name(name),
                 Err(SaveNameError::ReservedName),
@@ -2777,10 +2775,7 @@ mod task11_ui_tests {
 
         state.file_name = "atlas".to_owned();
         state.mode = SaveMode::Current;
-        assert_eq!(
-            plan_save(&state, &tab),
-            Err(SaveDialogError::NoCurrentFile)
-        );
+        assert_eq!(plan_save(&state, &tab), Err(SaveDialogError::NoCurrentFile));
 
         state.mode = SaveMode::NewFile;
         state.folder = Some(missing.clone());
@@ -2833,7 +2828,11 @@ mod task11_ui_tests {
             assert!(!error.message().is_empty());
             assert_eq!(error.to_string(), error.message());
         }
-        assert!(SaveDialogError::EncodingInProgress.message().contains("AVIF"));
+        assert!(
+            SaveDialogError::EncodingInProgress
+                .message()
+                .contains("AVIF")
+        );
         assert_eq!(
             SaveDialogError::from(SaveNameError::Empty),
             SaveDialogError::Name(SaveNameError::Empty)
@@ -2862,7 +2861,10 @@ mod task11_ui_tests {
                 !encoding_in_progress(&tab),
                 "status {status:?} must not block saving"
             );
-            assert!(plan_save(&state, &tab).is_ok(), "status {status:?} must plan");
+            assert!(
+                plan_save(&state, &tab).is_ok(),
+                "status {status:?} must plan"
+            );
         }
         tab.assets.get_mut(&asset_id).expect("demo asset").status = AssetStatus::Encoding;
         assert!(encoding_in_progress(&tab));
@@ -2896,12 +2898,18 @@ mod task11_ui_tests {
             name: "atlas.gridmap".to_owned(),
         };
 
-        assert!(needs_overwrite(&target(existing.clone(), SaveMode::NewFile)));
+        assert!(needs_overwrite(&target(
+            existing.clone(),
+            SaveMode::NewFile
+        )));
         assert!(!needs_overwrite(&target(
             dir.path().join("fresh.gridmap"),
             SaveMode::NewFile
         )));
-        assert!(!needs_overwrite(&target(existing.clone(), SaveMode::Current)));
+        assert!(!needs_overwrite(&target(
+            existing.clone(),
+            SaveMode::Current
+        )));
         assert!(!needs_overwrite(&target(
             dir.path().join("fresh.gridmap"),
             SaveMode::Current
@@ -3003,26 +3011,23 @@ mod task11_ui_tests {
         {
             let tab = tabs.get_mut(first).expect("first tab");
             assert!(set_project_title(tab, "Земли Семи Ветров"));
-            assert_eq!(
-                window_title(&tabs),
-                "Земли Семи Ветров • — GridMapHelper"
-            );
-            tab.mark_saved();
-            assert_eq!(window_title(&tabs), "Земли Семи Ветров — GridMapHelper");
         }
+        assert_eq!(window_title(&tabs), "Земли Семи Ветров • — GridMapHelper");
+        tabs.get_mut(first).expect("first tab").mark_saved();
+        assert_eq!(window_title(&tabs), "Земли Семи Ветров — GridMapHelper");
 
         let second = tabs.new_tab();
         {
             let tab = tabs.get_mut(second).expect("second tab");
             assert!(set_project_title(tab, "Второй атлас"));
             tab.mark_saved();
-            assert!(set_project_title(tab, "Изменённый второй"));
-            assert_eq!(
-                window_title(&tabs),
-                "Изменённый второй • — GridMapHelper"
-            );
-            tab.mark_saved();
         }
+        {
+            let tab = tabs.get_mut(second).expect("second tab");
+            assert!(set_project_title(tab, "Изменённый второй"));
+        }
+        assert_eq!(window_title(&tabs), "Изменённый второй • — GridMapHelper");
+        tabs.get_mut(second).expect("second tab").mark_saved();
         assert!(tabs.activate(first));
         assert_eq!(window_title(&tabs), "Земли Семи Ветров — GridMapHelper");
 
@@ -3121,7 +3126,11 @@ mod task11_ui_tests {
         assert_eq!(tab.save_state(), SaveState::Saved);
         assert!(!tab.dirty());
         assert_eq!(status_text(&tab), "Сохранено");
-        assert_eq!(tab.history.undo_len(), 1, "the title change is one history record");
+        assert_eq!(
+            tab.history.undo_len(),
+            1,
+            "the title change is one history record"
+        );
         assert_eq!(tab.history.redo_len(), 0);
         assert_eq!(tab.camera, camera);
 
@@ -3259,10 +3268,7 @@ mod task11_ui_tests {
             .expect("tempdir must be readable")
             .map(|entry| entry.expect("dir entry").file_name())
             .collect();
-        assert_eq!(
-            entries,
-            vec![std::ffi::OsString::from("occupied.gridmap")]
-        );
+        assert_eq!(entries, vec![std::ffi::OsString::from("occupied.gridmap")]);
     }
 
     #[test]
@@ -3387,9 +3393,8 @@ mod task11_ui_tests {
             Event::PointerMoved(target),
             pointer_button_event(target, true),
         ];
-        let (press_action, _) = run_ui_frame(ctx, press, |ui| {
-            show_save_dialog(ui.ctx(), state, tab)
-        });
+        let (press_action, _) =
+            run_ui_frame(ctx, press, |ui| show_save_dialog(ui.ctx(), state, tab));
         assert_eq!(
             press_action,
             SaveDialogAction::None,
@@ -3398,9 +3403,7 @@ mod task11_ui_tests {
         let mut release = screen_input_size(1440.0, 1400.0);
         release.time = Some(now + 1.05);
         release.events = vec![pointer_button_event(target, false)];
-        let (action, _) = run_ui_frame(ctx, release, |ui| {
-            show_save_dialog(ui.ctx(), state, tab)
-        });
+        let (action, _) = run_ui_frame(ctx, release, |ui| show_save_dialog(ui.ctx(), state, tab));
         action
     }
 
@@ -3486,7 +3489,11 @@ mod task11_ui_tests {
             texts.iter().any(|text| text == ".gridmap"),
             "dialog must paint the extension suffix"
         );
-        let preview = dir.path().join(format!("{slug}.gridmap")).display().to_string();
+        let preview = dir
+            .path()
+            .join(format!("{slug}.gridmap"))
+            .display()
+            .to_string();
         assert!(
             texts.iter().any(|text| text == &preview),
             "dialog must paint the path preview «{preview}»"
@@ -3508,7 +3515,11 @@ mod task11_ui_tests {
             "missing current path line: {current_texts:?}"
         );
         assert!(current_texts.iter().any(|text| text == "Сохранить"));
-        assert!(!current_texts.iter().any(|text| text == "Создать и сохранить"));
+        assert!(
+            !current_texts
+                .iter()
+                .any(|text| text == "Создать и сохранить")
+        );
         assert_eq!(state.mode, SaveMode::Current);
     }
 
@@ -3520,11 +3531,7 @@ mod task11_ui_tests {
         let mut state = SaveDialogState::default();
         state.open_for(&tab, &[dir.path().to_path_buf()], Some((1, 2)));
         state.error = Some("Тестовая ошибка записи".to_owned());
-        tab.assets
-            .values_mut()
-            .next()
-            .expect("demo asset")
-            .status = AssetStatus::Encoding;
+        tab.assets.values_mut().next().expect("demo asset").status = AssetStatus::Encoding;
         let (action, texts) = task11_dialog_frame(&ctx, &mut state, &mut tab);
         assert_eq!(action, SaveDialogAction::None);
         assert!(
@@ -3550,12 +3557,8 @@ mod task11_ui_tests {
                 .any(|text| text.contains("уже существует") && text.contains("atlas.gridmap")),
             "overwrite warning must name the file: {texts:?}"
         );
-        for expected in [
-            "Перезаписать",
-            "Отменить",
-            "Создать и сохранить",
-            "Отмена",
-        ] {
+        for expected in ["Перезаписать", "Отменить", "Создать и сохранить", "Отмена"]
+        {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "overwrite dialog must paint «{expected}», painted: {texts:?}"
@@ -3834,9 +3837,7 @@ mod task11_ui_tests {
             texts.iter().any(|text| text.starts_with("Земли Семи")),
             "chrome must paint the active tab title, painted: {texts:?}"
         );
-        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
-            window_chrome(ui, &tabs, &state)
-        });
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
         assert_eq!(action, ChromeAction::None);
 
         let (action, output) =
@@ -3859,9 +3860,7 @@ mod task11_ui_tests {
                 "top bar must paint «{label}», painted: {texts:?}"
             );
         }
-        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
-            show_top_bar(ui, &tabs, &state)
-        });
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| show_top_bar(ui, &tabs, &state));
         assert_eq!(action, ChromeAction::None);
 
         // Compact toolbar and narrow chrome with a dirty tab, flags and encoding progress.
@@ -3901,9 +3900,7 @@ mod task11_ui_tests {
                 "empty top bar must paint «{label}», painted: {texts:?}"
             );
         }
-        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
-            window_chrome(ui, &empty, &state)
-        });
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &empty, &state));
         assert_eq!(action, ChromeAction::None);
 
         // Resize border areas render headlessly without panicking.
