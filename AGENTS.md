@@ -18,7 +18,7 @@
 | Format check | `cargo fmt -- --check` | <1s |
 | Prototype | open `design/prototype.html` in a browser | no build |
 
-**Toolchain:** Task 0 passed on 2026-12-20 — Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains (`cargo 1.100.0`, `rustc 1.100.0`). Current gates are run by the lead: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run`, `cargo build --release`; actual results live in the lead's report.
+**Toolchain:** Task 0 passed on 2026-12-20 — Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains (`cargo 1.100.0`, `rustc 1.100.0`). Final gates on `master` are run by the lead: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run`, `cargo build --release`; actual results live in the lead's report. Agents may run these commands themselves in their own worktree/branch.
 
 **Test runner:** use `cargo nextest run` instead of `cargo test` for all test runs (`cargo-nextest 0.9.152` is installed). `cargo nextest run --timings` saves Cargo build timings under `target/cargo-timings/` and nextest prints per-test durations; use them to spot heavy tests. `cargo test` is only a fallback if nextest is unavailable; nextest does not run doctests.
 
@@ -36,11 +36,10 @@
 
 ## Code Search (Codegraph — mandatory)
 - **Use Codegraph for every code search in this project — not `grep`/`rg`.** This applies to the lead, all five agents, and QA, in the main checkout and in every worktree.
-- Each checkout has its own local `.codegraph/` index: the main checkout and every agent worktree under `..\GridMapHelper-wt\<agent>`. Query your own checkout via MCP `mcp__codegraph__codegraph_explore` (`projectPath` = your checkout root) or shell `codegraph explore "<symbols or question>" --path <your checkout root>`.
+- Each checkout has its own local `.codegraph/` index: the main checkout and every agent worktree under `..\GridMapHelper-wt\<agent>`. Query your own checkout via MCP `mcp__codegraph__codegraph_explore` (`projectPath` = your checkout root) or shell `codegraph explore "<symbols or question>" --path <your checkout root>`. Read-only queries are allowed to all agents; do not run `codegraph init`, `codegraph index`, or `codegraph uninit` without user approval — index maintenance is the lead's responsibility.
 - Use Codegraph before reading code to find owners, symbols, call chains, and impact. Open files with `read` only to inspect returned locations in context, or files just changed in a worktree that the index has not seen yet.
 - If Codegraph output is large or trimmed, narrow it: `codegraph explore "<literal symbol>" --max-files 1` (or `--max-files 2`), `codegraph query "<symbol>"` to locate definitions, `codegraph node "<symbol>"` for one symbol's source/callers, or `codegraph context "<task>" --no-code` for structure. Then use `read` with the returned path/line range for the full file; do not fall back to `grep`/`rg`.
 - **Do not use `grep`, `rg`, `findstr`, or equivalent text search on source code.** Plain text search is allowed only for non-code files (Markdown, plans, configs) or when Codegraph is unavailable; state the reason when falling back.
-- Read-only Codegraph queries are allowed to all agents. Do not run `codegraph init`, `codegraph index`, or `codegraph uninit` without user approval; index maintenance is the lead's responsibility.
 
 ## File Map
 - `Cargo.toml`, `Cargo.lock` — Rust package `GridMapHelper` (lib crate `gridmap_helper`), edition 2024, `rust-version = "1.100"`; `eframe` 0.38.1 (`default-features = false`, features `wgpu`, `default_fonts`, `accesskit`, `clipboard`, `links`; no `glow`) + `egui` 0.38.1; `serde`/`serde_json`, `base64`, `image` (png/jpeg/webp/gif/bmp), `resvg`, `ravif` (`default-features = false`, features `["threading"]`; the `asm` feature would need NASM), `av1oxide-image = "=0.1.1"` (0.2.x requires rustc ≥ 1.100.1), `rfd`, `thiserror`, `chrono`, `uuid`, `sha2`; dev-dependency `tempfile`; `[profile.dev.package."*"] opt-level = 2` optimizes dependencies in dev/test while the workspace crate stays unoptimized.
@@ -76,13 +75,10 @@
 - Tests live in separate files: sibling `tests.rs` for module suites and `tests/*.rs` for integration (`src/app/tests.rs`, `src/ui/tests.rs`, `src/demo/tests.rs`, `tests/avif_pipeline.rs`, …); all are QA-owned.
 
 ## Team Workflow & Branches
-- **Lead (coordinator):** does not write Rust code. Owns the plan, `AGENTS.md`, git baseline/branches/worktrees, commits, merges, all `cargo`/build/check/test/lint/format commands, manual acceptance, and final reporting. **Only the lead commits.**
-- **Agents (team of 5):** `core-data`, `geometry-routes`, `canvas-ui`, `shell-ui`, `qa`. Each works only in its own branch and sibling worktree: `feat/<name>` or `qa/acceptance`, path `..\GridMapHelper-wt\<name>`. Full ownership matrix and sequence: plan section 12.
-- **Agents must not run `cargo`, `rustc`, `cargo check`, builds, tests, lint/format commands, or any compilation.** They read/write only their owned files; the lead runs checks and reports actual command output.
-- **Agents must not commit or run git branch/merge/rebase operations.** The lead commits verified work in the agent's branch and merges into `master`; agents do not switch branches or work in the main checkout.
+- **Lead (coordinator):** does not write Rust code. Owns the plan, `AGENTS.md`, git baseline/branches/worktrees, commits, merges, final gates on `master`, manual acceptance, and final reporting. **Only the lead commits.**
+- **Agents (team of 5):** `core-data`, `geometry-routes`, `canvas-ui`, `shell-ui`, `qa`. Each works only in its own branch and sibling worktree: `feat/<name>` or `qa/acceptance`, path `..\GridMapHelper-wt\<name>` (full ownership matrix and sequence: plan section 12). Agents build and test themselves: they may run `cargo check`, `cargo build`, `cargo nextest run`, `cargo clippy`, `cargo fmt`, `rustc` and other relevant checks in their own worktree and report the actual results to the lead. They edit only owned files and must not commit or run `git branch`/`merge`/`rebase`/`cherry-pick`; the lead commits verified work in the agent's branch, merges into `master`, and runs the final gates.
 - **File ownership is exclusive:** edit only files assigned by the plan's matrix. All tests (`tests/**`, `src/**/tests.rs`, fixtures) belong to QA; module owners only declare `#[cfg(test)] mod tests;`. Cross-owner changes go through the lead.
-- **Final QA is code QA against the plan, not plan QA.** QA owns tests, reviews implementation/tests for plan compliance and acceptance, and reports findings with severity (`blocker`/`high`/`medium`/`low`), `file:line`, and plan reference. QA does not edit production code.
-- **QA loop:** agent completes → lead reviews diff and runs checks → lead commits on the agent's branch → QA reviews code → owner fixes findings → lead rechecks and commits → QA rechecks. A branch merges only after all findings, including low, are closed (or the user explicitly waives a specific finding). After merging, QA rechecks the combined `master` until zero open findings.
+- **Independent QA:** engaged once, at the end of the full implementation, to review the finished code against the plan. No per-stage QA reviews. QA owns tests, reports findings with severity, `file:line`, and plan reference, and does not edit production code; the final QA process and criteria live in plan section 12.
 
 ## Code Hygiene & Organization
 - **Search before you create.** Before adding a function, type, constant, helper, file, or folder, look for an existing owner via Codegraph. Reuse or extend it; never introduce a second implementation under a new name.
@@ -101,9 +97,8 @@
 - `.gridmap` v1: JSON `ProjectFile` DTO in `persistence/project_file.rs` with prototype field names `nodes`/`roads`/`src`/`w`/`aspect`/`u`/`v`/`kind`/`tone`; optional `travelHours`, `shape` (default `curved`), `routing` (default `over`), `waypoints` (`[]`), `zIndex` (0 for blocks, 5 for paths), `groups`/`groupId`, `attachedTo`/`attachU`/`attachV` with defaults; domain `Project` maps only here; writes an AVIF data URL only for `AssetStatus::Ready` and otherwise falls back to the original data URL; atomic write (temp file + rename); unknown format/version is rejected.
 - Route calculator: graph nodes are locations; each `Path` is a directed edge weighted by `travel_hours`; up to 5 alternative simple routes (Dijkstra + Yen) and a Floyd—Warshall cost matrix; the displayed `duration` label stays separate from `travelHours`.
 - Demo «Земли Семи Ветров» is built in `src/demo.rs` from the three embedded SVGs in `assets/demo/` (no network or external files): 3 locations, 6 anchors, 3 paths with `travel_hours` 72/48/8 and `Curved`/`Flex`/`Angular` shapes, `Over`/`Over`/`Around` routing, 2 notes (one attached), group «Северный путь»; it opens by default at startup.
-- Build/test tooling: `sccache` via `.cargo/config.toml`; `cargo nextest run` is the test runner (doctests are not run by nextest); `[profile.dev.package."*"] opt-level = 2` optimizes dependencies in dev/test; set `CARGO_PROFILE_TEST_DEBUG=0` when the MSVC linker runs out of memory; Task 0 installed VS Community 2022 with the MSVC C++ workload.
 - Shared helpers have one canonical owner: `assets::sniff_image_media_type` (content-based image format detection), `actions::set_project_title` (project title edits with history), `ui::plural_ru` (Russian plural forms for inspector/calculator/canvas counters), `app::files::projects_dir` (default projects folder, re-exported by `ui`); reuse them instead of adding local copies.
-- Approved implementation plan and team process: `docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md`; 5 agents with own branches/worktrees, lead-only builds/checks/commits, final QA of code against the plan until all findings (including low) are closed.
+- Approved implementation plan and team process: `docs/aegis/plans/2026-12-20-gridmaphelper-rust-mvp.md`; 5 agents with own branches/worktrees, agents may build/test in their own worktree, lead-only commits and final gates; independent QA runs once at the end of the full implementation, per plan section 12.
 
 ## Boundaries
 
@@ -112,8 +107,7 @@
 - Search code with Codegraph instead of `grep`/`rg` (see Code Search — mandatory).
 - Store anchors as normalized image coordinates `(u, v)` in `[0, 1]`; moving or resizing an image must keep each anchor at the same place on the image and update attached arrows.
 - Follow Code Hygiene & Organization: reuse existing owners, keep one canonical definition per concept, and keep data types and tests in their own files/modules.
-- Only the lead runs `cargo`/build/check/test/lint/format commands, creates commits, merges branches, and performs manual acceptance.
-- Agents work only in their own branch/worktree and owned files; QA findings, including low, are closed and rechecked before sign-off unless explicitly waived by the user.
+- Only the lead creates commits, merges branches, runs final gates on `master`, and performs manual acceptance; agents may run `cargo`/build/test/lint/format commands in their own branch/worktree and work only in their own branch/worktree and owned files.
 - Verify prototype changes with scripted checks, not screenshots.
 - **Changelog:** no release/PR workflow exists yet; once releases start, record user-visible changes in `CHANGELOG.md` from the release PR.
 
@@ -130,15 +124,14 @@
 - Add external CDN scripts, fonts, or network dependencies to the prototype.
 - Duplicate an existing struct, enum, helper, constant, or rule instead of reusing or extending its owner.
 - Leave dead code, parallel "old/new" implementations, temporary files, or screenshots in the repository.
-- Let a non-lead agent run `cargo`/`rustc`/`cargo check`/build/test commands or make commits/branch operations.
+- Let an agent make commits or run git branch/merge/rebase operations, or run builds/tests outside its own worktree.
 - Let agents edit files outside their ownership matrix, edit tests (developers) or production code (QA), or ignore open QA findings.
 
 ## Codebase State
 - Tasks 0–13 are implemented and merged into `master`: model, assets/persistence/AVIF pipeline, geometry/routes, app state/actions/history/tabs, theme/fonts/renderer/texture cache, input/inline edit/context menus/tool rail, window chrome/top bar/save dialog/App integration, compact inspector/route calculator/demo/modals. All QA findings are closed in code and tests, including Task 11 Q11-01..19 and final findings F-01..F-14 (global `Ctrl+N`/`Ctrl+S`/`Ctrl+O`, background image import through `WorkerPool`, lazy image load/validation without pixel decoding, optimized Around routing, unified layer ordering, `src/app/files.rs`, canonical `assets::sniff_image_media_type`, `actions::set_project_title`, `ui::plural_ru`, removal of `ChromeAction::ResetZoom`, bounded aspect/width validation, full modal isolation for delete confirmation including focused text fields/inspector/calculator, etc.).
-- Checks are run by the lead: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run` (with `CARGO_PROFILE_TEST_DEBUG=0` on this machine when the MSVC link is tight on memory) and `cargo build --release`. Final results on `master`: fmt/clippy clean, `cargo nextest run --no-fail-fast` — 486 tests passed, 0 failed; `cargo build --release` succeeded; release `.exe` launched, showed the window titled «Земли Семи Ветров — GridMapHelper», stayed responsive and closed gracefully. Detailed visual/interactive manual acceptance items of §10 (frameless drag/resize, native dialogs, etc.) are not fully exercised by the lead — headless tests cover their logic, but a human pass on Windows is still recommended. `sccache` is wired through `.cargo/config.toml`; dependencies are built with `opt-level=2` in dev/test.
-- Task 0 verified: Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains.
+- Final gates on `master` are run by the lead: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run` (with `CARGO_PROFILE_TEST_DEBUG=0` on this machine when the MSVC link is tight on memory) and `cargo build --release`. Final results on `master`: fmt/clippy clean, `cargo nextest run --no-fail-fast` — 486 tests passed, 0 failed; `cargo build --release` succeeded; release `.exe` launched, showed the window titled «Земли Семи Ветров — GridMapHelper», stayed responsive and closed gracefully. Detailed visual/interactive manual acceptance items of §10 (frameless drag/resize, native dialogs, etc.) are not fully exercised by the lead — headless tests cover their logic, but a human pass on Windows is still recommended. `sccache` is wired through `.cargo/config.toml`; dependencies are built with `opt-level=2` in dev/test.
 - HTML prototype is implemented and verified with browser DOM scripts (anchor invariants, paths, notes, save/load, responsive layout, crisp text at zoom, compact ledger statistics, right-click context menus). No automated test suite is committed yet.
-- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Baseline `0040491`; Tasks 0–13 are merged into `master`; documentation (`README.md`, this file, the plan) is updated; final fmt/clippy/nextest/release-build gates and a release launch/close smoke check passed. Next: optional human visual/interactive pass over §10 and future post-MVP work. No installer, auto-update, CI or code signing exists yet — MVP.
+- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only commits and final gates; agents may build/test in their worktrees; independent QA only at the end of the full implementation, per plan section 12). Baseline `0040491`; Tasks 0–13 are merged into `master`; documentation (`README.md`, this file, the plan) is updated; final fmt/clippy/nextest/release-build gates and a release launch/close smoke check passed. Next: optional human visual/interactive pass over §10 and future post-MVP work. No installer, auto-update, CI or code signing exists yet — MVP.
 
 ## Terminology
 | Term | Means |
@@ -148,8 +141,8 @@
 | Путь | Directional curved arrow between two anchors; fields: name, duration, kind (`road` / `trail` / `secret`), bend, description. |
 | Заметка | Draggable text card with title, body, and tone (`parchment` / `ink` / `wine`). |
 | Атлас | Saved project: title, nodes, roads, notes, and viewport. |
-| Лид | Coordinator who plans, commits, runs builds/checks, and accepts verified work; does not write Rust code. |
-| QA кода | Independent agent who owns tests and checks implementation against the plan until all findings are closed. |
+| Лид | Coordinator who plans, owns git/commits, runs final gates on `master`, and accepts verified work; does not write Rust code. |
+| QA кода | Independent agent engaged once, at the end of the full implementation, who owns tests and checks the finished code against the plan until all findings are closed. |
 | Ветка агента | `feat/<agent>` or `qa/acceptance` checked out in `..\GridMapHelper-wt\<agent>`; edited by its agent, committed/merged only by the lead. |
 
 ## Scoped AGENTS.md (MUST read when working in these directories)
