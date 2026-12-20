@@ -67,8 +67,14 @@ fn content_hash_matches_known_sha256_vectors() {
 
 #[test]
 fn encode_data_url_formats_media_type_and_base64() {
-    assert_eq!(encode_data_url("image/png", b"abc"), "data:image/png;base64,YWJj");
-    assert_eq!(encode_data_url("image/avif", &[]), "data:image/avif;base64,");
+    assert_eq!(
+        encode_data_url("image/png", b"abc"),
+        "data:image/png;base64,YWJj"
+    );
+    assert_eq!(
+        encode_data_url("image/avif", &[]),
+        "data:image/avif;base64,"
+    );
     assert_eq!(
         encode_data_url("image/svg+xml", b"<svg/>"),
         "data:image/svg+xml;base64,PHN2Zy8+"
@@ -217,9 +223,13 @@ fn decode_image_decodes_jpeg_webp_and_bmp() {
 
     for format in [ImageFormat::Jpeg, ImageFormat::WebP, ImageFormat::Bmp] {
         let bytes = encode_image(&dynamic, format);
-        let decoded = decode_image(&bytes)
-            .unwrap_or_else(|error| panic!("{format:?} must decode: {error}"));
-        assert_eq!((decoded.width, decoded.height), (8, 6), "{format:?} dimensions");
+        let decoded =
+            decode_image(&bytes).unwrap_or_else(|error| panic!("{format:?} must decode: {error}"));
+        assert_eq!(
+            (decoded.width, decoded.height),
+            (8, 6),
+            "{format:?} dimensions"
+        );
         assert_eq!(decoded.rgba.len(), 8 * 6 * 4, "{format:?} RGBA length");
 
         let pixel = rgba_pixel(&decoded, 1, 1);
@@ -274,15 +284,25 @@ fn decode_image_rasterizes_svg_to_unpremultiplied_rgba() {
     assert_eq!(decoded.rgba.len(), 1024 * 768 * 4);
 
     let half_red = rgba_pixel(&decoded, 256, 384);
-    assert!(half_red[0] >= 250, "unpremultiplied red must stay ~255: {half_red:?}");
-    assert!(half_red[1] <= 3 && half_red[2] <= 3, "green/blue must stay zero: {half_red:?}");
+    assert!(
+        half_red[0] >= 250,
+        "unpremultiplied red must stay ~255: {half_red:?}"
+    );
+    assert!(
+        half_red[1] <= 3 && half_red[2] <= 3,
+        "green/blue must stay zero: {half_red:?}"
+    );
     assert!(
         (120..=135).contains(&half_red[3]),
         "half-opacity alpha must be ~128: {half_red:?}"
     );
 
     let transparent = rgba_pixel(&decoded, 768, 384);
-    assert_eq!(transparent, [0, 0, 0, 0], "uncovered SVG area must be transparent");
+    assert_eq!(
+        transparent,
+        [0, 0, 0, 0],
+        "uncovered SVG area must be transparent"
+    );
 }
 
 #[test]
@@ -366,7 +386,10 @@ fn insert_image_from_bytes_deduplicates_by_content_hash() {
     assert_eq!((asset.width, asset.height), (4, 3));
     assert!(asset.thumbnail.is_none());
     assert_eq!(asset.status, AssetStatus::Pending);
-    assert_eq!(find_asset_by_hash(&store, &expected_hash), Some(expected_id.clone()));
+    assert_eq!(
+        find_asset_by_hash(&store, &expected_hash),
+        Some(expected_id.clone())
+    );
     assert_eq!(find_asset_by_hash(&store, "no-such-hash"), None);
 
     // The same bytes under another URL reuse the existing asset unchanged.
@@ -374,15 +397,17 @@ fn insert_image_from_bytes_deduplicates_by_content_hash() {
         .expect("duplicate bytes must deduplicate");
     assert_eq!(again, expected_id);
     assert_eq!(store.len(), 1);
-    let stored = store.get(&expected_id).expect("deduplicated asset must exist");
+    let stored = store
+        .get(&expected_id)
+        .expect("deduplicated asset must exist");
     assert_eq!(stored.original_data_url, url);
 
     // Different bytes produce a different AssetId and a second asset.
     let other_source = RgbaImage::from_pixel(4, 3, image::Rgba([1, 2, 3, 255]));
     let other_png = encode_image(&DynamicImage::ImageRgba8(other_source), ImageFormat::Png);
     let other_url = encode_data_url("image/png", &other_png);
-    let other_id =
-        insert_image_from_bytes(&mut store, &other_url, &other_png).expect("distinct PNG must insert");
+    let other_id = insert_image_from_bytes(&mut store, &other_url, &other_png)
+        .expect("distinct PNG must insert");
     assert_ne!(other_id, expected_id);
     assert_eq!(store.len(), 2);
     assert_eq!(
