@@ -1623,7 +1623,7 @@ impl eframe::App for GridMapApp {
 
         // 3. Инспектор справа.
         let mut inspector_delete: Option<InspectorDeleteRequest> = None;
-        if self.ui.inspector_open {
+        if self.ui.inspector_open && self.canvas.pending_delete.is_none() {
             let Self {
                 tabs, inspector, ..
             } = self;
@@ -1698,7 +1698,7 @@ impl eframe::App for GridMapApp {
 
         // 5. Калькулятор маршрутов (плавающее окно).
         let mut route_window_closed = false;
-        if self.ui.route_calculator_open {
+        if self.ui.route_calculator_open && self.canvas.pending_delete.is_none() {
             let Self {
                 tabs,
                 route_dialog,

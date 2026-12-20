@@ -1545,3 +1545,94 @@ fn f12_pending_delete_blocks_file_actions_and_other_modal_keys_do_not_confirm() 
         "project must stay untouched while a modal is above the delete confirmation"
     );
 }
+
+#[test]
+fn f14_delete_confirmation_ignores_keys_with_focused_text_input_or_hidden_inspector() {
+    use eframe::egui::{self, Event, Key, Modifiers, RawInput};
+    use gridmap_helper::app::{GridMapApp, request_inspector_delete};
+    use gridmap_helper::canvas::show_delete_confirmation;
+    use gridmap_helper::ui::InspectorDeleteRequest;
+
+    let ctx = egui::Context::default();
+    let mut app = GridMapApp::new_headless();
+    let before = app.tabs.active().expect("demo tab").project.clone();
+    {
+        let GridMapApp { tabs, canvas, .. } = &mut app;
+        let tab = tabs.active_mut().expect("demo tab");
+        let _ = request_inspector_delete(
+            tab,
+            canvas,
+            InspectorDeleteRequest::Location(LocationId::from("loc-observatory")),
+        );
+    }
+    assert!(app.canvas.pending_delete.is_some());
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let key_event = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+
+    // Inspector and calculator are not interactive while delete is pending, so
+    // Space/Enter cannot be typed into their fields and confirm the deletion.
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(screen),
+            events: vec![key_event(Key::Space), key_event(Key::Enter)],
+            ..Default::default()
+        },
+        |ui| {
+            let mut frame = eframe::Frame::_new_kittest();
+            eframe::App::ui(&mut app, ui, &mut frame);
+        },
+    );
+    output.textures_delta.clear();
+    assert!(
+        app.canvas.pending_delete.is_some(),
+        "keys must not confirm deletion while inspector/calculator are disabled"
+    );
+    assert_eq!(app.tabs.active().expect("demo tab").project, before);
+
+    // Even if a text field elsewhere has keyboard focus, show_delete_confirmation
+    // must not steal Enter/Space/Esc from it.
+    let mut text = String::new();
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            let response = ui.text_edit_singleline(&mut text);
+            response.request_focus();
+        },
+    );
+    output.textures_delta.clear();
+    let pending_state = {
+        let GridMapApp { tabs, canvas, .. } = &mut app;
+        let tab = tabs.active_mut().expect("demo tab");
+        let mut outcome = None;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events: vec![key_event(Key::Space), key_event(Key::Enter)],
+                ..Default::default()
+            },
+            |ui| {
+                outcome = Some(show_delete_confirmation(ui.ctx(), tab, canvas));
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(
+            outcome,
+            Some(gridmap_helper::canvas::InputOutcome::default())
+        );
+        canvas.pending_delete.is_some()
+    };
+    assert!(
+        pending_state,
+        "focused text input must not confirm deletion"
+    );
+    assert_eq!(app.tabs.active().expect("demo tab").project, before);
+}

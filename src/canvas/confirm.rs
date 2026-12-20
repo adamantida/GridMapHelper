@@ -59,6 +59,11 @@ fn modal_button(ui: &mut egui::Ui, width: f32, label: &str, primary: bool) -> bo
 }
 
 fn key_confirm_or_cancel(ctx: &Context) -> (bool, bool) {
+    if ctx.egui_wants_keyboard_input() {
+        // Фокус в текстовом поле (например, в инспекторе): Enter/Space/Esc
+        // принадлежат полю ввода, а не скрытому подтверждению удаления.
+        return (false, false);
+    }
     ctx.input(|input| {
         let mut escape = false;
         let mut enter = false;
