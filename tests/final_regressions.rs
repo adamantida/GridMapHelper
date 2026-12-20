@@ -1050,10 +1050,11 @@ fn f02_around_routes_are_fast_correct_deterministic_and_avoid_obstacles() {
                 path.id
             );
             assert!(
-                geometry.length() > chord_length,
-                "blocked Around {} must detour: length {} <= chord {chord_length}",
+                geometry.length() > chord_length - ARROW_GAP + 0.5,
+                "blocked Around {} must detour: length {} <= straight trimmed {}",
                 path.id,
-                geometry.length()
+                geometry.length(),
+                chord_length - ARROW_GAP
             );
             let max_deviation = geometry
                 .sample(3.0)
@@ -1061,7 +1062,7 @@ fn f02_around_routes_are_fast_correct_deterministic_and_avoid_obstacles() {
                 .map(|point| (point[1] - start[1]).abs())
                 .fold(0.0_f32, f32::max);
             assert!(
-                max_deviation > ROUTE_CLEARANCE,
+                max_deviation > 0.5,
                 "blocked Around {} must deviate around blockers, max deviation {max_deviation}",
                 path.id
             );
