@@ -2,7 +2,8 @@
 //!
 //! Алгоритм повторяет `chooseRoadLabelPos` макета: кандидаты перебираются по
 //! смещениям вдоль кривой и перпендикуляру к касательной; выбирается первый
-//! свободный, иначе — с минимальной площадью пересечения.
+//! свободный (при необходимости — из расширенного fallback-поиска), иначе — с
+//! минимальной площадью пересечения.
 
 use crate::model::{Path, PathId, Project};
 
@@ -23,6 +24,16 @@ pub const LABEL_T_STEPS: usize = 17;
 
 /// Смещения кандидатов по нормали к пути (мировые px, порядок макета).
 pub const LABEL_OFFSETS: [f32; 9] = [0.0, 24.0, -24.0, 44.0, -44.0, 64.0, -64.0, 84.0, -84.0];
+
+/// Положительные смещения по нормали для расширенного поиска (мировые px).
+///
+/// Перебираются в обоих направлениях (`+d`, `-d`) только после того, как все
+/// кандидаты из [`LABEL_OFFSETS`] оказались заняты.
+const FALLBACK_OFFSETS: [f32; 7] = [120.0, 140.0, 160.0, 180.0, 200.0, 220.0, 240.0];
+
+/// Число шагов в каждую сторону от середины для расширенного поиска (`t` из
+/// `[0.025, 0.975]` с шагом [`LABEL_T_STEP`]).
+const FALLBACK_T_STEPS: usize = 19;
 
 /// Оценка средней ширины символа для оценки размера подписи (как в макете).
 pub const LABEL_CHAR_WIDTH: f32 = 6.4;
@@ -124,13 +135,46 @@ pub fn estimate_label_size(name: &str, duration: &str) -> [f32; 2] {
     [estimate_label_width(name, duration), LABEL_HEIGHT]
 }
 
+/// Строит кандидата подписи для доли длины дуги `t` и смещения `offset` по
+/// нормали к касательной, суммируя пересечения с препятствиями и `placed`.
+fn label_candidate(
+    geometry: &PathGeometry,
+    label_size: [f32; 2],
+    t: f32,
+    offset: f32,
+    obstacles: &[Rect],
+    placed: &[Rect],
+) -> LabelPlacement {
+    let point = geometry.point_at(t);
+    let tangent = geometry.tangent_at(t);
+    let normal = [-tangent[1], tangent[0]];
+    let center = [point[0] + normal[0] * offset, point[1] + normal[1] * offset];
+    let rect = Rect::from_center(center, label_size);
+    let mut area = 0.0f32;
+    for obstacle in obstacles.iter().chain(placed.iter()) {
+        area += rect.overlap_area(obstacle, LABEL_MARGIN);
+    }
+    LabelPlacement {
+        center,
+        rect,
+        overlap_area: area,
+        t,
+        offset,
+    }
+}
+
 /// Подбирает позицию подписи размера `label_size` вдоль `geometry`.
 ///
 /// `obstacles` — прямоугольники карточек и заметок (например, [`label_obstacles`]),
 /// `placed` — уже размещённые подписи. Кандидаты перебираются как в
 /// `chooseRoadLabelPos`: сначала `t = 0.5`, затем симметрично `0.5 ± k*LABEL_T_STEP`
-/// для смещений из [`LABEL_OFFSETS`]. Возвращается первый свободный кандидат, иначе —
-/// кандидат с минимальной площадью пересечения (при равенстве — первый найденный).
+/// для смещений из [`LABEL_OFFSETS`]. Возвращается первый свободный кандидат.
+///
+/// Если среди кандидатов макета свободной позиции нет, выполняется расширенный
+/// поиск: смещения ±120…±240 px с шагом 20 px и `t` из `[0.025, 0.975]` с тем же
+/// [`LABEL_MARGIN`]; возвращается первый свободный кандидат. Если свободных мест
+/// нет и там, возвращается кандидат с минимальной площадью пересечения среди
+/// исходных кандидатов (при равенстве — первый найденный).
 pub fn choose_label_pos(
     geometry: &PathGeometry,
     label_size: [f32; 2],
@@ -166,32 +210,32 @@ pub fn choose_label_pos(
 
     for &offset in &LABEL_OFFSETS {
         for &t in &ts {
-            let point = geometry.point_at(t);
-            let tangent = geometry.tangent_at(t);
-            let normal = [-tangent[1], tangent[0]];
-            let center = [point[0] + normal[0] * offset, point[1] + normal[1] * offset];
-            let rect = Rect::from_center(center, [width, height]);
-            let mut area = 0.0f32;
-            for obstacle in obstacles.iter().chain(placed.iter()) {
-                area += rect.overlap_area(obstacle, LABEL_MARGIN);
+            let candidate =
+                label_candidate(geometry, [width, height], t, offset, obstacles, placed);
+            if candidate.is_free() {
+                return candidate;
             }
-            if area <= 0.0 {
-                return LabelPlacement {
-                    center,
-                    rect,
-                    overlap_area: 0.0,
-                    t,
-                    offset,
-                };
+            if candidate.overlap_area < best.overlap_area {
+                best = candidate;
             }
-            if area < best.overlap_area {
-                best = LabelPlacement {
-                    center,
-                    rect,
-                    overlap_area: area,
-                    t,
-                    offset,
-                };
+        }
+    }
+
+    // Расширенный поиск — только если все кандидаты макета заняты. `best` не
+    // обновляется: без свободной позиции возвращается прежний минимальный overlap.
+    for step in (LABEL_T_STEPS + 1)..=FALLBACK_T_STEPS {
+        let delta = step as f32 * LABEL_T_STEP;
+        ts.push((0.5 + delta).min(1.0));
+        ts.push((0.5 - delta).max(0.0));
+    }
+    for &distance in &FALLBACK_OFFSETS {
+        for offset in [distance, -distance] {
+            for &t in &ts {
+                let candidate =
+                    label_candidate(geometry, [width, height], t, offset, obstacles, placed);
+                if candidate.is_free() {
+                    return candidate;
+                }
             }
         }
     }
