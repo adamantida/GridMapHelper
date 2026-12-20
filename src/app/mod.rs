@@ -25,8 +25,8 @@ use crate::canvas::{
 };
 use crate::demo;
 use crate::geometry::Camera;
-use crate::model::{AssetId, LocationId};
 use crate::model::limits::{MAX_IMAGE_BYTES, MAX_LOCATIONS};
+use crate::model::{AssetId, LocationId};
 use crate::persistence::read_project_file;
 use crate::theme::palette;
 use crate::ui::{
@@ -758,10 +758,7 @@ impl GridMapApp {
                 .with_details(report.errors.join("\n")),
             );
         } else if report.queued > 0 {
-            self.push_toast(Toast::success(format!(
-                "Импорт запущен: {}",
-                report.queued
-            )));
+            self.push_toast(Toast::success(format!("Импорт запущен: {}", report.queued)));
         }
         ctx.request_repaint();
     }
@@ -1253,9 +1250,7 @@ impl GridMapApp {
                                 let _ = tab.assets.remove(&asset_id);
                             }
                         }
-                        let label = title
-                            .map(|title| format!(" «{title}»"))
-                            .unwrap_or_default();
+                        let label = title.map(|title| format!(" «{title}»")).unwrap_or_default();
                         self.push_toast(Toast::alert(format!(
                             "Не удалось декодировать изображение{label}: {error}. Файл не добавлен в атлас."
                         )));
@@ -1364,9 +1359,7 @@ impl GridMapApp {
                     encoding,
                     ..
                 } = self;
-                let target = save_dialog
-                    .tab_id
-                    .and_then(|tab_id| tabs.get_mut(tab_id));
+                let target = save_dialog.tab_id.and_then(|tab_id| tabs.get_mut(tab_id));
                 if let Some(tab) = target {
                     match encoding_status_for(tab, encoding) {
                         Some((done, total)) => {

@@ -43,12 +43,7 @@ pub use window_chrome::{
 ///
 /// `one` — для 1, 21, 31…; `few` — для 2–4, 22–24…; `many` — для 0, 5–20, 25–30…
 /// (с учётом исключения 11–14).
-pub fn plural_ru(
-    n: u64,
-    one: &'static str,
-    few: &'static str,
-    many: &'static str,
-) -> &'static str {
+pub fn plural_ru(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
     let mod100 = n % 100;
     let mod10 = n % 10;
     if (11..=14).contains(&mod100) {
