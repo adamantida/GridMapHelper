@@ -1,0 +1,3238 @@
+//! Компактный правый инспектор: обзор с ledger-статистикой, свойства локации,
+//! точки, пути, заметки, группы и множественного выделения.
+//!
+//! Инспектор только отображает проект и вызывает команды `app::actions`; вся
+//! бизнес-логика (слои, привязка, группы, формы путей, история) остаётся в `app`.
+//! Состояние свёрнутых секций и незавершённых черновиков полей хранится в
+//! [`InspectorState`] по `TabId`; `App` хранит одно значение и передаёт его в
+//! [`show_inspector`] / [`show_inspector_panel`].
+//!
+//! Текстовые поля инспектора используют локальный черновик: пока поле в фокусе,
+//! проект не меняется; по `Enter`/потере фокуса вызывается одна команда `app`
+//! (одна запись истории на сессию редактирования), по `Esc` черновик отбрасывается.
+//! `AtlasTab::inline_edit` не используется, чтобы не конфликтовать с inline-
+//! редактором полотна.
+
+use std::collections::{HashMap, HashSet};
+
+use egui::{
+    Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Margin, Rect, Response, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+};
+
+use crate::app::{
+    AtlasTab, BlockRef, LayerRef, SelectModifiers, Selection, TabId, Tool, ZOrderCommand,
+    add_waypoint, apply_z_order, attach_note, detach_note, group_blocks, layer_order,
+    remove_from_group, remove_last_waypoint, rename_group, reset_waypoints, resize_location,
+    set_anchor_name, set_group_color, set_location_description, set_location_position,
+    set_location_title, set_note_text, set_note_title, set_note_tone, set_path_bend,
+    set_path_description, set_path_duration, set_path_kind, set_path_name, set_path_routing,
+    set_path_shape, set_path_travel_hours, swap_path_direction, ungroup,
+};
+use crate::geometry::anchor_world_pos_by_id;
+use crate::model::{
+    Anchor, AnchorId, GroupColor, GroupId, Location, LocationId, MAX_WAYPOINTS, NoteId, NoteTone,
+    Path, PathId, PathKind, PathRouting, PathShape, Project,
+};
+use crate::theme::{
+    BUTTON_HEIGHT, FIELD_HEIGHT, FontRole, GROUP_COLORS, InspectorDensity, LEDGER_HEIGHT,
+    group_base, group_bright, note_colors, note_meta, palette, path_colors, with_alpha,
+};
+
+use super::plural_ru;
+
+/// Число пар «число + подпись» в ledger-строке обзора.
+pub const LEDGER_PAIRS: usize = 4;
+
+/// Пара «число + подпись» ledger-строки инспектора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerStat {
+    /// Число объектов.
+    pub value: usize,
+    /// Подпись в нужной форме множественного числа.
+    pub label: &'static str,
+}
+
+/// Статистика обзора в порядке макета: локации, точки, пути, заметки.
+pub fn ledger_stats(project: &Project) -> [LedgerStat; LEDGER_PAIRS] {
+    let anchors: usize = project.locations.iter().map(|l| l.anchors.len()).sum();
+    let make =
+        |value: usize, one: &'static str, few: &'static str, many: &'static str| LedgerStat {
+            value,
+            label: plural_ru(value as u64, one, few, many),
+        };
+    [
+        make(project.locations.len(), "локация", "локации", "локаций"),
+        make(anchors, "точка", "точки", "точек"),
+        make(project.paths.len(), "путь", "пути", "путей"),
+        make(project.notes.len(), "заметка", "заметки", "заметок"),
+    ]
+}
+
+/// Запрос на удаление объекта, инициированный кнопкой инспектора.
+///
+/// Инспектор не удаляет объекты сам: `App` показывает подтверждение (каскады
+/// локации/точки) и затем вызывает соответствующую команду `app::actions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectorDeleteRequest {
+    /// Удалить локацию (каскад: точки, пути; заметки открепляются).
+    Location(LocationId),
+    /// Удалить точку привязки (каскад: связанные пути).
+    Anchor(AnchorId),
+    /// Удалить путь.
+    Path(PathId),
+    /// Удалить заметку.
+    Note(NoteId),
+}
+
+/// Итог кадра инспектора.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InspectorResponse {
+    /// Нажата кнопка удаления; `App` должен обработать запрос с подтверждением.
+    pub delete_request: Option<InspectorDeleteRequest>,
+}
+
+/// Состояние инспектора: свёрнутые секции и черновики полей по вкладкам.
+#[derive(Debug, Default)]
+pub struct InspectorState {
+    tabs: HashMap<TabId, TabUiState>,
+}
+
+#[derive(Debug, Default)]
+struct TabUiState {
+    collapsed: HashSet<&'static str>,
+    draft: Option<FieldDraft>,
+    error: Option<(FieldKey, &'static str)>,
+    bend_draft: Option<(PathId, f32)>,
+    action_error: Option<&'static str>,
+    last_selection: Option<Selection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FieldDraft {
+    key: FieldKey,
+    text: String,
+    selection: Selection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FieldKey {
+    LocationTitle(LocationId),
+    LocationDescription(LocationId),
+    LocationX(LocationId),
+    LocationY(LocationId),
+    LocationWidth(LocationId),
+    AnchorName(AnchorId),
+    PathName(PathId),
+    PathDuration(PathId),
+    PathDescription(PathId),
+    PathTravelHours(PathId),
+    NoteTitle(NoteId),
+    NoteText(NoteId),
+    GroupName(GroupId),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum FieldKind {
+    Single { hint: &'static str },
+    Multiline { hint: &'static str, rows: usize },
+}
+
+/// Рисует содержимое инспектора в текущем `Ui` (обычно внутри `Panel::right`).
+///
+/// Возвращает [`InspectorResponse`] с запросом удаления, если пользователь нажал
+/// кнопку удаления; `App` обязан обработать `delete_request`.
+pub fn show_inspector(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut InspectorState,
+) -> InspectorResponse {
+    let density = InspectorDensity::for_window_width(ui.ctx().content_rect().width());
+    let tab_state = state.tabs.entry(tab.tab_id).or_default();
+    sync_selection(tab, tab_state);
+    let mut response = InspectorResponse::default();
+    ScrollArea::vertical()
+        .id_salt(("gridmap_inspector_scroll", tab.tab_id.get()))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            Frame::new()
+                .inner_margin(Margin::symmetric(density.side_padding as i8, 0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_space(density.top_padding);
+                    render_current(ui, tab, tab_state, density, &mut response);
+                    ui.add_space(density.bottom_padding);
+                });
+        });
+    response
+}
+
+/// Рисует правую панель инспектора целиком (`Panel::right`) с токенами плотности.
+///
+/// Удобная обёртка для `App::ui`: ширина 316 px (294 px на узких окнах), фон
+/// панели из палитры. Если `App` размещает инспектор в собственном layout,
+/// используйте [`show_inspector`] внутри своего `Ui`.
+pub fn show_inspector_panel(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut InspectorState,
+) -> InspectorResponse {
+    let p = palette();
+    let density = InspectorDensity::for_window_width(ui.ctx().content_rect().width());
+    egui::Panel::right("gridmap_inspector_panel")
+        .resizable(false)
+        .exact_size(density.width)
+        .frame(Frame::new().fill(p.panel).inner_margin(Margin::same(0)))
+        .show(ui, |ui| show_inspector(ui, tab, state))
+        .inner
+}
+
+fn sync_selection(tab: &mut AtlasTab, state: &mut TabUiState) {
+    if state.last_selection.as_ref() == Some(&tab.selection) {
+        return;
+    }
+    state.last_selection = Some(tab.selection.clone());
+    state.action_error = None;
+    state.bend_draft = None;
+    state.error = None;
+    if let Some(draft) = state.draft.take() {
+        let _ = apply_field(tab, &draft.key, &draft.text);
+    }
+}
+
+fn render_current(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    response: &mut InspectorResponse,
+) {
+    match tab.selection.clone() {
+        Selection::Location(id) => {
+            if tab.project.locations.iter().any(|l| l.id == id) {
+                render_location(ui, tab, state, density, response, &id);
+            } else {
+                render_overview(ui, tab, state, density);
+            }
+        }
+        Selection::Anchor(id) => {
+            let exists = tab
+                .project
+                .locations
+                .iter()
+                .any(|l| l.anchors.iter().any(|a| a.id == id));
+            if exists {
+                render_anchor(ui, tab, state, density, response, &id);
+            } else {
+                render_overview(ui, tab, state, density);
+            }
+        }
+        Selection::Path(id) => {
+            if tab.project.paths.iter().any(|p| p.id == id) {
+                render_path(ui, tab, state, density, response, &id);
+            } else {
+                render_overview(ui, tab, state, density);
+            }
+        }
+        Selection::Note(id) => {
+            if tab.project.notes.iter().any(|n| n.id == id) {
+                render_note(ui, tab, state, density, response, &id);
+            } else {
+                render_overview(ui, tab, state, density);
+            }
+        }
+        Selection::Group(id) => {
+            if tab.project.groups.iter().any(|g| g.id == id) {
+                render_group(ui, tab, state, density, &id);
+            } else {
+                render_overview(ui, tab, state, density);
+            }
+        }
+        Selection::Multi(blocks) => {
+            if blocks.len() >= 2 {
+                render_multi(ui, tab, state, density);
+            } else {
+                render_overview(ui, tab, state, density);
+            }
+        }
+        Selection::None => render_overview(ui, tab, state, density),
+    }
+}
+
+// ----------------------------------------------------------------------
+// Обзор
+// ----------------------------------------------------------------------
+
+fn render_overview(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+) {
+    let p = palette();
+    let project = &tab.project;
+    let title = display_title(&project.title);
+    let anchors_total: usize = project.locations.iter().map(|l| l.anchors.len()).sum();
+    let sub = format!(
+        "{} · {} · {}",
+        count_label(project.locations.len(), "локация", "локации", "локаций"),
+        count_label(anchors_total, "точка", "точки", "точек"),
+        count_label(project.notes.len(), "заметка", "заметки", "заметок")
+    );
+    let stats = ledger_stats(project);
+
+    let mut path_rows: Vec<(PathId, String, String, PathKind)> = Vec::new();
+    for path in &project.paths {
+        let from = anchor_owner(project, &path.from);
+        let to = anchor_owner(project, &path.to);
+        let route = match (from, to) {
+            (Some((from_loc, _)), Some((to_loc, _))) => format!(
+                "{} → {}",
+                display_title(&from_loc.title),
+                display_title(&to_loc.title)
+            ),
+            _ => "? → ?".to_owned(),
+        };
+        path_rows.push((path.id.clone(), path_label(path), route, path.kind));
+    }
+    let mut location_rows: Vec<(LocationId, String, String, String, Color32)> = Vec::new();
+    for location in &project.locations {
+        let mut sub = count_label(location.anchors.len(), "точка", "точки", "точек");
+        let description = location.description.trim();
+        if !description.is_empty() {
+            sub.push_str(" · ");
+            sub.push_str(description);
+        }
+        let color = location
+            .group_id
+            .as_ref()
+            .and_then(|gid| project.groups.iter().find(|g| &g.id == gid))
+            .map(|group| group_bright(group.color))
+            .unwrap_or(p.accent_bright);
+        location_rows.push((
+            location.id.clone(),
+            first_letter(&location.title),
+            display_title(&location.title),
+            sub,
+            color,
+        ));
+    }
+
+    entity_header(ui, density, "Атлас Мастера", &title, &sub);
+    ledger_widget(ui, &stats);
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "overview.paths",
+        "Пути и подписи",
+        Some(path_rows.len()),
+    ) {
+        ui.push_id("overview.paths", |ui| {
+            if path_rows.is_empty() {
+                empty_list(
+                    ui,
+                    "Путей пока нет. Выберите инструмент «Путь со стрелкой», затем кликните по точке отправления и точке назначения.",
+                );
+            } else {
+                let mut clicked = None;
+                ScrollArea::vertical()
+                    .id_salt("gridmap_inspector_paths")
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let width = ui.available_width();
+                        for (id, title, sub, kind) in &path_rows {
+                            let selected = matches!(&tab.selection, Selection::Path(selected) if selected == id);
+                            let row = entity_row(
+                                ui,
+                                width,
+                                &RowIcon::Path(*kind),
+                                title,
+                                sub,
+                                None,
+                                selected,
+                            );
+                            if row.clicked() {
+                                clicked = Some(id.clone());
+                            }
+                        }
+                    });
+                if let Some(id) = clicked {
+                    tab.click_path(id);
+                }
+            }
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "overview.locations",
+        "Локации",
+        Some(location_rows.len()),
+    ) {
+        ui.push_id("overview.locations", |ui| {
+            if location_rows.is_empty() {
+                empty_list(
+                    ui,
+                    "Локаций пока нет. Добавьте картинку — она появится в рамке с табличкой для названия.",
+                );
+            } else {
+                let mut clicked = None;
+                ScrollArea::vertical()
+                    .id_salt("gridmap_inspector_locations")
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let width = ui.available_width();
+                        for (id, letter, title, sub, color) in &location_rows {
+                            let selected = matches!(&tab.selection, Selection::Location(selected) if selected == id);
+                            let row = entity_row(
+                                ui,
+                                width,
+                                &RowIcon::Location {
+                                    letter: letter.clone(),
+                                    color: *color,
+                                },
+                                title,
+                                sub,
+                                None,
+                                selected,
+                            );
+                            if row.clicked() {
+                                clicked = Some(id.clone());
+                            }
+                        }
+                    });
+                if let Some(id) = clicked {
+                    tab.click_block(BlockRef::Location(id), SelectModifiers::ALT);
+                }
+            }
+        });
+    }
+
+    if section_header(ui, state, density, "overview.hints", "Подсказки", None) {
+        ui.push_id("overview.hints", |ui| {
+            info_card(
+                ui,
+                "Точки привязаны к картинке",
+                "Точка хранит координаты внутри изображения. Двигайте рамку или меняйте её размер — точки и стрелки останутся на своих местах.",
+            );
+            ui.add_space(10.0);
+            shortcut_grid(ui);
+        });
+    }
+}
+
+fn ledger_widget(ui: &mut Ui, stats: &[LedgerStat; LEDGER_PAIRS]) {
+    let p = palette();
+    let width = ui.available_width();
+    ui.add_space(11.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, LEDGER_HEIGHT), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.hline(
+        rect.x_range(),
+        rect.top() + 0.5,
+        Stroke::new(1.0, p.ledger_divider),
+    );
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, p.ledger_divider),
+    );
+    let column_width = rect.width() / LEDGER_PAIRS as f32;
+    let num_font = FontId::new(17.0, FontRole::SerifBold.family());
+    let label_font = FontId::new(9.0, FontRole::SansBold.family());
+    for (index, stat) in stats.iter().enumerate() {
+        let column_left = rect.left() + column_width * index as f32;
+        let column_right = column_left + column_width;
+        if index > 0 {
+            painter.vline(
+                column_left,
+                rect.y_range(),
+                Stroke::new(1.0, p.ledger_divider),
+            );
+        }
+        let text_left = if index == 0 {
+            column_left
+        } else {
+            column_left + 8.0
+        };
+        let text_right = if index == LEDGER_PAIRS - 1 {
+            column_right
+        } else {
+            column_right - 4.0
+        };
+        let num_color = p.ledger_numbers[index];
+        let number = painter.layout_no_wrap(stat.value.to_string(), num_font.clone(), num_color);
+        let number_width = number.size().x;
+        let number_pos = pos2(text_left, rect.center().y - number.size().y * 0.5);
+        painter.galley(number_pos, number, num_color);
+        let label_x = text_left + number_width + 5.0;
+        let label_max = (text_right - label_x).max(8.0);
+        let label = truncate_text(&painter, stat.label, label_font.clone(), label_max);
+        let galley = painter.layout_no_wrap(label, label_font.clone(), p.ledger_label);
+        let label_pos = pos2(label_x, rect.center().y - galley.size().y * 0.5);
+        painter.galley(label_pos, galley, p.ledger_label);
+    }
+}
+
+fn shortcut_grid(ui: &mut Ui) {
+    const ITEMS: [(&str, &str); 6] = [
+        ("V", "Выбор"),
+        ("P", "Точка привязки"),
+        ("R", "Путь со стрелкой"),
+        ("T", "Заметка"),
+        ("Space", "Панорама"),
+        ("Ctrl S", "Сохранить"),
+    ];
+    ui.columns(2, |columns| {
+        for (index, (key, label)) in ITEMS.iter().enumerate() {
+            let column = &mut columns[index % 2];
+            shortcut_item(column, key, label);
+            column.add_space(4.0);
+        }
+    });
+}
+
+fn shortcut_item(ui: &mut Ui, keys: &str, label: &str) {
+    let p = palette();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let font = FontId::new(9.5, FontRole::MonoBold.family());
+        let galley = ui.painter().layout_no_wrap(keys.to_owned(), font, p.text_2);
+        let width = (galley.size().x + 10.0).max(19.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 19.0), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), p.panel_3);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, p.line),
+            StrokeKind::Inside,
+        );
+        ui.painter()
+            .galley(rect.center() - galley.size() * 0.5, galley, p.text_2);
+        ui.add(Label::new(
+            RichText::new(label)
+                .font(FontId::new(10.5, FontRole::Sans.family()))
+                .color(p.muted),
+        ));
+    });
+}
+
+// ----------------------------------------------------------------------
+// Локация
+// ----------------------------------------------------------------------
+
+fn render_location(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    response: &mut InspectorResponse,
+    id: &LocationId,
+) {
+    let Some(location) = tab.project.locations.iter().find(|l| &l.id == id).cloned() else {
+        return;
+    };
+    let index = tab
+        .project
+        .locations
+        .iter()
+        .position(|l| &l.id == id)
+        .map_or(0, |i| i + 1);
+    let path_count = tab
+        .project
+        .paths
+        .iter()
+        .filter(|path| {
+            location
+                .anchors
+                .iter()
+                .any(|a| a.id == path.from || a.id == path.to)
+        })
+        .count();
+    let sub = format!(
+        "{} привязки · {}",
+        count_label(location.anchors.len(), "точка", "точки", "точек"),
+        count_label(path_count, "путь", "пути", "путей")
+    );
+    entity_header(
+        ui,
+        density,
+        &format!("Локация · {index:02}"),
+        &display_title(&location.title),
+        &sub,
+    );
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "location.main",
+        "Название и описание",
+        None,
+    ) {
+        ui.push_id("location.main", |ui| {
+            field_label(ui, "Название на табличке");
+            ui.add_space(4.0);
+            let key = FieldKey::LocationTitle(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                key.clone(),
+                location.title.clone(),
+                FieldKind::Single {
+                    hint: "Например, Старый перевал",
+                },
+            );
+            field_error(ui, state, &key);
+            ui.add_space(8.0);
+            field_label(ui, "Описание локации");
+            ui.add_space(4.0);
+            let key = FieldKey::LocationDescription(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                key.clone(),
+                location.description.clone(),
+                FieldKind::Multiline {
+                    hint: "Что здесь происходит? Кто живёт и чем полезно героям?",
+                    rows: 3,
+                },
+            );
+            field_error(ui, state, &key);
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Название можно править и прямо на табличке под картинкой.",
+            );
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "location.frame",
+        "Рамка на полотне",
+        None,
+    ) {
+        ui.push_id("location.frame", |ui| {
+            let width = ui.available_width();
+            let col = ((width - 8.0) / 2.0).max(60.0);
+            let x_key = FieldKey::LocationX(id.clone());
+            let y_key = FieldKey::LocationY(id.clone());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.vertical(|ui| {
+                    ui.set_width(col);
+                    field_label(ui, "X");
+                    ui.add_space(4.0);
+                    text_field(
+                        ui,
+                        tab,
+                        state,
+                        x_key.clone(),
+                        format_number(location.x),
+                        FieldKind::Single { hint: "0" },
+                    );
+                    field_error(ui, state, &x_key);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(col);
+                    field_label(ui, "Y");
+                    ui.add_space(4.0);
+                    text_field(
+                        ui,
+                        tab,
+                        state,
+                        y_key.clone(),
+                        format_number(location.y),
+                        FieldKind::Single { hint: "0" },
+                    );
+                    field_error(ui, state, &y_key);
+                });
+            });
+            ui.add_space(8.0);
+            let width_key = FieldKey::LocationWidth(id.clone());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.vertical(|ui| {
+                    ui.set_width(col);
+                    field_label(ui, "Ширина");
+                    ui.add_space(4.0);
+                    text_field(
+                        ui,
+                        tab,
+                        state,
+                        width_key.clone(),
+                        format_number(location.width),
+                        FieldKind::Single { hint: "372" },
+                    );
+                    field_error(ui, state, &width_key);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(col);
+                    field_label(ui, "Высота");
+                    ui.add_space(4.0);
+                    let height = if location.aspect > 0.0 {
+                        location.width / location.aspect
+                    } else {
+                        0.0
+                    };
+                    readonly_value(ui, &format_number(height));
+                });
+            });
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Пропорции картинки сохраняются. Рамку можно потянуть за угол на полотне.",
+            );
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "location.anchors",
+        "Точки привязки",
+        Some(location.anchors.len()),
+    ) {
+        ui.push_id("location.anchors", |ui| {
+            if location.anchors.is_empty() {
+                empty_list(
+                    ui,
+                    "У локации пока нет точек. Поставьте первую — например, на вход или причал, — чтобы к ней можно было провести стрелку.",
+                );
+            } else {
+                let mut clicked = None;
+                ScrollArea::vertical()
+                    .id_salt("gridmap_inspector_anchors")
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let width = ui.available_width();
+                        for anchor in &location.anchors {
+                            let degree = tab
+                                .project
+                                .paths
+                                .iter()
+                                .filter(|path| path.from == anchor.id || path.to == anchor.id)
+                                .count();
+                            let sub = format!(
+                                "{}% по X · {}% по Y",
+                                (anchor.u * 100.0).round() as i32,
+                                (anchor.v * 100.0).round() as i32
+                            );
+                            let row = entity_row(
+                                ui,
+                                width,
+                                &RowIcon::Anchor,
+                                &display_title(&anchor.name),
+                                &sub,
+                                (degree > 0).then_some(degree),
+                                false,
+                            );
+                            if row.clicked() {
+                                clicked = Some(anchor.id.clone());
+                            }
+                        }
+                    });
+                if let Some(anchor_id) = clicked {
+                    tab.click_anchor(anchor_id);
+                }
+            }
+            if tab.tool == Tool::Point {
+                ui.add_space(8.0);
+                info_card(
+                    ui,
+                    "Режим точки привязки",
+                    "Кликните по картинке на полотне в нужном месте — точка сразу привяжется к локации.",
+                );
+            }
+            ui.add_space(8.0);
+            if full_button(
+                ui,
+                density,
+                "Добавить точку",
+                InspButton::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                tab.tool = Tool::Point;
+            }
+        });
+    }
+
+    group_section(ui, tab, state, density, &BlockRef::Location(id.clone()));
+
+    if section_header(ui, state, density, "block.layer", "Слой", None) {
+        ui.push_id("block.layer", |ui| {
+            layer_controls(ui, tab);
+        });
+    }
+
+    actions_separator(ui, density);
+    if full_button(ui, density, "Удалить локацию", InspButton::Danger, true).clicked()
+    {
+        response.delete_request = Some(InspectorDeleteRequest::Location(id.clone()));
+    }
+}
+
+// ----------------------------------------------------------------------
+// Точка привязки
+// ----------------------------------------------------------------------
+
+fn render_anchor(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    response: &mut InspectorResponse,
+    id: &AnchorId,
+) {
+    let mut found = None;
+    for location in &tab.project.locations {
+        if let Some(anchor) = location.anchors.iter().find(|a| &a.id == id) {
+            found = Some((location.clone(), anchor.clone()));
+            break;
+        }
+    }
+    let Some((location, anchor)) = found else {
+        return;
+    };
+    let world = anchor_world_pos_by_id(&tab.project, id).unwrap_or([0.0, 0.0]);
+    entity_header(
+        ui,
+        density,
+        "Точка привязки",
+        &display_title(&anchor.name),
+        &format!("На локации «{}»", display_title(&location.title)),
+    );
+
+    if section_header(ui, state, density, "anchor.main", "Название точки", None) {
+        ui.push_id("anchor.main", |ui| {
+            field_label(ui, "Как называется место");
+            ui.add_space(4.0);
+            let key = FieldKey::AnchorName(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                key.clone(),
+                anchor.name.clone(),
+                FieldKind::Single {
+                    hint: "Например, Северные ворота",
+                },
+            );
+            field_error(ui, state, &key);
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "anchor.binding",
+        "Привязка к картинке",
+        None,
+    ) {
+        ui.push_id("anchor.binding", |ui| {
+            let width = ui.available_width();
+            let col = ((width - 6.0) / 2.0).max(60.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                metric_box(
+                    ui,
+                    col,
+                    "X внутри картинки",
+                    &format!("{}%", (anchor.u * 100.0).round() as i32),
+                );
+                metric_box(
+                    ui,
+                    col,
+                    "Y внутри картинки",
+                    &format!("{}%", (anchor.v * 100.0).round() as i32),
+                );
+            });
+            ui.add_space(7.0);
+            ui.add(
+                Label::new(
+                    RichText::new(format!(
+                        "На полотне: X {} · Y {} px",
+                        world[0].round() as i32,
+                        world[1].round() as i32
+                    ))
+                    .font(FontId::new(11.0, FontRole::Mono.family()))
+                    .color(palette().muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(10.0);
+            info_card(
+                ui,
+                "Место на картинке фиксировано",
+                "При перемещении рамки или изменении ширины точка остаётся в той же части изображения. Стрелки перестраиваются автоматически.",
+            );
+        });
+    }
+
+    let attached: Vec<Path> = tab
+        .project
+        .paths
+        .iter()
+        .filter(|path| path.from == anchor.id || path.to == anchor.id)
+        .cloned()
+        .collect();
+    if section_header(
+        ui,
+        state,
+        density,
+        "anchor.paths",
+        "Пути через эту точку",
+        Some(attached.len()),
+    ) {
+        ui.push_id("anchor.paths", |ui| {
+            if attached.is_empty() {
+                empty_list(
+                    ui,
+                    "Стрелок пока нет. Проведите путь от этой точки к другой локации.",
+                );
+            } else {
+                let mut clicked = None;
+                ScrollArea::vertical()
+                    .id_salt("gridmap_inspector_anchor_paths")
+                    .max_height(240.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let width = ui.available_width();
+                        for path in &attached {
+                            let from_here = path.from == anchor.id;
+                            let other = if from_here { &path.to } else { &path.from };
+                            let other_loc = anchor_owner(&tab.project, other)
+                                .map(|(loc, _)| display_title(&loc.title))
+                                .unwrap_or_else(|| "?".to_owned());
+                            let sub = if from_here {
+                                format!("отсюда → {other_loc}")
+                            } else {
+                                format!("→ сюда {other_loc}")
+                            };
+                            let row = entity_row(
+                                ui,
+                                width,
+                                &RowIcon::Path(path.kind),
+                                &path_label(path),
+                                &sub,
+                                None,
+                                false,
+                            );
+                            if row.clicked() {
+                                clicked = Some(path.id.clone());
+                            }
+                        }
+                    });
+                if let Some(path_id) = clicked {
+                    tab.click_path(path_id);
+                }
+            }
+            ui.add_space(10.0);
+            if full_button(
+                ui,
+                density,
+                "Провести путь отсюда",
+                InspButton::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                tab.tool = Tool::Road;
+            }
+        });
+    }
+
+    actions_separator(ui, density);
+    if full_button(ui, density, "Удалить точку", InspButton::Danger, true).clicked() {
+        response.delete_request = Some(InspectorDeleteRequest::Anchor(id.clone()));
+    }
+}
+
+// ----------------------------------------------------------------------
+// Путь
+// ----------------------------------------------------------------------
+
+fn render_path(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    response: &mut InspectorResponse,
+    id: &PathId,
+) {
+    let Some(path) = tab.project.paths.iter().find(|p| &p.id == id).cloned() else {
+        return;
+    };
+    let Some((from_loc, from_anchor)) = anchor_owner(&tab.project, &path.from)
+        .map(|(location, anchor)| (location.clone(), anchor.clone()))
+    else {
+        render_overview(ui, tab, state, density);
+        return;
+    };
+    let Some((to_loc, to_anchor)) = anchor_owner(&tab.project, &path.to)
+        .map(|(location, anchor)| (location.clone(), anchor.clone()))
+    else {
+        render_overview(ui, tab, state, density);
+        return;
+    };
+    let eyebrow = format!("Путь · {}", kind_label(path.kind));
+    let sub = format!(
+        "{} → {}",
+        display_title(&from_loc.title),
+        display_title(&to_loc.title)
+    );
+    entity_header(ui, density, &eyebrow, &display_title(&path.name), &sub);
+
+    if section_header(ui, state, density, "path.label", "Подпись на стрелке", None)
+    {
+        ui.push_id("path.label", |ui| {
+            field_label(ui, "Название пути");
+            ui.add_space(4.0);
+            let name_key = FieldKey::PathName(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                name_key.clone(),
+                path.name.clone(),
+                FieldKind::Single {
+                    hint: "Например, Соляной тракт",
+                },
+            );
+            field_error(ui, state, &name_key);
+            ui.add_space(8.0);
+            field_label(ui, "Время в пути");
+            ui.add_space(4.0);
+            let duration_key = FieldKey::PathDuration(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                duration_key.clone(),
+                path.duration.clone(),
+                FieldKind::Single {
+                    hint: "Например, 3 дня",
+                },
+            );
+            field_error(ui, state, &duration_key);
+            ui.add_space(8.0);
+            field_label(ui, "Описание пути");
+            ui.add_space(4.0);
+            let description_key = FieldKey::PathDescription(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                description_key.clone(),
+                path.description.clone(),
+                FieldKind::Multiline {
+                    hint: "Сколько идти, где опасность, что нужно знать героям…",
+                    rows: 3,
+                },
+            );
+            field_error(ui, state, &description_key);
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Название и время видны на стрелке. Их можно править прямо на ней или в этих полях.",
+            );
+        });
+    }
+
+    if section_header(ui, state, density, "path.kind", "Вид пути", None) {
+        ui.push_id("path.kind", |ui| {
+            let items = [
+                SegItem {
+                    label: "Дорога",
+                    color: Some(path_colors(PathKind::Road).base),
+                    diamond: false,
+                },
+                SegItem {
+                    label: "Тропа",
+                    color: Some(path_colors(PathKind::Trail).base),
+                    diamond: false,
+                },
+                SegItem {
+                    label: "Тайная тропа",
+                    color: Some(path_colors(PathKind::Secret).base),
+                    diamond: true,
+                },
+            ];
+            let selected = match path.kind {
+                PathKind::Road => 0,
+                PathKind::Trail => 1,
+                PathKind::Secret => 2,
+            };
+            if let Some(index) = segmented(ui, &items, selected) {
+                let kind = match index {
+                    0 => PathKind::Road,
+                    1 => PathKind::Trail,
+                    _ => PathKind::Secret,
+                };
+                set_path_kind(tab, id, kind);
+            }
+            ui.add_space(14.0);
+            field_label(ui, "Изгиб стрелки");
+            ui.add_space(6.0);
+            let bend_active = path.shape == PathShape::Curved && path.routing == PathRouting::Over;
+            let displayed = state
+                .bend_draft
+                .as_ref()
+                .filter(|(draft_id, _)| draft_id == id)
+                .map(|(_, value)| *value)
+                .unwrap_or(path.bend);
+            let (new_value, released, changed) = bend_slider(ui, displayed, bend_active);
+            if bend_active && changed {
+                state.bend_draft = Some((id.clone(), new_value));
+            }
+            if bend_active && released {
+                state.bend_draft = None;
+                set_path_bend(tab, id, new_value);
+            }
+            if !bend_active {
+                ui.add_space(4.0);
+                field_note(
+                    ui,
+                    "Ползунок доступен для изгибистой линии с прохождением «По картинке».",
+                );
+            }
+        });
+    }
+
+    if section_header(ui, state, density, "path.shape", "Форма линии", None) {
+        ui.push_id("path.shape", |ui| {
+            let items = [
+                SegItem {
+                    label: "Изгибистая",
+                    color: None,
+                    diamond: false,
+                },
+                SegItem {
+                    label: "Гибкая",
+                    color: None,
+                    diamond: false,
+                },
+                SegItem {
+                    label: "Угловая",
+                    color: None,
+                    diamond: false,
+                },
+            ];
+            let selected = match path.shape {
+                PathShape::Curved => 0,
+                PathShape::Flex => 1,
+                PathShape::Angular => 2,
+            };
+            if let Some(index) = segmented(ui, &items, selected) {
+                let shape = match index {
+                    0 => PathShape::Curved,
+                    1 => PathShape::Flex,
+                    _ => PathShape::Angular,
+                };
+                set_path_shape(tab, id, shape);
+            }
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Изгибистая — одна дуга с ползунком; гибкая — плавная кривая через точки; угловая — ломаная с резкими углами.",
+            );
+        });
+    }
+
+    if section_header(ui, state, density, "path.routing", "Прохождение", None) {
+        ui.push_id("path.routing", |ui| {
+            let items = [
+                SegItem {
+                    label: "По картинке",
+                    color: None,
+                    diamond: false,
+                },
+                SegItem {
+                    label: "В обход",
+                    color: None,
+                    diamond: false,
+                },
+            ];
+            let selected = match path.routing {
+                PathRouting::Over => 0,
+                PathRouting::Around => 1,
+            };
+            if let Some(index) = segmented(ui, &items, selected) {
+                let routing = if index == 0 {
+                    PathRouting::Over
+                } else {
+                    PathRouting::Around
+                };
+                set_path_routing(tab, id, routing);
+            }
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                if path.routing == PathRouting::Around {
+                    "Линия обходит чужие локации; форма задаёт сглаживание углов, изгибы строятся автоматически."
+                } else {
+                    "Линия идёт поверх изображений. Для гибкой и угловой формы изгибы можно перетаскивать на полотне."
+                },
+            );
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "path.waypoints",
+        "Точки-изгибы",
+        Some(path.waypoints.len()),
+    ) {
+        ui.push_id("path.waypoints", |ui| {
+            let active = path.routing == PathRouting::Over && path.shape != PathShape::Curved;
+            if active {
+                let width = ui.available_width();
+                let gap = 6.0;
+                let half = ((width - gap) / 2.0).max(70.0);
+                let can_add = path.waypoints.len() < MAX_WAYPOINTS;
+                let can_remove = !path.waypoints.is_empty();
+                let mut action = None;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    if compact_button(
+                        ui,
+                        "Добавить изгиб",
+                        half,
+                        BUTTON_HEIGHT,
+                        InspButton::Secondary,
+                        can_add,
+                    )
+                    .clicked()
+                    {
+                        action = Some(0);
+                    }
+                    if compact_button(
+                        ui,
+                        "Убрать последний",
+                        half,
+                        BUTTON_HEIGHT,
+                        InspButton::Secondary,
+                        can_remove,
+                    )
+                    .clicked()
+                    {
+                        action = Some(1);
+                    }
+                });
+                ui.add_space(6.0);
+                if compact_button(
+                    ui,
+                    "Сбросить",
+                    width,
+                    BUTTON_HEIGHT,
+                    InspButton::Ghost,
+                    true,
+                )
+                .clicked()
+                {
+                    action = Some(2);
+                }
+                match action {
+                    Some(0) => {
+                        add_waypoint(tab, id);
+                    }
+                    Some(1) => {
+                        remove_last_waypoint(tab, id);
+                    }
+                    Some(2) => {
+                        reset_waypoints(tab, id);
+                    }
+                    _ => {}
+                }
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    &format!(
+                        "Изгибов: {} из {}. Перетаскивайте маркеры на полотне; при пустом списке используются точки формы по умолчанию.",
+                        path.waypoints.len(),
+                        MAX_WAYPOINTS
+                    ),
+                );
+            } else if path.routing == PathRouting::Around {
+                field_note(
+                    ui,
+                    "Для прохождения «В обход» линия строится автоматически; сохранённые изгибы вернутся при переключении на «По картинке».",
+                );
+            } else {
+                field_note(
+                    ui,
+                    "Для изгибистой линии используется ползунок «Изгиб стрелки». Выберите «Гибкую» или «Угловую» форму, чтобы добавить точки-изгибы.",
+                );
+            }
+        });
+    }
+
+    if section_header(ui, state, density, "path.hours", "Часов для расчёта", None) {
+        ui.push_id("path.hours", |ui| {
+            field_label(ui, "Часов для расчёта");
+            ui.add_space(4.0);
+            let key = FieldKey::PathTravelHours(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                key.clone(),
+                format_number(path.travel_hours),
+                FieldKind::Single {
+                    hint: "Например, 48",
+                },
+            );
+            field_error(ui, state, &key);
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Используется калькулятором маршрутов. Подпись «Время в пути» на стрелке остаётся прежней.",
+            );
+        });
+    }
+
+    if section_header(ui, state, density, "path.layer", "Слой", None) {
+        ui.push_id("path.layer", |ui| {
+            layer_controls(ui, tab);
+        });
+    }
+
+    if section_header(ui, state, density, "path.endpoints", "Соединяет", None) {
+        ui.push_id("path.endpoints", |ui| {
+            let width = ui.available_width();
+            let from_sub = format!("Откуда · {}", display_title(&from_loc.title));
+            let to_sub = format!("Куда · {}", display_title(&to_loc.title));
+            let mut clicked = None;
+            if entity_row(
+                ui,
+                width,
+                &RowIcon::Anchor,
+                &display_title(&from_anchor.name),
+                &from_sub,
+                None,
+                false,
+            )
+            .clicked()
+            {
+                clicked = Some(from_anchor.id.clone());
+            }
+            ui.add_space(4.0);
+            ui.add(
+                Label::new(
+                    RichText::new("↓ ведёт к")
+                        .font(FontId::new(9.5, FontRole::SansBold.family()))
+                        .color(palette().faint),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            if entity_row(
+                ui,
+                width,
+                &RowIcon::Anchor,
+                &display_title(&to_anchor.name),
+                &to_sub,
+                None,
+                false,
+            )
+            .clicked()
+            {
+                clicked = Some(to_anchor.id.clone());
+            }
+            if let Some(anchor_id) = clicked {
+                tab.click_anchor(anchor_id);
+            }
+            ui.add_space(8.0);
+            if full_button(
+                ui,
+                density,
+                "Развернуть направление",
+                InspButton::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                swap_path_direction(tab, id);
+            }
+        });
+    }
+
+    actions_separator(ui, density);
+    if full_button(ui, density, "Удалить путь", InspButton::Danger, true).clicked() {
+        response.delete_request = Some(InspectorDeleteRequest::Path(id.clone()));
+    }
+}
+
+// ----------------------------------------------------------------------
+// Заметка
+// ----------------------------------------------------------------------
+
+fn render_note(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    response: &mut InspectorResponse,
+    id: &NoteId,
+) {
+    let Some(note) = tab.project.notes.iter().find(|n| &n.id == id).cloned() else {
+        return;
+    };
+    let meta = note_meta(note.tone);
+    let sub = format!("{} · перетаскивается за метку слева", meta.label);
+    entity_header(
+        ui,
+        density,
+        "Заметка Мастера",
+        &display_title(&note.title),
+        &sub,
+    );
+
+    if section_header(ui, state, density, "note.text", "Текст заметки", None) {
+        ui.push_id("note.text", |ui| {
+            field_label(ui, "Заголовок");
+            ui.add_space(4.0);
+            let title_key = FieldKey::NoteTitle(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                title_key.clone(),
+                note.title.clone(),
+                FieldKind::Single {
+                    hint: "Например, Слух из таверны",
+                },
+            );
+            field_error(ui, state, &title_key);
+            ui.add_space(8.0);
+            field_label(ui, "Текст для игроков или Мастера");
+            ui.add_space(4.0);
+            let text_key = FieldKey::NoteText(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                text_key.clone(),
+                note.text.clone(),
+                FieldKind::Multiline {
+                    hint: "Добавьте слух, подсказку, тайну или заметку о сцене…",
+                    rows: 5,
+                },
+            );
+            field_error(ui, state, &text_key);
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Заметку можно править прямо на полотне. Тяните её за метку слева.",
+            );
+        });
+    }
+
+    if section_header(ui, state, density, "note.tone", "Тон заметки", None) {
+        ui.push_id("note.tone", |ui| {
+            if let Some(tone) = tone_buttons(ui, note.tone) {
+                set_note_tone(tab, id, tone);
+            }
+        });
+    }
+
+    if section_header(ui, state, density, "note.attachment", "Привязка", None) {
+        ui.push_id("note.attachment", |ui| {
+            let locations: Vec<(LocationId, String)> = tab
+                .project
+                .locations
+                .iter()
+                .map(|location| (location.id.clone(), display_title(&location.title)))
+                .collect();
+            let current_location = note
+                .attachment
+                .as_ref()
+                .map(|attachment| attachment.location_id.clone());
+            let selected_text = current_location
+                .as_ref()
+                .and_then(|location_id| {
+                    locations
+                        .iter()
+                        .find(|(candidate, _)| candidate == location_id)
+                        .map(|(_, title)| title.clone())
+                })
+                .unwrap_or_else(|| "Свободная".to_owned());
+            field_label(ui, "Привязка заметки");
+            ui.add_space(4.0);
+            let width = ui.available_width();
+            let mut choice: Option<Option<LocationId>> = None;
+            egui::ComboBox::from_id_salt("gridmap_inspector_note_attachment")
+                .selected_text(selected_text)
+                .width(width)
+                .show_ui(ui, |ui| {
+                    let free_selected = current_location.is_none();
+                    if ui
+                        .selectable_label(free_selected, "Свободная")
+                        .clicked()
+                        && !free_selected
+                    {
+                        choice = Some(None);
+                    }
+                    for (location_id, title) in &locations {
+                        let is_current = current_location.as_ref() == Some(location_id);
+                        if ui.selectable_label(is_current, title).clicked() && !is_current {
+                            choice = Some(Some(location_id.clone()));
+                        }
+                    }
+                });
+            match choice {
+                Some(None) => {
+                    detach_note(tab, id);
+                }
+                Some(Some(location_id)) => {
+                    attach_note(tab, id, &location_id);
+                }
+                None => {}
+            }
+            ui.add_space(8.0);
+            if let Some(attachment) = &note.attachment {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "Локальные координаты: {}% по X · {}% по Y",
+                            (attachment.u * 100.0).round() as i32,
+                            (attachment.v * 100.0).round() as i32
+                        ))
+                        .font(FontId::new(10.5, FontRole::Mono.family()))
+                        .color(palette().muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                if full_button(
+                    ui,
+                    density,
+                    "Открепить",
+                    InspButton::Secondary,
+                    true,
+                )
+                .clicked()
+                {
+                    detach_note(tab, id);
+                }
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    "Заметка следует за локацией при перемещении и ресайзе. «Открепить» сохранит её текущую позицию на полотне.",
+                );
+            } else {
+                field_note(
+                    ui,
+                    "Свободная заметка. Выберите локацию, чтобы прикрепить её к картинке: заметка будет двигаться вместе с ней.",
+                );
+            }
+        });
+    }
+
+    group_section(ui, tab, state, density, &BlockRef::Note(id.clone()));
+
+    if section_header(ui, state, density, "block.layer", "Слой", None) {
+        ui.push_id("block.layer", |ui| {
+            layer_controls(ui, tab);
+        });
+    }
+
+    actions_separator(ui, density);
+    if full_button(ui, density, "Удалить заметку", InspButton::Danger, true).clicked()
+    {
+        response.delete_request = Some(InspectorDeleteRequest::Note(id.clone()));
+    }
+}
+
+// ----------------------------------------------------------------------
+// Группа и множественное выделение
+// ----------------------------------------------------------------------
+
+fn render_group(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    id: &GroupId,
+) {
+    let Some(group) = tab.project.groups.iter().find(|g| &g.id == id).cloned() else {
+        return;
+    };
+    let selection = Selection::Group(group.id.clone());
+    let blocks = selection.blocks(&tab.project);
+    let sub = count_label(blocks.len(), "участник", "участника", "участников");
+    entity_header(ui, density, "Группа", &display_title(&group.name), &sub);
+
+    if section_header(ui, state, density, "group.main", "Название и цвет", None) {
+        ui.push_id("group.main", |ui| {
+            field_label(ui, "Название группы");
+            ui.add_space(4.0);
+            let key = FieldKey::GroupName(id.clone());
+            text_field(
+                ui,
+                tab,
+                state,
+                key.clone(),
+                group.name.clone(),
+                FieldKind::Single {
+                    hint: "Например, Северный путь",
+                },
+            );
+            field_error(ui, state, &key);
+            ui.add_space(12.0);
+            field_label(ui, "Цвет группы");
+            ui.add_space(6.0);
+            if let Some(color) = color_swatches(ui, group.color) {
+                set_group_color(tab, id, color);
+            }
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "group.members",
+        "Состав",
+        Some(blocks.len()),
+    ) {
+        ui.push_id("group.members", |ui| {
+            if blocks.is_empty() {
+                empty_list(ui, "В группе пока нет участников.");
+                return;
+            }
+            let rows = block_rows(&tab.project, &blocks);
+            let width = ui.available_width();
+            let gap = 4.0;
+            let remove_width = 26.0;
+            let row_width = (width - remove_width - gap).max(80.0);
+            let mut open_block: Option<BlockRef> = None;
+            let mut remove_block: Option<BlockRef> = None;
+            ScrollArea::vertical()
+                .id_salt("gridmap_inspector_group_members")
+                .max_height(240.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (block, icon, title, sub) in &rows {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let row = entity_row(
+                                ui,
+                                row_width,
+                                icon,
+                                title,
+                                sub,
+                                None,
+                                false,
+                            );
+                            if row.clicked() {
+                                open_block = Some(block.clone());
+                            }
+                            if icon_button(ui, "×", remove_width, 42.0, true).clicked() {
+                                remove_block = Some(block.clone());
+                            }
+                        });
+                    }
+                });
+            if let Some(block) = open_block {
+                tab.click_block(block, SelectModifiers::ALT);
+            }
+            if let Some(block) = remove_block {
+                remove_from_group(tab, id, &block);
+            }
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Нажмите на участника, чтобы открыть его свойства, или на «×», чтобы исключить из группы.",
+            );
+        });
+    }
+
+    if section_header(ui, state, density, "group.layer", "Слой", None) {
+        ui.push_id("group.layer", |ui| {
+            layer_controls(ui, tab);
+        });
+    }
+
+    actions_separator(ui, density);
+    if full_button(ui, density, "Разгруппировать", InspButton::Danger, true).clicked()
+    {
+        ungroup(tab, id);
+    }
+}
+
+fn render_multi(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+) {
+    let blocks = tab.selection.blocks(&tab.project);
+    if blocks.len() < 2 {
+        render_overview(ui, tab, state, density);
+        return;
+    }
+    let locations = blocks
+        .iter()
+        .filter(|block| matches!(block, BlockRef::Location(_)))
+        .count();
+    let notes = blocks.len() - locations;
+    let sub = format!(
+        "{} · {}",
+        count_label(locations, "локация", "локации", "локаций"),
+        count_label(notes, "заметка", "заметки", "заметок")
+    );
+    entity_header(
+        ui,
+        density,
+        "Множественное выделение",
+        &format!("Выбрано блоков: {}", blocks.len()),
+        &sub,
+    );
+
+    if section_header(ui, state, density, "multi.group", "Группа", None) {
+        ui.push_id("multi.group", |ui| {
+            if full_button(
+                ui,
+                density,
+                "Сгруппировать",
+                InspButton::Primary,
+                blocks.len() >= 2,
+            )
+            .clicked()
+            {
+                match group_blocks(tab, &blocks) {
+                    Ok(_) => {
+                        state.action_error = None;
+                    }
+                    Err(error) => {
+                        state.action_error = Some(match error {
+                            crate::app::GroupError::TooFewBlocks => {
+                                "Для группы нужно не менее двух блоков."
+                            }
+                            crate::app::GroupError::BlockNotFound(_) => "Блок не найден в атласе.",
+                            crate::app::GroupError::TooManyGroups => {
+                                "Достигнут лимит числа групп в атласе."
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(message) = state.action_error {
+                ui.add_space(6.0);
+                error_note(ui, message);
+            }
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "В группу войдут выбранные локации и заметки. Ctrl+G — сгруппировать, Ctrl+Shift+G — разгруппировать.",
+            );
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "multi.members",
+        "Состав",
+        Some(blocks.len()),
+    ) {
+        ui.push_id("multi.members", |ui| {
+            let rows = block_rows(&tab.project, &blocks);
+            let width = ui.available_width();
+            let mut open_block: Option<BlockRef> = None;
+            ScrollArea::vertical()
+                .id_salt("gridmap_inspector_multi_members")
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (block, icon, title, sub) in &rows {
+                        let row = entity_row(ui, width, icon, title, sub, None, false);
+                        if row.clicked() {
+                            open_block = Some(block.clone());
+                        }
+                    }
+                });
+            if let Some(block) = open_block {
+                tab.click_block(block, SelectModifiers::ALT);
+            }
+        });
+    }
+
+    if section_header(ui, state, density, "multi.layer", "Слой", None) {
+        ui.push_id("multi.layer", |ui| {
+            layer_controls(ui, tab);
+        });
+    }
+}
+
+fn block_rows(project: &Project, blocks: &[BlockRef]) -> Vec<(BlockRef, RowIcon, String, String)> {
+    let p = palette();
+    let mut rows = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            BlockRef::Location(id) => {
+                if let Some(location) = project.locations.iter().find(|l| &l.id == id) {
+                    let color = location
+                        .group_id
+                        .as_ref()
+                        .and_then(|gid| project.groups.iter().find(|g| &g.id == gid))
+                        .map(|group| group_bright(group.color))
+                        .unwrap_or(p.accent_bright);
+                    rows.push((
+                        block.clone(),
+                        RowIcon::Location {
+                            letter: first_letter(&location.title),
+                            color,
+                        },
+                        display_title(&location.title),
+                        format!(
+                            "Локация · {}",
+                            count_label(location.anchors.len(), "точка", "точки", "точек")
+                        ),
+                    ));
+                }
+            }
+            BlockRef::Note(id) => {
+                if let Some(note) = project.notes.iter().find(|n| &n.id == id) {
+                    rows.push((
+                        block.clone(),
+                        RowIcon::Note(note.tone),
+                        display_title(&note.title),
+                        format!("Заметка · {}", note_meta(note.tone).label),
+                    ));
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn group_section(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    block: &BlockRef,
+) {
+    if !section_header(ui, state, density, "block.group", "Группа", None) {
+        return;
+    }
+    ui.push_id("block.group", |ui| {
+        let group_id = match block {
+            BlockRef::Location(id) => tab
+                .project
+                .locations
+                .iter()
+                .find(|l| &l.id == id)
+                .and_then(|l| l.group_id.clone()),
+            BlockRef::Note(id) => tab
+                .project
+                .notes
+                .iter()
+                .find(|n| &n.id == id)
+                .and_then(|n| n.group_id.clone()),
+        };
+        let group = group_id
+            .as_ref()
+            .and_then(|gid| tab.project.groups.iter().find(|g| &g.id == gid).cloned());
+        if let Some(group) = group {
+            let p = palette();
+            let width = ui.available_width();
+            let (row_rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+            let painter = ui.painter().with_clip_rect(row_rect);
+            painter.circle_filled(
+                pos2(row_rect.left() + 7.0, row_rect.center().y),
+                5.0,
+                group_base(group.color),
+            );
+            let title = truncate_text(
+                &painter,
+                &display_title(&group.name),
+                FontId::new(12.0, FontRole::SansBold.family()),
+                width - 24.0,
+            );
+            let galley = painter.layout_no_wrap(
+                title,
+                FontId::new(12.0, FontRole::SansBold.family()),
+                p.text,
+            );
+            painter.galley(
+                pos2(row_rect.left() + 20.0, row_rect.center().y - galley.size().y * 0.5),
+                galley,
+                p.text,
+            );
+            ui.add_space(6.0);
+            let gap = 6.0;
+            let half = ((width - gap) / 2.0).max(70.0);
+            let mut open = false;
+            let mut exclude = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if compact_button(
+                    ui,
+                    "Открыть группу",
+                    half,
+                    BUTTON_HEIGHT,
+                    InspButton::Secondary,
+                    true,
+                )
+                .clicked()
+                {
+                    open = true;
+                }
+                if compact_button(
+                    ui,
+                    "Исключить",
+                    half,
+                    BUTTON_HEIGHT,
+                    InspButton::Secondary,
+                    true,
+                )
+                .clicked()
+                {
+                    exclude = true;
+                }
+            });
+            if open {
+                tab.selection = Selection::Group(group.id.clone());
+            }
+            if exclude {
+                remove_from_group(tab, &group.id, block);
+            }
+        } else {
+            field_note(
+                ui,
+                "Блок не входит в группу. Выделите несколько блоков (Shift/Ctrl) и нажмите «Сгруппировать».",
+            );
+        }
+    });
+}
+
+// ----------------------------------------------------------------------
+// Слой
+// ----------------------------------------------------------------------
+
+fn layer_controls(ui: &mut Ui, tab: &mut AtlasTab) {
+    let width = ui.available_width();
+    let gap = 6.0;
+    let button_width = ((width - gap * 3.0) / 4.0).max(40.0);
+    let mut command = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (label, z_command) in [
+            ("Наверх", ZOrderCommand::BringToFront),
+            ("Выше", ZOrderCommand::BringForward),
+            ("Ниже", ZOrderCommand::SendBackward),
+            ("Вниз", ZOrderCommand::SendToBack),
+        ] {
+            if compact_button(
+                ui,
+                label,
+                button_width,
+                BUTTON_HEIGHT,
+                InspButton::Secondary,
+                true,
+            )
+            .clicked()
+            {
+                command = Some(z_command);
+            }
+        }
+    });
+    if let Some(z_command) = command {
+        apply_z_order(tab, z_command);
+    }
+    ui.add_space(6.0);
+    field_note(ui, &layer_position_text(tab));
+}
+
+fn layer_position_text(tab: &AtlasTab) -> String {
+    let order = layer_order(&tab.project);
+    let selected: HashSet<LayerRef> = match &tab.selection {
+        Selection::Location(id) => [LayerRef::Location(id.clone())].into_iter().collect(),
+        Selection::Note(id) => [LayerRef::Note(id.clone())].into_iter().collect(),
+        Selection::Path(id) => [LayerRef::Path(id.clone())].into_iter().collect(),
+        Selection::Group(_) | Selection::Multi(_) => tab
+            .selection
+            .blocks(&tab.project)
+            .into_iter()
+            .map(|block| match block {
+                BlockRef::Location(id) => LayerRef::Location(id),
+                BlockRef::Note(id) => LayerRef::Note(id),
+            })
+            .collect(),
+        Selection::None | Selection::Anchor(_) => HashSet::new(),
+    };
+    let total = order.len();
+    let mut positions: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| selected.contains(*layer))
+        .map(|(index, _)| index + 1)
+        .collect();
+    positions.sort_unstable();
+    if positions.is_empty() || total == 0 {
+        return "Позиция в слоях: —".to_owned();
+    }
+    let first = positions[0];
+    let last = positions[positions.len() - 1];
+    if first == last {
+        format!("Позиция в слоях: {first} из {total}")
+    } else {
+        format!("Позиция в слоях: {first}–{last} из {total}")
+    }
+}
+
+// ----------------------------------------------------------------------
+// Поля и применение черновиков
+// ----------------------------------------------------------------------
+
+fn parse_number(text: &str) -> Option<f32> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.replace(',', ".").parse::<f32>().ok()
+}
+
+fn apply_field(tab: &mut AtlasTab, key: &FieldKey, text: &str) -> Result<(), &'static str> {
+    match key {
+        FieldKey::LocationTitle(id) => {
+            set_location_title(tab, id, text);
+        }
+        FieldKey::LocationDescription(id) => {
+            set_location_description(tab, id, text);
+        }
+        FieldKey::LocationX(id) => {
+            let value = parse_number(text)
+                .ok_or("Введите число — координату X в пикселях, например -600.")?;
+            if !value.is_finite() {
+                return Err("Координата X должна быть конечным числом.");
+            }
+            let Some(current_y) = tab
+                .project
+                .locations
+                .iter()
+                .find(|l| &l.id == id)
+                .map(|l| l.y)
+            else {
+                return Ok(());
+            };
+            set_location_position(tab, id, value, current_y);
+        }
+        FieldKey::LocationY(id) => {
+            let value = parse_number(text)
+                .ok_or("Введите число — координату Y в пикселях, например -250.")?;
+            if !value.is_finite() {
+                return Err("Координата Y должна быть конечным числом.");
+            }
+            let Some(current_x) = tab
+                .project
+                .locations
+                .iter()
+                .find(|l| &l.id == id)
+                .map(|l| l.x)
+            else {
+                return Ok(());
+            };
+            set_location_position(tab, id, current_x, value);
+        }
+        FieldKey::LocationWidth(id) => {
+            let value = parse_number(text).ok_or("Введите ширину в пикселях, например 360.")?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err("Ширина должна быть положительным числом.");
+            }
+            resize_location(tab, id, value);
+        }
+        FieldKey::AnchorName(id) => {
+            set_anchor_name(tab, id, text);
+        }
+        FieldKey::PathName(id) => {
+            set_path_name(tab, id, text);
+        }
+        FieldKey::PathDuration(id) => {
+            set_path_duration(tab, id, text);
+        }
+        FieldKey::PathDescription(id) => {
+            set_path_description(tab, id, text);
+        }
+        FieldKey::PathTravelHours(id) => {
+            let value = parse_number(text)
+                .ok_or("Введите положительное число часов, например 48 или 48,5.")?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err("Часы для расчёта должны быть положительным числом.");
+            }
+            set_path_travel_hours(tab, id, value);
+        }
+        FieldKey::NoteTitle(id) => {
+            set_note_title(tab, id, text);
+        }
+        FieldKey::NoteText(id) => {
+            set_note_text(tab, id, text);
+        }
+        FieldKey::GroupName(id) => {
+            if text.trim().is_empty() {
+                return Err("Имя группы не может быть пустым.");
+            }
+            rename_group(tab, id, text);
+        }
+    }
+    Ok(())
+}
+
+fn text_field(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    key: FieldKey,
+    current: String,
+    kind: FieldKind,
+) {
+    let p = palette();
+    let was_focused = state.draft.as_ref().is_some_and(|draft| draft.key == key);
+    let mut buffer = if was_focused {
+        state
+            .draft
+            .take()
+            .map(|draft| draft.text)
+            .unwrap_or_default()
+    } else {
+        current
+    };
+    let (multiline, hint, rows) = match kind {
+        FieldKind::Single { hint } => (false, hint, 1),
+        FieldKind::Multiline { hint, rows } => (true, hint, rows),
+    };
+    let width = ui.available_width();
+    let height = if multiline {
+        (rows as f32 * 15.0 + 18.0).max(64.0)
+    } else {
+        FIELD_HEIGHT
+    };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(8), p.input_bg);
+    let text_color = p.text;
+    let font = FontId::new(12.0, FontRole::Sans.family());
+    let response = if multiline {
+        ui.put(
+            rect,
+            egui::TextEdit::multiline(&mut buffer)
+                .id_salt(&key)
+                .frame(Frame::NONE)
+                .background_color(Color32::TRANSPARENT)
+                .margin(Margin::symmetric(9, 7))
+                .desired_width(f32::INFINITY)
+                .desired_rows(rows)
+                .font(font)
+                .text_color(text_color)
+                .hint_text(hint),
+        )
+    } else {
+        ui.put(
+            rect,
+            egui::TextEdit::singleline(&mut buffer)
+                .id_salt(&key)
+                .frame(Frame::NONE)
+                .background_color(Color32::TRANSPARENT)
+                .margin(Margin::symmetric(9, 6))
+                .desired_width(f32::INFINITY)
+                .font(font)
+                .text_color(text_color)
+                .hint_text(hint),
+        )
+    };
+    let focused_now = response.has_focus();
+    let border = if focused_now {
+        p.accent
+    } else if response.hovered() {
+        p.line_strong
+    } else {
+        p.line
+    };
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let lost = (was_focused && !focused_now) || response.lost_focus();
+    if lost {
+        if !escape {
+            match apply_field(tab, &key, &buffer) {
+                Ok(()) => {
+                    if state
+                        .error
+                        .as_ref()
+                        .is_some_and(|(error_key, _)| *error_key == key)
+                    {
+                        state.error = None;
+                    }
+                }
+                Err(message) => {
+                    state.error = Some((key, message));
+                }
+            }
+        }
+        return;
+    }
+    if focused_now {
+        if escape {
+            response.surrender_focus();
+            return;
+        }
+        if state
+            .error
+            .as_ref()
+            .is_some_and(|(error_key, _)| *error_key == key)
+        {
+            state.error = None;
+        }
+        state.draft = Some(FieldDraft {
+            key,
+            text: buffer,
+            selection: tab.selection.clone(),
+        });
+    }
+}
+
+fn field_error(ui: &mut Ui, state: &TabUiState, key: &FieldKey) {
+    if let Some((error_key, message)) = &state.error
+        && error_key == key
+    {
+        ui.add_space(5.0);
+        error_note(ui, message);
+    }
+}
+
+// ----------------------------------------------------------------------
+// Вспомогательные элементы отрисовки
+// ----------------------------------------------------------------------
+
+fn display_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        "Без названия".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn first_letter(title: &str) -> String {
+    title
+        .trim()
+        .chars()
+        .find(|ch| ch.is_alphabetic())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "•".to_owned())
+}
+
+fn count_label(n: usize, one: &'static str, few: &'static str, many: &'static str) -> String {
+    format!("{n} {}", plural_ru(n as u64, one, few, many))
+}
+
+fn path_label(path: &Path) -> String {
+    let name = display_title(&path.name);
+    let duration = path.duration.trim();
+    if duration.is_empty() {
+        name
+    } else {
+        format!("{name} · {duration}")
+    }
+}
+
+fn kind_label(kind: PathKind) -> &'static str {
+    match kind {
+        PathKind::Road => "Дорога",
+        PathKind::Trail => "Тропа",
+        PathKind::Secret => "Тайная тропа",
+    }
+}
+
+fn format_number(value: f32) -> String {
+    if !value.is_finite() {
+        return "0".to_owned();
+    }
+    let rounded = (value * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 0.005 {
+        (rounded.round() as i64).to_string()
+    } else {
+        format!("{rounded:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+fn anchor_owner<'a>(
+    project: &'a Project,
+    anchor_id: &AnchorId,
+) -> Option<(&'a Location, &'a Anchor)> {
+    for location in &project.locations {
+        if let Some(anchor) = location.anchors.iter().find(|a| &a.id == anchor_id) {
+            return Some((location, anchor));
+        }
+    }
+    None
+}
+
+fn entity_header(ui: &mut Ui, density: InspectorDensity, eyebrow: &str, title: &str, sub: &str) {
+    let p = palette();
+    ui.add(
+        Label::new(
+            RichText::new(eyebrow.to_uppercase())
+                .font(FontId::new(9.5, FontRole::SansBold.family()))
+                .color(p.muted),
+        )
+        .wrap(),
+    );
+    ui.add_space(3.0);
+    ui.add(
+        Label::new(
+            RichText::new(title)
+                .font(FontId::new(
+                    density.heading_size,
+                    FontRole::SerifBold.family(),
+                ))
+                .color(p.text),
+        )
+        .wrap(),
+    );
+    ui.add_space(4.0);
+    ui.add(
+        Label::new(
+            RichText::new(sub)
+                .font(FontId::new(11.0, FontRole::Sans.family()))
+                .color(p.muted),
+        )
+        .wrap(),
+    );
+}
+
+fn section_header(
+    ui: &mut Ui,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    key: &'static str,
+    title: &str,
+    badge: Option<usize>,
+) -> bool {
+    let p = palette();
+    let width = ui.available_width();
+    ui.add_space(density.section_gap);
+    let (line_rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+    ui.painter().hline(
+        line_rect.x_range(),
+        line_rect.center().y,
+        Stroke::new(1.0, p.line),
+    );
+    ui.add_space((density.section_padding_top - 1.0).max(0.0));
+    let (head_rect, head_response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click());
+    let head_response = head_response.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = head_response.hovered();
+    let mut expanded = !state.collapsed.contains(key);
+    if head_response.clicked() {
+        if expanded {
+            state.collapsed.insert(key);
+            expanded = false;
+        } else {
+            state.collapsed.remove(key);
+            expanded = true;
+        }
+    }
+    let color = if hovered { p.text } else { p.muted };
+    let painter = ui.painter().with_clip_rect(head_rect);
+    let cx = head_rect.left() + 5.0;
+    let cy = head_rect.center().y;
+    let chevron = if expanded {
+        vec![
+            pos2(cx - 4.0, cy - 2.0),
+            pos2(cx, cy + 2.0),
+            pos2(cx + 4.0, cy - 2.0),
+        ]
+    } else {
+        vec![
+            pos2(cx - 2.0, cy - 4.0),
+            pos2(cx + 2.0, cy),
+            pos2(cx - 2.0, cy + 4.0),
+        ]
+    };
+    painter.add(egui::Shape::line(chevron, Stroke::new(1.4, color)));
+    let mut right = head_rect.right();
+    if let Some(count) = badge {
+        let text = count.to_string();
+        let font = FontId::new(9.5, FontRole::MonoBold.family());
+        let galley = painter.layout_no_wrap(text, font, p.badge_text);
+        let pill_width = (galley.size().x + 10.0).max(19.0);
+        let pill = Rect::from_min_size(pos2(right - pill_width, cy - 8.5), vec2(pill_width, 17.0));
+        painter.rect_filled(pill, CornerRadius::same(8), p.badge_bg);
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(8),
+            Stroke::new(1.0, p.badge_border),
+            StrokeKind::Inside,
+        );
+        painter.galley(pill.center() - galley.size() * 0.5, galley, p.badge_text);
+        right -= pill_width + 6.0;
+    }
+    let label_font = FontId::new(9.5, FontRole::SansBold.family());
+    let label_max = (right - (head_rect.left() + 16.0)).max(20.0);
+    let label = truncate_text(
+        &painter,
+        &title.to_uppercase(),
+        label_font.clone(),
+        label_max,
+    );
+    let galley = painter.layout_no_wrap(label, label_font, color);
+    painter.galley(
+        pos2(head_rect.left() + 16.0, cy - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    if expanded {
+        ui.add_space(density.section_head_gap);
+    }
+    expanded
+}
+
+fn actions_separator(ui: &mut Ui, density: InspectorDensity) {
+    let p = palette();
+    let width = ui.available_width();
+    ui.add_space(density.section_gap);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.line));
+    ui.add_space((density.section_padding_top - 1.0).max(0.0));
+}
+
+fn field_label(ui: &mut Ui, text: &str) {
+    let p = palette();
+    ui.add(
+        Label::new(
+            RichText::new(text)
+                .font(FontId::new(11.0, FontRole::SansBold.family()))
+                .color(p.field_label),
+        )
+        .wrap(),
+    );
+}
+
+fn field_note(ui: &mut Ui, text: &str) {
+    let p = palette();
+    ui.add(
+        Label::new(
+            RichText::new(text)
+                .font(FontId::new(10.5, FontRole::Sans.family()))
+                .color(p.field_note),
+        )
+        .wrap(),
+    );
+}
+
+fn error_note(ui: &mut Ui, text: &str) {
+    let p = palette();
+    ui.add(
+        Label::new(
+            RichText::new(text)
+                .font(FontId::new(10.5, FontRole::Sans.family()))
+                .color(p.danger_text),
+        )
+        .wrap(),
+    );
+}
+
+fn readonly_value(ui: &mut Ui, text: &str) {
+    let p = palette();
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, FIELD_HEIGHT), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(8), p.input_bg_readonly);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, p.line_soft),
+        StrokeKind::Inside,
+    );
+    let font = FontId::new(12.0, FontRole::Mono.family());
+    let galley = painter.layout_no_wrap(text.to_owned(), font, p.muted);
+    painter.galley(
+        pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        p.muted,
+    );
+}
+
+fn metric_box(ui: &mut Ui, width: f32, label: &str, value: &str) {
+    let p = palette();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 54.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(9), p.panel_2);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, p.line),
+        StrokeKind::Inside,
+    );
+    let label_font = FontId::new(9.0, FontRole::SansBold.family());
+    let label_galley = painter.layout_no_wrap(label.to_uppercase(), label_font, p.muted);
+    painter.galley(
+        pos2(rect.left() + 9.0, rect.top() + 8.0),
+        label_galley,
+        p.muted,
+    );
+    let value_font = FontId::new(16.0, FontRole::MonoBold.family());
+    let value_galley = painter.layout_no_wrap(value.to_owned(), value_font, p.accent_bright);
+    painter.galley(
+        pos2(rect.left() + 9.0, rect.top() + 24.0),
+        value_galley,
+        p.accent_bright,
+    );
+}
+
+fn info_card(ui: &mut Ui, title: &str, text: &str) {
+    let p = palette();
+    Frame::new()
+        .fill(p.callout_bg)
+        .stroke(Stroke::new(1.0, p.callout_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 18.0), Sense::hover());
+                let center = icon_rect.center();
+                let diamond = [
+                    pos2(center.x, center.y - 6.0),
+                    pos2(center.x + 6.0, center.y),
+                    pos2(center.x, center.y + 6.0),
+                    pos2(center.x - 6.0, center.y),
+                ];
+                ui.painter().add(egui::Shape::closed_line(
+                    diamond.to_vec(),
+                    Stroke::new(1.3, p.accent_bright),
+                ));
+                ui.vertical(|ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(title)
+                                .font(FontId::new(11.5, FontRole::SansBold.family()))
+                                .color(p.text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(text)
+                                .font(FontId::new(11.0, FontRole::Sans.family()))
+                                .color(p.callout_text),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+        });
+}
+
+fn empty_list(ui: &mut Ui, text: &str) {
+    let p = palette();
+    Frame::new()
+        .fill(with_alpha(p.text, 4))
+        .stroke(Stroke::new(1.0, p.line_strong))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(9, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                Label::new(
+                    RichText::new(text)
+                        .font(FontId::new(11.0, FontRole::Sans.family()))
+                        .color(p.muted),
+                )
+                .wrap(),
+            );
+        });
+}
+
+fn truncate_text(painter: &egui::Painter, text: &str, font: FontId, max_width: f32) -> String {
+    let measured = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
+    if measured.size().x <= max_width {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let mut candidate: String = chars.iter().collect();
+        candidate.push('…');
+        let galley = painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE);
+        if galley.size().x <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspButton {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+}
+
+fn compact_button(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    height: f32,
+    kind: InspButton,
+    enabled: bool,
+) -> Response {
+    insp_button(ui, label, width, height, kind, enabled, 11.0)
+}
+
+fn full_button(
+    ui: &mut Ui,
+    density: InspectorDensity,
+    label: &str,
+    kind: InspButton,
+    enabled: bool,
+) -> Response {
+    let width = ui.available_width();
+    insp_button(ui, label, width, density.button_height, kind, enabled, 12.0)
+}
+
+fn insp_button(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    height: f32,
+    kind: InspButton,
+    enabled: bool,
+    font_size: f32,
+) -> Response {
+    let p = palette();
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let response = if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    let hovered = enabled && response.hovered();
+    let (fill, stroke, text_color) = if !enabled {
+        let fill = match kind {
+            InspButton::Primary | InspButton::Danger => with_alpha(p.panel_2, 150),
+            InspButton::Secondary => with_alpha(p.panel_2, 120),
+            InspButton::Ghost => Color32::TRANSPARENT,
+        };
+        (fill, p.line_soft, p.faint)
+    } else {
+        match kind {
+            InspButton::Primary => (
+                if hovered {
+                    p.button_primary_hover_top
+                } else {
+                    p.button_primary_top
+                },
+                p.accent_border_strong,
+                p.accent_ink,
+            ),
+            InspButton::Secondary => (
+                if hovered { p.panel_3 } else { p.panel_2 },
+                if hovered { p.accent_border } else { p.line },
+                if hovered { p.text } else { p.text_2 },
+            ),
+            InspButton::Ghost => (
+                if hovered {
+                    p.surface_hover
+                } else {
+                    Color32::TRANSPARENT
+                },
+                if hovered {
+                    p.line
+                } else {
+                    Color32::TRANSPARENT
+                },
+                if hovered { p.text } else { p.text_2 },
+            ),
+            InspButton::Danger => (
+                if hovered {
+                    with_alpha(p.danger, 48)
+                } else {
+                    p.danger_soft
+                },
+                p.danger_border,
+                if hovered {
+                    p.danger_hover
+                } else {
+                    p.danger_text
+                },
+            ),
+        }
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    if stroke != Color32::TRANSPARENT {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+    }
+    let font = FontId::new(font_size, FontRole::SansBold.family());
+    let label_text = truncate_text(
+        &painter,
+        label,
+        font.clone(),
+        (rect.width() - 10.0).max(4.0),
+    );
+    let galley = painter.layout_no_wrap(label_text, font, text_color);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, text_color);
+    response
+}
+
+fn icon_button(ui: &mut Ui, glyph: &str, width: f32, height: f32, danger: bool) -> Response {
+    let p = palette();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let painter = ui.painter().with_clip_rect(rect);
+    if hovered {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(7),
+            if danger {
+                p.danger_soft
+            } else {
+                p.surface_hover
+            },
+        );
+    }
+    let color = if hovered {
+        if danger { p.danger_text } else { p.text }
+    } else {
+        p.faint
+    };
+    let font = FontId::new(14.0, FontRole::SansBold.family());
+    let galley = painter.layout_no_wrap(glyph.to_owned(), font, color);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    response
+}
+
+struct SegItem<'a> {
+    label: &'a str,
+    color: Option<Color32>,
+    diamond: bool,
+}
+
+fn segmented(ui: &mut Ui, items: &[SegItem<'_>], selected: usize) -> Option<usize> {
+    let p = palette();
+    let width = ui.available_width();
+    let outer_height = 35.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, outer_height), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(9), p.segmented_bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, p.line),
+        StrokeKind::Inside,
+    );
+    if items.is_empty() {
+        return None;
+    }
+    let padding = 3.0;
+    let gap = 3.0;
+    let count = items.len() as f32;
+    let seg_width = ((width - padding * 2.0 - gap * (count - 1.0)) / count).max(10.0);
+    let mut clicked = None;
+    for (index, item) in items.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            pos2(
+                rect.left() + padding + index as f32 * (seg_width + gap),
+                rect.top() + padding,
+            ),
+            vec2(seg_width, outer_height - padding * 2.0),
+        );
+        let response = ui.interact(
+            seg_rect,
+            ui.scope_id().with(("inspector_segment", index)),
+            Sense::click(),
+        );
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        let active = index == selected;
+        let hovered = response.hovered();
+        let fill = if active {
+            p.segmented_active
+        } else if hovered {
+            p.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if active {
+            p.line_strong
+        } else {
+            Color32::TRANSPARENT
+        };
+        let painter = ui.painter().with_clip_rect(seg_rect);
+        painter.rect_filled(seg_rect, CornerRadius::same(7), fill);
+        if stroke != Color32::TRANSPARENT {
+            painter.rect_stroke(
+                seg_rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0, stroke),
+                StrokeKind::Inside,
+            );
+        }
+        let text_color = if active || hovered {
+            p.text
+        } else {
+            p.segmented_text
+        };
+        let font = FontId::new(10.0, FontRole::SansBold.family());
+        let label = truncate_text(&painter, item.label, font.clone(), seg_rect.width() - 6.0);
+        let label_galley = painter.layout_no_wrap(label, font, text_color);
+        let dot_space = if item.color.is_some() { 12.0 } else { 0.0 };
+        let content_width = dot_space + label_galley.size().x;
+        let start_x = seg_rect.center().x - content_width * 0.5;
+        let center_y = seg_rect.center().y;
+        if let Some(color) = item.color {
+            let dot_center = pos2(start_x + 3.5, center_y);
+            if item.diamond {
+                let r = 3.8;
+                let diamond = [
+                    pos2(dot_center.x, dot_center.y - r),
+                    pos2(dot_center.x + r, dot_center.y),
+                    pos2(dot_center.x, dot_center.y + r),
+                    pos2(dot_center.x - r, dot_center.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    diamond.to_vec(),
+                    color,
+                    Stroke::NONE,
+                ));
+            } else {
+                painter.circle_filled(dot_center, 3.5, color);
+            }
+        }
+        painter.galley(
+            pos2(start_x + dot_space, center_y - label_galley.size().y * 0.5),
+            label_galley,
+            text_color,
+        );
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
+}
+
+fn tone_buttons(ui: &mut Ui, current: NoteTone) -> Option<NoteTone> {
+    let p = palette();
+    let width = ui.available_width();
+    let gap = 6.0;
+    let button_width = ((width - gap * 2.0) / 3.0).max(50.0);
+    let height = 54.0;
+    let tones = [NoteTone::Parchment, NoteTone::Ink, NoteTone::Wine];
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for tone in tones {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(button_width, height), Sense::click());
+            let response = response.on_hover_cursor(CursorIcon::PointingHand);
+            let active = tone == current;
+            let hovered = response.hovered();
+            let colors = note_colors(tone);
+            let painter = ui.painter().with_clip_rect(rect);
+            let fill = if active {
+                p.surface_selected
+            } else if hovered {
+                p.panel_3
+            } else {
+                p.panel_2
+            };
+            let stroke = if active {
+                p.accent
+            } else if hovered {
+                p.line_strong
+            } else {
+                p.line
+            };
+            painter.rect_filled(rect, CornerRadius::same(9), fill);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(9),
+                Stroke::new(1.0, stroke),
+                StrokeKind::Inside,
+            );
+            let swatch = Rect::from_min_size(
+                pos2(rect.left() + 6.0, rect.top() + 6.0),
+                vec2(button_width - 12.0, 20.0),
+            );
+            painter.rect_filled(swatch, CornerRadius::same(6), colors.bg_top);
+            let lower = Rect::from_min_size(
+                pos2(swatch.left(), swatch.center().y),
+                vec2(swatch.width(), swatch.height() * 0.5),
+            );
+            painter.rect_filled(lower, CornerRadius::same(4), colors.bg_bottom);
+            painter.rect_stroke(
+                swatch,
+                CornerRadius::same(6),
+                Stroke::new(1.0, with_alpha(Color32::WHITE, 28)),
+                StrokeKind::Inside,
+            );
+            let label = note_meta(tone).label;
+            let font = FontId::new(10.0, FontRole::SansBold.family());
+            let color = if active { p.text } else { p.text_2 };
+            let galley = painter.layout_no_wrap(label.to_owned(), font, color);
+            painter.galley(
+                pos2(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.bottom() - 19.0,
+                ),
+                galley,
+                color,
+            );
+            if response.clicked() {
+                clicked = Some(tone);
+            }
+        }
+    });
+    clicked
+}
+
+fn color_swatches(ui: &mut Ui, current: GroupColor) -> Option<GroupColor> {
+    let p = palette();
+    let size = 26.0;
+    let gap = 8.0;
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for color in GROUP_COLORS {
+            let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+            let response = response.on_hover_cursor(CursorIcon::PointingHand);
+            let active = color == current;
+            let hovered = response.hovered();
+            let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+            painter.rect_filled(rect, CornerRadius::same(8), group_base(color));
+            let stroke_color = if active {
+                p.text
+            } else if hovered {
+                group_bright(color)
+            } else {
+                with_alpha(p.bg, 150)
+            };
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(8),
+                Stroke::new(if active { 2.0 } else { 1.0 }, stroke_color),
+                StrokeKind::Inside,
+            );
+            if active {
+                painter.rect_stroke(
+                    rect.expand(2.5),
+                    CornerRadius::same(10),
+                    Stroke::new(1.0, p.accent_border_strong),
+                    StrokeKind::Inside,
+                );
+            }
+            if response.clicked() {
+                clicked = Some(color);
+            }
+        }
+    });
+    clicked
+}
+
+fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {
+    let p = palette();
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, 20.0),
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    let value_width = 38.0;
+    let track_left = rect.left() + 4.0;
+    let track_right = (rect.right() - value_width - 8.0).max(track_left + 20.0);
+    let center_y = rect.center().y;
+    let mut new_value = value;
+    let mut changed = false;
+    if enabled
+        && (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
+        new_value = (((t * 1.2 - 0.6) * 100.0).round() / 100.0).clamp(-0.6, 0.6);
+        changed = true;
+    }
+    let released = enabled && (response.drag_stopped() || response.clicked());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.line_segment(
+        [pos2(track_left, center_y), pos2(track_right, center_y)],
+        Stroke::new(4.0, if enabled { p.line_strong } else { p.line_soft }),
+    );
+    let zero_x = track_left + (track_right - track_left) * 0.5;
+    painter.line_segment(
+        [pos2(zero_x, center_y - 5.0), pos2(zero_x, center_y + 5.0)],
+        Stroke::new(1.0, p.muted),
+    );
+    let clamped = value.clamp(-0.6, 0.6);
+    let t = (clamped + 0.6) / 1.2;
+    let thumb_x = track_left + (track_right - track_left) * t;
+    painter.circle_filled(
+        pos2(thumb_x, center_y),
+        6.0,
+        if enabled { p.accent } else { p.muted },
+    );
+    painter.circle_stroke(pos2(thumb_x, center_y), 6.0, Stroke::new(1.5, p.bg));
+    let percent = (clamped * 100.0).round() as i32;
+    let text = if percent > 0 {
+        format!("+{percent}")
+    } else {
+        format!("{percent}")
+    };
+    let font = FontId::new(11.0, FontRole::MonoBold.family());
+    let color = if enabled { p.accent_bright } else { p.muted };
+    let galley = painter.layout_no_wrap(text, font, color);
+    painter.galley(
+        pos2(
+            rect.right() - galley.size().x,
+            center_y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
+    (new_value, released, changed)
+}
+
+#[derive(Debug, Clone)]
+enum RowIcon {
+    Location { letter: String, color: Color32 },
+    Path(PathKind),
+    Note(NoteTone),
+    Anchor,
+}
+
+fn paint_row_icon(painter: &egui::Painter, rect: Rect, icon: &RowIcon) {
+    let p = palette();
+    let radius = CornerRadius::same(7);
+    match icon {
+        RowIcon::Location { letter, color } => {
+            painter.rect_filled(rect, radius, p.panel_3);
+            painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+            let font = FontId::new(12.0, FontRole::SerifBold.family());
+            let galley = painter.layout_no_wrap(letter.clone(), font, *color);
+            painter.galley(rect.center() - galley.size() * 0.5, galley, *color);
+        }
+        RowIcon::Path(kind) => {
+            let colors = path_colors(*kind);
+            painter.rect_filled(rect, radius, with_alpha(colors.base, 18));
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, with_alpha(colors.base, 60)),
+                StrokeKind::Inside,
+            );
+            let center_y = rect.center().y;
+            let x0 = rect.left() + 5.0;
+            let x1 = rect.right() - 5.0;
+            let stroke = Stroke::new(2.0, colors.base);
+            if *kind == PathKind::Secret {
+                let mut x = x0;
+                while x < x1 - 2.0 {
+                    let end = (x + 3.0).min(x1 - 2.0);
+                    painter.line_segment([pos2(x, center_y), pos2(end, center_y)], stroke);
+                    x += 5.0;
+                }
+            } else {
+                painter.line_segment([pos2(x0, center_y), pos2(x1, center_y)], stroke);
+            }
+            painter.add(egui::Shape::line(
+                vec![
+                    pos2(x1 - 4.0, center_y - 3.5),
+                    pos2(x1, center_y),
+                    pos2(x1 - 4.0, center_y + 3.5),
+                ],
+                Stroke::new(1.6, colors.base),
+            ));
+        }
+        RowIcon::Note(tone) => {
+            let colors = note_colors(*tone);
+            painter.rect_filled(rect, radius, colors.bg_top);
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, colors.border),
+                StrokeKind::Inside,
+            );
+            for (index, line_width) in [13.0_f32, 9.0_f32].iter().enumerate() {
+                let y = rect.center().y - 2.5 + index as f32 * 5.0;
+                painter.line_segment(
+                    [
+                        pos2(rect.left() + 6.0, y),
+                        pos2(rect.left() + 6.0 + *line_width, y),
+                    ],
+                    Stroke::new(1.4, colors.muted),
+                );
+            }
+        }
+        RowIcon::Anchor => {
+            painter.rect_filled(rect, radius, p.accent_soft);
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, p.accent_border),
+                StrokeKind::Inside,
+            );
+            let center = rect.center();
+            let diamond = [
+                pos2(center.x, center.y - 6.0),
+                pos2(center.x + 6.0, center.y),
+                pos2(center.x, center.y + 6.0),
+                pos2(center.x - 6.0, center.y),
+            ];
+            painter.add(egui::Shape::closed_line(
+                diamond.to_vec(),
+                Stroke::new(1.4, p.accent_bright),
+            ));
+            painter.circle_filled(center, 2.0, p.accent_bright);
+        }
+    }
+}
+
+fn entity_row(
+    ui: &mut Ui,
+    width: f32,
+    icon: &RowIcon,
+    title: &str,
+    sub: &str,
+    badge: Option<usize>,
+    selected: bool,
+) -> Response {
+    let p = palette();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 42.0), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let fill = if selected {
+        p.surface_selected
+    } else if hovered {
+        p.surface_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        p.accent_border
+    } else if hovered {
+        p.line
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    if stroke != Color32::TRANSPARENT {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+    }
+    let icon_rect = Rect::from_min_size(
+        pos2(rect.left() + 5.0, rect.center().y - 12.5),
+        vec2(25.0, 25.0),
+    );
+    paint_row_icon(&painter, icon_rect, icon);
+    let mut right = rect.right() - 6.0;
+    let chevron_x = right - 4.0;
+    let chevron_y = rect.center().y;
+    painter.add(egui::Shape::line(
+        vec![
+            pos2(chevron_x - 2.0, chevron_y - 4.0),
+            pos2(chevron_x + 2.0, chevron_y),
+            pos2(chevron_x - 2.0, chevron_y + 4.0),
+        ],
+        Stroke::new(1.4, p.faint),
+    ));
+    right -= 14.0;
+    if let Some(count) = badge {
+        let text = count.to_string();
+        let font = FontId::new(9.5, FontRole::MonoBold.family());
+        let galley = painter.layout_no_wrap(text, font, p.badge_text);
+        let pill_width = (galley.size().x + 10.0).max(19.0);
+        let pill = Rect::from_min_size(
+            pos2(right - pill_width, rect.center().y - 9.0),
+            vec2(pill_width, 18.0),
+        );
+        painter.rect_filled(pill, CornerRadius::same(6), p.badge_bg);
+        painter.rect_stroke(
+            pill,
+            CornerRadius::same(6),
+            Stroke::new(1.0, p.badge_border),
+            StrokeKind::Inside,
+        );
+        painter.galley(pill.center() - galley.size() * 0.5, galley, p.badge_text);
+        right -= pill_width + 6.0;
+    }
+    let text_left = icon_rect.right() + 8.0;
+    let text_width = (right - text_left).max(20.0);
+    let title_font = FontId::new(12.0, FontRole::SansBold.family());
+    let title_text = truncate_text(&painter, title, title_font.clone(), text_width);
+    let title_galley = painter.layout_no_wrap(title_text, title_font, p.text);
+    painter.galley(
+        pos2(text_left, rect.center().y - 12.5),
+        title_galley,
+        p.text,
+    );
+    let sub_font = FontId::new(10.0, FontRole::Sans.family());
+    let sub_text = truncate_text(&painter, sub, sub_font.clone(), text_width);
+    let sub_galley = painter.layout_no_wrap(sub_text, sub_font, p.muted);
+    painter.galley(pos2(text_left, rect.center().y + 1.5), sub_galley, p.muted);
+    response
+}

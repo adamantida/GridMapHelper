@@ -6,6 +6,7 @@
 pub mod app;
 pub mod assets;
 pub mod canvas;
+pub mod demo;
 pub mod geometry;
 pub mod model;
 pub mod persistence;
