@@ -1488,7 +1488,8 @@ fn input_field_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
             if let egui::Shape::Rect(rect_shape) = shape
                 && rect_shape.fill == fill
                 && rect_shape.rect.width() > 100.0
-                && rect_shape.rect.height() >= FIELD_HEIGHT - 0.5
+                && ((rect_shape.rect.height() - FIELD_HEIGHT).abs() < 0.5
+                    || rect_shape.rect.height() >= 60.0)
             {
                 rects.push(rect_shape.rect);
             }
@@ -2296,6 +2297,1651 @@ fn route_calculator_matrix_wheel_scrolls_horizontally_with_shift_and_vertically_
     assert_eq!(tab.history.undo_len(), 0);
 }
 
+// ======================================================================
+// Task 11 (QA): окно сохранения, шапка окна, тулбар и статусы.
+// ======================================================================
+
+mod task11_ui_tests {
+    use std::path::{Path, PathBuf};
+
+    use egui::{Context, Event};
+
+    use crate::app::{AppUiState, AtlasTab, SaveState, TabId, TabSet, set_project_title};
+    use crate::assets::{AssetStatus, encode_avif_rgba, encode_data_url};
+    use crate::demo::{DEMO_TITLE, demo_tab};
+    use crate::model::MAX_TITLE_CHARS;
+    use crate::persistence::{ProjectFile, read_project_file};
+    use crate::theme::StatusKind;
+    use crate::ui::*;
+
+    use super::{
+        escape_event, headless_ctx, input_with_events, pointer_button_event, run_ui_cleared,
+        run_ui_frame, screen_input, screen_input_size, text_shape_positions,
+    };
+
+    // ------------------------------------------------------------------
+    // file_slug
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_file_slug_transliterates_cyrillic_and_normalizes_separators() {
+        assert_eq!(file_slug("Земли Семи Ветров"), "zemli-semi-vetrov");
+        assert_eq!(file_slug("Старый перевал"), "staryy-pereval");
+        assert_eq!(
+            file_slug("Подземелья и драконы: Том 2!"),
+            "podzemelya-i-drakony-tom-2"
+        );
+        assert_eq!(file_slug("  !!! Привет, мир!!!  "), "privet-mir");
+        assert_eq!(file_slug("Ёлки-палки"), "elki-palki");
+        assert_eq!(file_slug("Dragon's Lair 2026"), "dragon-s-lair-2026");
+        assert_eq!(file_slug("  DRAGON  2026  "), "dragon-2026");
+        assert_eq!(file_slug("---Hello---World---"), "hello-world");
+        assert_eq!(file_slug("Подъезд и семья"), "podezd-i-semya");
+        assert_eq!(file_slug("ъь"), DEFAULT_FILE_SLUG);
+        assert_eq!(file_slug("Café"), "caf");
+        for (input, expected) in [
+            ("а", "a"),
+            ("б", "b"),
+            ("в", "v"),
+            ("г", "g"),
+            ("ґ", "g"),
+            ("д", "d"),
+            ("е", "e"),
+            ("ё", "e"),
+            ("э", "e"),
+            ("ж", "zh"),
+            ("з", "z"),
+            ("и", "i"),
+            ("і", "i"),
+            ("й", "y"),
+            ("к", "k"),
+            ("л", "l"),
+            ("м", "m"),
+            ("н", "n"),
+            ("о", "o"),
+            ("п", "p"),
+            ("р", "r"),
+            ("с", "s"),
+            ("т", "t"),
+            ("у", "u"),
+            ("ў", "u"),
+            ("ф", "f"),
+            ("х", "h"),
+            ("ц", "c"),
+            ("ч", "ch"),
+            ("ш", "sh"),
+            ("щ", "sch"),
+            ("ы", "y"),
+            ("ю", "yu"),
+            ("я", "ya"),
+            ("є", "ye"),
+            ("ї", "yi"),
+            ("ЯБЛОКО", "yabloko"),
+            ("ЩУКА", "schuka"),
+            ("ЁЖ", "ezh"),
+        ] {
+            assert_eq!(
+                file_slug(input),
+                expected,
+                "transliteration of {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn task11_file_slug_truncates_to_48_chars_and_trims_trailing_dash() {
+        assert_eq!(SLUG_MAX_CHARS, 48);
+        let plain = file_slug(&"a".repeat(80));
+        assert_eq!(plain, "a".repeat(48));
+        assert_eq!(plain.chars().count(), SLUG_MAX_CHARS);
+
+        let dashed = file_slug(&"ab ".repeat(20));
+        assert_eq!(dashed, format!("ab{}", "-ab".repeat(15)));
+        assert_eq!(dashed.chars().count(), 47);
+        assert!(!dashed.ends_with('-'));
+
+        let cyrillic = file_slug(&"щ".repeat(30));
+        assert_eq!(cyrillic, "sch".repeat(16));
+        assert_eq!(cyrillic.chars().count(), 48);
+    }
+
+    #[test]
+    fn task11_file_slug_falls_back_to_default_for_empty_or_untranslatable() {
+        assert_eq!(DEFAULT_FILE_SLUG, "gridmap-atlas");
+        for input in ["", "   ", "!!!", "---", "日本語", "ъь", "  ...  "] {
+            assert_eq!(
+                file_slug(input),
+                DEFAULT_FILE_SLUG,
+                "fallback for {input:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // validate_save_name / validate_save_folder
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_validate_save_name_adds_extension_once_and_keeps_spaces_and_cyrillic() {
+        assert_eq!(GRIDMAP_EXTENSION, "gridmap");
+        assert_eq!(GRIDMAP_SUFFIX, ".gridmap");
+        assert_eq!(validate_save_name("foo"), Ok("foo.gridmap".to_owned()));
+        assert_eq!(
+            validate_save_name("  my map  "),
+            Ok("my map.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.gridmap"),
+            Ok("foo.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.GRIDMAP"),
+            Ok("foo.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.Gridmap"),
+            Ok("foo.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.gridmap.gridmap"),
+            Ok("foo.gridmap.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("Атлас Мастера"),
+            Ok("Атлас Мастера.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("  Атлас — том 1  "),
+            Ok("Атлас — том 1.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("карта.gridmap"),
+            Ok("карта.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("gridmap"),
+            Ok("gridmap.gridmap".to_owned())
+        );
+    }
+
+    #[test]
+    fn task11_validate_save_name_rejects_empty_path_separators_and_invalid_chars() {
+        for input in ["", "   ", ".gridmap", " .gridmap ", "  .GRIDMAP  "] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::Empty),
+                "empty: {input:?}"
+            );
+        }
+        for input in [
+            "/",
+            "a/b",
+            "a\\b",
+            "dir/atlas.gridmap",
+            "dir\\atlas.gridmap",
+            "a / b",
+        ] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::PathSeparator),
+                "separator: {input:?}"
+            );
+        }
+        for bad in ['<', '>', ':', '"', '|', '?', '*'] {
+            let input = format!("bad{bad}name");
+            assert_eq!(
+                validate_save_name(&input),
+                Err(SaveNameError::InvalidCharacter),
+                "char {bad:?}"
+            );
+        }
+        for input in [
+            "bad\0name",
+            "bad\nname",
+            "bad\rname",
+            "bad\tname",
+            "bad\u{7f}name",
+        ] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::InvalidCharacter),
+                "control: {input:?}"
+            );
+        }
+        assert_eq!(
+            validate_save_name("bad/x.gridmap"),
+            Err(SaveNameError::PathSeparator)
+        );
+        assert_eq!(
+            validate_save_name("bad?x.gridmap"),
+            Err(SaveNameError::InvalidCharacter)
+        );
+    }
+
+    #[test]
+    fn task11_validate_save_name_rejects_trailing_dot_and_reserved_device_names() {
+        for input in ["foo.", "foo.gridmap.", "foo .", ".."] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::TrailingDot),
+                "trailing dot: {input:?}"
+            );
+        }
+        for name in ["CON", "con", "Con", "PRN", "prn", "AUX", "aux", "NUL", "nul"] {
+            assert_eq!(
+                validate_save_name(name),
+                Err(SaveNameError::ReservedName),
+                "reserved: {name:?}"
+            );
+        }
+        for number in 1..=9 {
+            for prefix in ["COM", "LPT", "com", "lpt"] {
+                let name = format!("{prefix}{number}");
+                assert_eq!(
+                    validate_save_name(&name),
+                    Err(SaveNameError::ReservedName),
+                    "reserved: {name:?}"
+                );
+            }
+        }
+        for input in [
+            "CON.gridmap",
+            "nul.gridmap",
+            "COM1.gridmap",
+            "lpt9.gridmap",
+            "con.txt",
+            "PRN.foo",
+        ] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::ReservedName),
+                "reserved with suffix: {input:?}"
+            );
+        }
+        for input in ["COM0", "COM10", "LPT0", "CONSOLE", "NULl", "com0.gridmap"] {
+            assert!(
+                validate_save_name(input).is_ok(),
+                "{input:?} must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn task11_validate_save_name_enforces_100_char_limit_and_messages_match_display() {
+        assert_eq!(MAX_SAVE_NAME_CHARS, 100);
+        let hundred = "a".repeat(100);
+        assert_eq!(
+            validate_save_name(&hundred),
+            Ok(format!("{hundred}.gridmap"))
+        );
+        assert_eq!(
+            validate_save_name(&format!("{hundred}.gridmap")),
+            Ok(format!("{hundred}.gridmap"))
+        );
+        let hundred_one = "a".repeat(101);
+        assert_eq!(
+            validate_save_name(&hundred_one),
+            Err(SaveNameError::TooLong)
+        );
+        assert_eq!(
+            validate_save_name(&format!("{hundred_one}.gridmap")),
+            Err(SaveNameError::TooLong)
+        );
+        let cyrillic_hundred = "я".repeat(100);
+        assert_eq!(
+            validate_save_name(&cyrillic_hundred),
+            Ok(format!("{cyrillic_hundred}.gridmap"))
+        );
+        let cyrillic_hundred_one = "я".repeat(101);
+        assert_eq!(
+            validate_save_name(&cyrillic_hundred_one),
+            Err(SaveNameError::TooLong)
+        );
+
+        for error in [
+            SaveNameError::Empty,
+            SaveNameError::PathSeparator,
+            SaveNameError::InvalidCharacter,
+            SaveNameError::ReservedName,
+            SaveNameError::TrailingDot,
+            SaveNameError::TooLong,
+        ] {
+            assert!(!error.message().is_empty());
+            assert_eq!(error.to_string(), error.message());
+        }
+    }
+
+    #[test]
+    fn task11_validate_save_folder_accepts_existing_directory_and_rejects_missing_or_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(validate_save_folder(dir.path()), Ok(()));
+
+        let missing = dir.path().join("missing-folder");
+        assert_eq!(
+            validate_save_folder(&missing),
+            Err(SavePathError::FolderUnavailable(missing.clone()))
+        );
+        assert!(
+            SavePathError::FolderUnavailable(missing.clone())
+                .message()
+                .contains(&missing.display().to_string())
+        );
+
+        let file = dir.path().join("not-a-folder.txt");
+        std::fs::write(&file, "content").expect("file must be written");
+        assert_eq!(
+            validate_save_folder(&file),
+            Err(SavePathError::NotADirectory(file.clone()))
+        );
+        assert!(
+            SavePathError::NotADirectory(file.clone())
+                .message()
+                .contains(&file.display().to_string())
+        );
+
+        let empty = Path::new("");
+        assert_eq!(
+            validate_save_folder(empty),
+            Err(SavePathError::FolderUnavailable(PathBuf::from("")))
+        );
+
+        let not_chosen = SavePathError::FolderNotChosen;
+        assert!(!not_chosen.message().is_empty());
+        for error in [
+            SavePathError::FolderNotChosen,
+            SavePathError::FolderUnavailable(missing.clone()),
+            SavePathError::NotADirectory(file.clone()),
+        ] {
+            assert_eq!(error.to_string(), error.message());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Режимы, состояние окна и plan_save
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_save_mode_defaults_availability_labels_and_open_for_prefill() {
+        assert_eq!(SaveMode::default(), SaveMode::NewFile);
+        assert_eq!(SaveMode::NewFile.label(), "Новый файл");
+        assert_eq!(SaveMode::Current.label(), "Сохранить в текущий");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let other_dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("gone");
+
+        let mut tab = AtlasTab::new(TabId::new(1));
+        assert_eq!(default_save_mode(&tab), SaveMode::NewFile);
+        assert!(mode_available(&tab, SaveMode::NewFile));
+        assert!(!mode_available(&tab, SaveMode::Current));
+        assert!(set_project_title(&mut tab, "  Земли Семи Ветров  "));
+
+        let mut state = SaveDialogState::default();
+        assert!(!state.open);
+        assert_eq!(state.tab_id, None);
+        assert_eq!(state.mode, SaveMode::NewFile);
+        assert_eq!(state.folder, None);
+        assert_eq!(state.file_name, "");
+        assert!(!state.name_edited);
+        assert!(state.recent_folders.is_empty());
+        assert!(!state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert_eq!((state.encoding_completed, state.encoding_total), (0, 0));
+
+        let recent = vec![
+            missing.clone(),
+            other_dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        ];
+        state.open_for(&tab, &recent, Some((2, 5)));
+        assert!(state.open);
+        assert_eq!(state.tab_id, Some(tab.tab_id));
+        assert_eq!(state.title, "  Земли Семи Ветров  ");
+        assert_eq!(state.mode, SaveMode::NewFile);
+        assert_eq!(state.folder.as_deref(), Some(other_dir.path()));
+        assert_eq!(state.file_name, "zemli-semi-vetrov");
+        assert!(!state.name_edited);
+        assert_eq!(state.recent_folders, recent);
+        assert!(!state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert_eq!((state.encoding_completed, state.encoding_total), (2, 5));
+
+        // Reopening resets stale transient flags.
+        state.error = Some("old error".to_owned());
+        state.overwrite_pending = true;
+        state.name_edited = true;
+        state.open_for(&tab, &recent, None);
+        assert_eq!(state.error, None);
+        assert!(!state.overwrite_pending);
+        assert!(!state.name_edited);
+        assert_eq!((state.encoding_completed, state.encoding_total), (0, 0));
+
+        // A saved tab defaults to Current and pre-fills the current file's folder.
+        let saved_path = dir.path().join("existing.gridmap");
+        tab.mark_saved_to(saved_path.clone());
+        assert_eq!(default_save_mode(&tab), SaveMode::Current);
+        assert!(mode_available(&tab, SaveMode::Current));
+        state.open_for(&tab, &recent, None);
+        assert_eq!(state.mode, SaveMode::Current);
+        assert_eq!(state.folder.as_deref(), Some(dir.path()));
+        assert_eq!(state.file_name, "zemli-semi-vetrov");
+        assert_eq!(state.tab_id, Some(tab.tab_id));
+
+        // Long titles are clipped to MAX_TITLE_CHARS in the dialog state and slug.
+        let mut long_tab = AtlasTab::new(TabId::new(2));
+        long_tab.project.title = "a".repeat(MAX_TITLE_CHARS + 40);
+        state.open_for(&long_tab, &[], None);
+        assert_eq!(state.title.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(state.file_name, "a".repeat(SLUG_MAX_CHARS));
+        assert_eq!(state.folder, None);
+
+        // close() drops transient flags but keeps the prepared fields.
+        state.overwrite_pending = true;
+        state.error = Some("error".to_owned());
+        state.name_edited = true;
+        let folder_before = state.folder.clone();
+        state.close();
+        assert!(!state.open);
+        assert!(!state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert!(!state.name_edited);
+        assert_eq!(state.folder, folder_before);
+        assert_eq!(state.title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn task11_plan_save_validates_folder_name_mode_and_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").expect("file must be written");
+
+        let mut tab = AtlasTab::new(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Path(SavePathError::FolderNotChosen))
+        );
+
+        state.folder = Some(dir.path().to_path_buf());
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Name(SaveNameError::Empty))
+        );
+
+        state.file_name = "bad/name".to_owned();
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Name(SaveNameError::PathSeparator))
+        );
+
+        state.file_name = "atlas".to_owned();
+        state.mode = SaveMode::Current;
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::NoCurrentFile)
+        );
+
+        state.mode = SaveMode::NewFile;
+        state.folder = Some(missing.clone());
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Path(SavePathError::FolderUnavailable(
+                missing.clone()
+            )))
+        );
+
+        state.folder = Some(file.clone());
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Path(SavePathError::NotADirectory(
+                file.clone()
+            )))
+        );
+
+        state.folder = Some(dir.path().to_path_buf());
+        state.file_name = "Мой атлас".to_owned();
+        let target = plan_save(&state, &tab).expect("valid new-file plan");
+        assert_eq!(target.path, dir.path().join("Мой атлас.gridmap"));
+        assert_eq!(target.name, "Мой атлас.gridmap");
+        assert_eq!(target.mode, SaveMode::NewFile);
+
+        state.file_name = "already.gridmap".to_owned();
+        let target = plan_save(&state, &tab).expect("name with suffix must not duplicate it");
+        assert_eq!(target.path, dir.path().join("already.gridmap"));
+        assert_eq!(target.name, "already.gridmap");
+
+        // Current mode ignores new-file fields and points at the tab's path.
+        let current_path = dir.path().join("existing.gridmap");
+        tab.current_path = Some(current_path.clone());
+        state.mode = SaveMode::Current;
+        state.folder = Some(missing.clone());
+        state.file_name = "bad/name".to_owned();
+        let target = plan_save(&state, &tab).expect("current mode must use the existing path");
+        assert_eq!(target.path, current_path);
+        assert_eq!(target.name, "existing.gridmap");
+        assert_eq!(target.mode, SaveMode::Current);
+
+        for error in [
+            SaveDialogError::Name(SaveNameError::Empty),
+            SaveDialogError::Path(SavePathError::FolderNotChosen),
+            SaveDialogError::Path(SavePathError::FolderUnavailable(missing.clone())),
+            SaveDialogError::Path(SavePathError::NotADirectory(file.clone())),
+            SaveDialogError::NoCurrentFile,
+            SaveDialogError::EncodingInProgress,
+        ] {
+            assert!(!error.message().is_empty());
+            assert_eq!(error.to_string(), error.message());
+        }
+        assert!(SaveDialogError::EncodingInProgress.message().contains("AVIF"));
+        assert_eq!(
+            SaveDialogError::from(SaveNameError::Empty),
+            SaveDialogError::Name(SaveNameError::Empty)
+        );
+        assert_eq!(
+            SaveDialogError::from(SavePathError::FolderNotChosen),
+            SaveDialogError::Path(SavePathError::FolderNotChosen)
+        );
+    }
+
+    #[test]
+    fn task11_plan_save_blocks_while_any_asset_is_encoding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert!(!encoding_in_progress(&tab));
+        let asset_id = tab.assets.keys().next().cloned().expect("demo asset");
+        for status in [
+            AssetStatus::Pending,
+            AssetStatus::Ready,
+            AssetStatus::Failed,
+        ] {
+            tab.assets.get_mut(&asset_id).expect("demo asset").status = status;
+            assert!(
+                !encoding_in_progress(&tab),
+                "status {status:?} must not block saving"
+            );
+            assert!(plan_save(&state, &tab).is_ok(), "status {status:?} must plan");
+        }
+        tab.assets.get_mut(&asset_id).expect("demo asset").status = AssetStatus::Encoding;
+        assert!(encoding_in_progress(&tab));
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::EncodingInProgress)
+        );
+        state.file_name = "bad/name".to_owned();
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::EncodingInProgress),
+            "encoding check comes before name validation"
+        );
+        tab.current_path = Some(dir.path().join("current.gridmap"));
+        state.mode = SaveMode::Current;
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::EncodingInProgress),
+            "encoding also blocks Current mode"
+        );
+    }
+
+    #[test]
+    fn task11_needs_overwrite_only_for_existing_new_file_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("exists.gridmap");
+        std::fs::write(&existing, "{}").expect("file must be written");
+        let target = |path: PathBuf, mode: SaveMode| SaveTarget {
+            path,
+            mode,
+            name: "atlas.gridmap".to_owned(),
+        };
+
+        assert!(needs_overwrite(&target(existing.clone(), SaveMode::NewFile)));
+        assert!(!needs_overwrite(&target(
+            dir.path().join("fresh.gridmap"),
+            SaveMode::NewFile
+        )));
+        assert!(!needs_overwrite(&target(existing.clone(), SaveMode::Current)));
+        assert!(!needs_overwrite(&target(
+            dir.path().join("fresh.gridmap"),
+            SaveMode::Current
+        )));
+    }
+
+    #[test]
+    fn task11_add_recent_folder_deduplicates_moves_to_front_and_caps_at_six() {
+        assert_eq!(MAX_RECENT_FOLDERS, 6);
+        let folder = |name: &str| PathBuf::from(format!("recent-{name}"));
+        let mut recent = Vec::new();
+        add_recent_folder(&mut recent, folder("a"));
+        add_recent_folder(&mut recent, folder("b"));
+        add_recent_folder(&mut recent, folder("c"));
+        assert_eq!(recent, vec![folder("c"), folder("b"), folder("a")]);
+        add_recent_folder(&mut recent, folder("a"));
+        assert_eq!(recent, vec![folder("a"), folder("c"), folder("b")]);
+        add_recent_folder(&mut recent, folder("a"));
+        assert_eq!(
+            recent,
+            vec![folder("a"), folder("c"), folder("b")],
+            "duplicate must not be stored twice"
+        );
+        for name in ["d", "e", "f", "g", "h"] {
+            add_recent_folder(&mut recent, folder(name));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_FOLDERS);
+        assert_eq!(
+            recent,
+            vec![
+                folder("h"),
+                folder("g"),
+                folder("f"),
+                folder("e"),
+                folder("d"),
+                folder("a"),
+            ]
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Статусы, заголовок окна, вспомогательные строки
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_status_text_kind_and_labels_follow_draft_dirty_saved() {
+        assert_eq!(save_state_label(SaveState::Draft), "Черновик");
+        assert_eq!(
+            save_state_label(SaveState::Dirty),
+            "Есть несохранённые изменения"
+        );
+        assert_eq!(save_state_label(SaveState::Saved), "Сохранено");
+
+        let mut tab = AtlasTab::new(TabId::new(1));
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(status_text(&tab), "Черновик");
+        assert_eq!(status_kind(&tab), StatusKind::Neutral);
+        assert!(!tab.dirty());
+
+        assert!(set_project_title(&mut tab, "Черновик с правкой"));
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(status_text(&tab), "Черновик");
+        assert_eq!(status_kind(&tab), StatusKind::Neutral);
+        assert!(tab.dirty());
+
+        tab.mark_saved();
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(status_kind(&tab), StatusKind::Saved);
+        assert!(!tab.dirty());
+
+        assert!(set_project_title(&mut tab, "Изменено после сохранения"));
+        assert_eq!(tab.save_state(), SaveState::Dirty);
+        assert_eq!(status_text(&tab), "Есть несохранённые изменения");
+        assert_eq!(status_kind(&tab), StatusKind::Dirty);
+        assert!(tab.dirty());
+
+        assert!(tab.undo());
+        assert_eq!(tab.project.title, "Черновик с правкой");
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(status_kind(&tab), StatusKind::Saved);
+
+        let path = PathBuf::from("C:/atlases/saved.gridmap");
+        tab.mark_saved_to(path.clone());
+        assert_eq!(tab.current_path, Some(path));
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(status_kind(&tab), StatusKind::Saved);
+    }
+
+    #[test]
+    fn task11_window_title_tracks_active_tab_and_dirty_marker() {
+        let mut tabs = TabSet::new();
+        assert_eq!(window_title(&tabs), "GridMapHelper");
+
+        let first = tabs.new_tab();
+        assert_eq!(window_title(&tabs), "Новый атлас — GridMapHelper");
+        {
+            let tab = tabs.get_mut(first).expect("first tab");
+            assert!(set_project_title(tab, "Земли Семи Ветров"));
+            assert_eq!(
+                window_title(&tabs),
+                "Земли Семи Ветров • — GridMapHelper"
+            );
+            tab.mark_saved();
+            assert_eq!(window_title(&tabs), "Земли Семи Ветров — GridMapHelper");
+        }
+
+        let second = tabs.new_tab();
+        {
+            let tab = tabs.get_mut(second).expect("second tab");
+            assert!(set_project_title(tab, "Второй атлас"));
+            tab.mark_saved();
+            assert!(set_project_title(tab, "Изменённый второй"));
+            assert_eq!(
+                window_title(&tabs),
+                "Изменённый второй • — GridMapHelper"
+            );
+            tab.mark_saved();
+        }
+        assert!(tabs.activate(first));
+        assert_eq!(window_title(&tabs), "Земли Семи Ветров — GridMapHelper");
+
+        let empty = tabs.new_tab();
+        {
+            let tab = tabs.get_mut(empty).expect("empty-title tab");
+            assert!(set_project_title(tab, "   "));
+            tab.mark_saved();
+        }
+        assert_eq!(window_title(&tabs), "Без названия — GridMapHelper");
+
+        let mut demo_tabs = TabSet::new();
+        let demo_id = demo_tabs.new_tab();
+        *demo_tabs.active_mut().expect("demo tab") = demo_tab(demo_id);
+        assert_eq!(
+            window_title(&demo_tabs),
+            format!("{DEMO_TITLE} — GridMapHelper")
+        );
+    }
+
+    #[test]
+    fn task11_shorten_path_and_save_path_preview_variants() {
+        assert_eq!(shorten_path("short", 10), "short");
+        assert_eq!(
+            shorten_path("abcdefghijklmnopqrstuvwxyz", 11),
+            "abcde…vwxyz"
+        );
+        assert_eq!(
+            shorten_path("abcdefghijklmnopqrstuvwxyz", 11)
+                .chars()
+                .count(),
+            11
+        );
+        assert_eq!(shorten_path("longer-than-limit", 5), "longer-than-limit");
+        assert_eq!(shorten_path("123456789", 9), "123456789");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().to_path_buf();
+        let mut state = SaveDialogState::default();
+        let mut tab = AtlasTab::new(TabId::new(1));
+        tab.current_path = Some(folder.join("current.gridmap"));
+        state.mode = SaveMode::Current;
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            folder.join("current.gridmap").display().to_string()
+        );
+        tab.current_path = None;
+        assert_eq!(save_path_preview(&state, &tab), "Текущий файл не выбран");
+
+        state.mode = SaveMode::NewFile;
+        state.folder = None;
+        state.file_name = String::new();
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            "Выберите папку и укажите имя файла"
+        );
+        state.file_name = "atlas".to_owned();
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            "Папка не выбрана · atlas.gridmap"
+        );
+        state.folder = Some(folder.clone());
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            folder.join("atlas.gridmap").display().to_string()
+        );
+        state.file_name = "bad/name".to_owned();
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            format!("{} (проверьте имя файла)", folder.display())
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // save_tab_to
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_save_tab_to_writes_file_updates_state_history_and_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(tab.history.undo_len(), 0);
+        let camera = tab.camera;
+        let target = SaveTarget {
+            path: dir.path().join("Мой атлас.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "Мой атлас.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &target, "Мой атлас").expect("save must succeed");
+
+        assert!(target.path.is_file());
+        assert_eq!(tab.project.title, "Мой атлас");
+        assert_eq!(tab.current_path.as_deref(), Some(target.path.as_path()));
+        assert_eq!(tab.saved_snapshot, Some(tab.project.clone()));
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert!(!tab.dirty());
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(tab.history.undo_len(), 1, "the title change is one history record");
+        assert_eq!(tab.history.redo_len(), 0);
+        assert_eq!(tab.camera, camera);
+
+        let loaded = read_project_file(&target.path).expect("saved atlas must load");
+        assert_eq!(loaded.project, tab.project);
+        assert_eq!(loaded.project.locations.len(), 3);
+        assert_eq!(loaded.project.paths.len(), 3);
+        assert_eq!(loaded.project.notes.len(), 2);
+        assert_eq!(loaded.viewport, Some(camera.to_viewport()));
+        assert_eq!(loaded.assets.len(), 3);
+        assert!(!loaded.saved_at.is_empty());
+
+        let text = std::fs::read_to_string(&target.path).expect("saved file must be readable");
+        let dto: ProjectFile =
+            serde_json::from_str(&text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(dto.project.title, "Мой атлас");
+        assert_eq!(dto.version, 1);
+        assert_eq!(dto.format, "gridmap-helper/project");
+        assert!(!dto.saved_at.is_empty());
+
+        // Undo reverts the title to the pre-save project and marks the tab dirty.
+        assert!(tab.undo());
+        assert_eq!(tab.project.title, DEMO_TITLE);
+        assert_eq!(tab.save_state(), SaveState::Dirty);
+        assert!(tab.dirty());
+        assert_eq!(status_text(&tab), "Есть несохранённые изменения");
+        assert_eq!(tab.current_path.as_deref(), Some(target.path.as_path()));
+        assert!(tab.redo());
+        assert_eq!(tab.project.title, "Мой атлас");
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert!(!tab.dirty());
+    }
+
+    #[test]
+    fn task11_save_tab_to_truncates_title_and_overwrites_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("atlas.gridmap");
+        let mut tab = demo_tab(TabId::new(1));
+
+        // Saving with the already-current title records no spurious history entry.
+        let target = SaveTarget {
+            path: path.clone(),
+            mode: SaveMode::NewFile,
+            name: "atlas.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &target, DEMO_TITLE).expect("first save must succeed");
+        assert_eq!(tab.history.undo_len(), 0);
+        let first_text = std::fs::read_to_string(&path).expect("saved file must be readable");
+        assert!(first_text.contains(DEMO_TITLE));
+
+        assert!(set_project_title(&mut tab, "Второй атлас"));
+        assert_eq!(tab.history.undo_len(), 1);
+        save_tab_to(&mut tab, &target, "Второй атлас").expect("overwrite must succeed");
+        assert_eq!(
+            tab.history.undo_len(),
+            1,
+            "saving an unchanged title adds no history record"
+        );
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        let second = read_project_file(&path).expect("overwritten file must load");
+        assert_eq!(second.project.title, "Второй атлас");
+        assert_eq!(second.project.locations.len(), 3);
+
+        // Titles longer than MAX_TITLE_CHARS are clipped for project, snapshot and file.
+        let long_title = "я".repeat(MAX_TITLE_CHARS + 25);
+        let clipped = "я".repeat(MAX_TITLE_CHARS);
+        save_tab_to(&mut tab, &target, &long_title).expect("long title save must succeed");
+        assert_eq!(tab.project.title, clipped);
+        assert_eq!(
+            tab.saved_snapshot.as_ref().map(|project| &project.title),
+            Some(&clipped)
+        );
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        let third = read_project_file(&path).expect("clipped-title file must load");
+        assert_eq!(third.project.title, clipped);
+
+        let fourth_target = SaveTarget {
+            path: dir.path().join("fresh.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "fresh.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &fourth_target, &long_title)
+            .expect("long title save to a new file must succeed");
+        assert_eq!(
+            tab.current_path.as_deref(),
+            Some(fourth_target.path.as_path())
+        );
+        assert!(fourth_target.path.is_file());
+        assert_eq!(tab.save_state(), SaveState::Saved);
+    }
+
+    #[test]
+    fn task11_save_tab_to_keeps_project_and_snapshot_on_write_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+        let camera_before = tab.camera;
+
+        let missing_target = SaveTarget {
+            path: dir.path().join("no-such-folder").join("atlas.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "atlas.gridmap".to_owned(),
+        };
+        let error = save_tab_to(&mut tab, &missing_target, "Новое имя")
+            .expect_err("missing folder must fail");
+        assert!(matches!(&error, SaveError::Write(_)));
+        assert!(error.message().starts_with("Не удалось сохранить атлас:"));
+        assert_eq!(error.to_string(), error.message());
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.camera, camera_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.history.redo_len(), 0);
+        assert!(!missing_target.path.exists());
+
+        // A directory at the target path fails at the rename step; no temp file remains.
+        let occupied = dir.path().join("occupied.gridmap");
+        std::fs::create_dir(&occupied).expect("directory must be created");
+        let dir_target = SaveTarget {
+            path: occupied.clone(),
+            mode: SaveMode::NewFile,
+            name: "occupied.gridmap".to_owned(),
+        };
+        let error = save_tab_to(&mut tab, &dir_target, "Ещё одно имя")
+            .expect_err("directory target must fail");
+        assert!(matches!(&error, SaveError::Write(_)));
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(occupied.is_dir());
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("tempdir must be readable")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("occupied.gridmap")]
+        );
+    }
+
+    #[test]
+    fn task11_save_tab_to_uses_avif_only_when_ready_and_falls_back_to_original() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let first_image = tab.project.locations[0].image.clone();
+        let original_url = tab
+            .assets
+            .get(&first_image)
+            .expect("demo asset")
+            .original_data_url
+            .clone();
+        assert!(original_url.starts_with("data:image/svg+xml;base64,"));
+        assert_eq!(
+            tab.assets.get(&first_image).expect("demo asset").status,
+            AssetStatus::Pending
+        );
+
+        // Pending assets are written with their original data URL.
+        let pending_target = SaveTarget {
+            path: dir.path().join("pending.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "pending.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &pending_target, "Исходник").expect("pending save must succeed");
+        let pending_text =
+            std::fs::read_to_string(&pending_target.path).expect("saved file must be readable");
+        let pending_dto: ProjectFile =
+            serde_json::from_str(&pending_text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(pending_dto.project.nodes[0].src, original_url);
+
+        // Failed encoding keeps the original data URL as well.
+        {
+            let asset = tab.assets.get_mut(&first_image).expect("demo asset");
+            asset.status = AssetStatus::Failed;
+            asset.avif_data_url = None;
+        }
+        let failed_target = SaveTarget {
+            path: dir.path().join("failed.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "failed.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &failed_target, "После ошибки")
+            .expect("failed-status save must succeed");
+        let failed_text =
+            std::fs::read_to_string(&failed_target.path).expect("saved file must be readable");
+        let failed_dto: ProjectFile =
+            serde_json::from_str(&failed_text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(failed_dto.project.nodes[0].src, original_url);
+
+        // A Ready asset with an AVIF data URL writes the AVIF and loads back as AVIF.
+        let rgba = [220u8; 8 * 8 * 4];
+        let avif = encode_avif_rgba(&rgba, 8, 8).expect("AVIF encoding must succeed in tests");
+        let avif_url = encode_data_url("image/avif", &avif);
+        {
+            let asset = tab.assets.get_mut(&first_image).expect("demo asset");
+            asset.avif_data_url = Some(avif_url.clone());
+            asset.status = AssetStatus::Ready;
+        }
+        let ready_target = SaveTarget {
+            path: dir.path().join("ready.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "ready.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &ready_target, "Готовый AVIF").expect("ready AVIF save must succeed");
+        let ready_text =
+            std::fs::read_to_string(&ready_target.path).expect("saved file must be readable");
+        let ready_dto: ProjectFile =
+            serde_json::from_str(&ready_text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(ready_dto.project.nodes[0].src, avif_url);
+        assert!(ready_text.contains("data:image/avif;base64,"));
+
+        let loaded = read_project_file(&ready_target.path).expect("saved AVIF atlas must load");
+        let loaded_location = &loaded.project.locations[0];
+        let loaded_asset = loaded
+            .assets
+            .get(&loaded_location.image)
+            .expect("loaded AVIF asset must exist");
+        assert_eq!(loaded_asset.original_data_url, avif_url);
+        assert_eq!(loaded_asset.status, AssetStatus::Ready);
+        assert_eq!((loaded_asset.width, loaded_asset.height), (8, 8));
+    }
+
+    // ------------------------------------------------------------------
+    // show_save_dialog (headless)
+    // ------------------------------------------------------------------
+
+    fn task11_dialog_frame(
+        ctx: &Context,
+        state: &mut SaveDialogState,
+        tab: &mut AtlasTab,
+    ) -> (SaveDialogAction, Vec<String>) {
+        let (action, output) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        let texts = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        (action, texts)
+    }
+
+    fn task11_click_dialog_label(
+        ctx: &Context,
+        state: &mut SaveDialogState,
+        tab: &mut AtlasTab,
+        label: &str,
+    ) -> SaveDialogAction {
+        let (_, output) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        let target = text_shape_positions(&output.shapes)
+            .into_iter()
+            .find(|info| info.text == label)
+            .map(|info| info.pos + info.size * 0.5)
+            .unwrap_or_else(|| panic!("save dialog must paint a «{label}» button"));
+        let now = ctx.input(|input| input.time);
+        let mut press = screen_input_size(1440.0, 1400.0);
+        press.time = Some(now + 1.0);
+        press.events = vec![
+            Event::PointerMoved(target),
+            pointer_button_event(target, true),
+        ];
+        let (press_action, _) = run_ui_frame(ctx, press, |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        assert_eq!(
+            press_action,
+            SaveDialogAction::None,
+            "press alone must not complete «{label}»"
+        );
+        let mut release = screen_input_size(1440.0, 1400.0);
+        release.time = Some(now + 1.05);
+        release.events = vec![pointer_button_event(target, false)];
+        let (action, _) = run_ui_frame(ctx, release, |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        action
+    }
+
+    #[test]
+    fn task11_show_save_dialog_closed_returns_none_and_escape_cancels() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        let project_before = tab.project.clone();
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_save_dialog(ui.ctx(), &mut state, &mut tab)
+        });
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(!state.open);
+        assert_eq!(tab.project, project_before);
+
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert!(state.open);
+        let (action, _) = run_ui_frame(&ctx, input_with_events(vec![escape_event()]), |ui| {
+            show_save_dialog(ui.ctx(), &mut state, &mut tab)
+        });
+        assert_eq!(action, SaveDialogAction::Cancel);
+        assert!(
+            state.open,
+            "show_save_dialog only reports Cancel; closing is the caller's job"
+        );
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), 0);
+        state.close();
+        assert!(!state.open);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_renders_fields_and_current_mode() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], Some((1, 2)));
+
+        let mut action = SaveDialogAction::None;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let (frame_action, frame_texts) = task11_dialog_frame(&ctx, &mut state, &mut tab);
+            assert_eq!(frame_action, SaveDialogAction::None);
+            action = frame_action;
+            texts = frame_texts;
+        }
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(state.open);
+        assert_eq!(state.title, DEMO_TITLE);
+        let slug = file_slug(DEMO_TITLE);
+        assert_eq!(state.file_name, slug);
+        assert_eq!((state.encoding_completed, state.encoding_total), (1, 2));
+        for expected in [
+            "СОХРАНЕНИЕ",
+            "Сохранить атлас",
+            "Название проекта",
+            "ДЕЙСТВИЕ",
+            "Новый файл",
+            "Сохранить в текущий",
+            "КУДА СОХРАНИТЬ",
+            "Выбрать папку…",
+            "Имя файла",
+            "Создать и сохранить",
+            "Отмена",
+            DEMO_TITLE,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "dialog must paint «{expected}», painted: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text == &slug),
+            "dialog must paint the slug field «{slug}»"
+        );
+        assert!(
+            texts.iter().any(|text| text == ".gridmap"),
+            "dialog must paint the extension suffix"
+        );
+        let preview = dir.path().join(format!("{slug}.gridmap")).display().to_string();
+        assert!(
+            texts.iter().any(|text| text == &preview),
+            "dialog must paint the path preview «{preview}»"
+        );
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Mode "Current" shows the existing path and the «Сохранить» primary label.
+        let current_path = dir.path().join("current.gridmap");
+        tab.current_path = Some(current_path.clone());
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.mode, SaveMode::Current);
+        let (frame_action, current_texts) = task11_dialog_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(frame_action, SaveDialogAction::None);
+        let current_line = format!("Текущий файл: {}", current_path.display());
+        assert!(
+            current_texts.iter().any(|text| text == &current_line),
+            "missing current path line: {current_texts:?}"
+        );
+        assert!(current_texts.iter().any(|text| text == "Сохранить"));
+        assert!(!current_texts.iter().any(|text| text == "Создать и сохранить"));
+        assert_eq!(state.mode, SaveMode::Current);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_renders_encoding_progress_error_and_overwrite_warning() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], Some((1, 2)));
+        state.error = Some("Тестовая ошибка записи".to_owned());
+        tab.assets
+            .values_mut()
+            .next()
+            .expect("demo asset")
+            .status = AssetStatus::Encoding;
+        let (action, texts) = task11_dialog_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Кодирование AVIF: 1 из 2.")),
+            "progress notice must be painted: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "Тестовая ошибка записи"));
+
+        let existing = dir.path().join("atlas.gridmap");
+        std::fs::write(&existing, "keep").expect("existing file must be written");
+        let mut overwrite_tab = demo_tab(TabId::new(2));
+        let mut overwrite_state = SaveDialogState::default();
+        overwrite_state.open_for(&overwrite_tab, &[dir.path().to_path_buf()], None);
+        overwrite_state.file_name = "atlas".to_owned();
+        overwrite_state.overwrite_pending = true;
+        let (action, texts) = task11_dialog_frame(&ctx, &mut overwrite_state, &mut overwrite_tab);
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("уже существует") && text.contains("atlas.gridmap")),
+            "overwrite warning must name the file: {texts:?}"
+        );
+        for expected in [
+            "Перезаписать",
+            "Отменить",
+            "Создать и сохранить",
+            "Отмена",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "overwrite dialog must paint «{expected}», painted: {texts:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep"
+        );
+        assert!(overwrite_state.open);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_primary_click_returns_save_without_writing() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        assert!(set_project_title(&mut tab, "Атлас Мастера"));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.title, "Атлас Мастера");
+        assert_eq!(state.file_name, "atlas-mastera");
+        let project_before = tab.project.clone();
+        let history_before = tab.history.undo_len();
+
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        let SaveDialogAction::Save {
+            tab_id,
+            target,
+            title,
+        } = action
+        else {
+            panic!("expected Save dialog action, got {action:?}");
+        };
+        assert_eq!(tab_id, tab.tab_id);
+        assert_eq!(title, "Атлас Мастера");
+        assert_eq!(target.path, dir.path().join("atlas-mastera.gridmap"));
+        assert_eq!(target.name, "atlas-mastera.gridmap");
+        assert_eq!(target.mode, SaveMode::NewFile);
+        assert!(
+            !target.path.exists(),
+            "show_save_dialog must not write the file itself"
+        );
+        assert!(state.open);
+        assert_eq!(state.error, None);
+        assert!(!state.overwrite_pending);
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), history_before);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_validates_name_folder_encoding_and_switches_modes() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+
+        // Empty name is rejected inline; no Save action and no file on disk.
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.folder.as_deref(), Some(dir.path()));
+        state.file_name.clear();
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(state.error.as_deref(), Some(SaveNameError::Empty.message()));
+        assert!(!state.overwrite_pending);
+        assert_eq!(tab.project, project_before);
+
+        // Invalid name keeps the dialog open with the specific validation message.
+        state.file_name = "bad/name".to_owned();
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(
+            state.error.as_deref(),
+            Some(SaveNameError::PathSeparator.message())
+        );
+        assert!(state.open);
+
+        // No folder chosen.
+        let mut no_folder = SaveDialogState::default();
+        no_folder.open_for(&tab, &[], None);
+        assert_eq!(no_folder.folder, None);
+        let action =
+            task11_click_dialog_label(&ctx, &mut no_folder, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        let expected = SavePathError::FolderNotChosen.message();
+        assert_eq!(no_folder.error.as_deref(), Some(expected.as_str()));
+        assert!(!no_folder.overwrite_pending);
+
+        // Folder disappeared after it was chosen.
+        state.file_name = "atlas".to_owned();
+        let vanished = dir.path().join("vanished");
+        state.folder = Some(vanished.clone());
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        let expected = SavePathError::FolderUnavailable(vanished).message();
+        assert_eq!(state.error.as_deref(), Some(expected.as_str()));
+        assert!(!state.overwrite_pending);
+        assert!(!dir.path().join("atlas.gridmap").exists());
+
+        // Mode chips switch the saving mode.
+        let current_path = dir.path().join("current.gridmap");
+        tab.current_path = Some(current_path);
+        let mut switch_state = SaveDialogState::default();
+        switch_state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(switch_state.mode, SaveMode::Current);
+        let action = task11_click_dialog_label(&ctx, &mut switch_state, &mut tab, "Новый файл");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(switch_state.mode, SaveMode::NewFile);
+        assert!(switch_state.open);
+        let action =
+            task11_click_dialog_label(&ctx, &mut switch_state, &mut tab, "Сохранить в текущий");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(switch_state.mode, SaveMode::Current);
+        assert!(switch_state.open);
+
+        // Encoding in progress blocks saving with a progress-aware inline message.
+        let mut encoding_tab = demo_tab(TabId::new(2));
+        let encoding_asset = encoding_tab
+            .assets
+            .keys()
+            .next()
+            .cloned()
+            .expect("demo asset");
+        encoding_tab
+            .assets
+            .get_mut(&encoding_asset)
+            .expect("demo asset")
+            .status = AssetStatus::Encoding;
+        let mut encoding_state = SaveDialogState::default();
+        encoding_state.open_for(&encoding_tab, &[dir.path().to_path_buf()], Some((1, 2)));
+        let action = task11_click_dialog_label(
+            &ctx,
+            &mut encoding_state,
+            &mut encoding_tab,
+            "Создать и сохранить",
+        );
+        assert_eq!(action, SaveDialogAction::None);
+        let expected = format!(
+            "{} ({} из {})",
+            SaveDialogError::EncodingInProgress.message(),
+            1,
+            2
+        );
+        assert_eq!(encoding_state.error.as_deref(), Some(expected.as_str()));
+        assert!(!encoding_state.overwrite_pending);
+        assert!(encoding_state.open);
+        assert_eq!(
+            encoding_tab
+                .assets
+                .get(&encoding_asset)
+                .expect("demo asset")
+                .status,
+            AssetStatus::Encoding,
+            "a blocked save must not change asset status"
+        );
+    }
+
+    #[test]
+    fn task11_show_save_dialog_overwrite_requires_confirmation_and_cancel_dismisses() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("atlas.gridmap");
+        std::fs::write(&existing, "keep-me").expect("existing file must be written");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        state.file_name = "atlas".to_owned();
+
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert!(state.open);
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep-me"
+        );
+
+        // Dismissing the overwrite warning leaves the dialog open without writing.
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Отменить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(!state.overwrite_pending);
+        assert!(state.open);
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep-me"
+        );
+
+        // Confirming the overwrite returns Save; the file is still untouched until App writes it.
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(state.overwrite_pending);
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Перезаписать");
+        let SaveDialogAction::Save {
+            tab_id,
+            target,
+            title,
+        } = action
+        else {
+            panic!("expected Save after overwrite confirmation, got {action:?}");
+        };
+        assert_eq!(tab_id, tab.tab_id);
+        assert_eq!(title, DEMO_TITLE);
+        assert_eq!(target.path, existing);
+        assert_eq!(target.mode, SaveMode::NewFile);
+        assert_eq!(target.name, "atlas.gridmap");
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep-me",
+            "writing is App's job, not show_save_dialog's"
+        );
+
+        // "Current" never asks for overwrite confirmation.
+        tab.mark_saved_to(existing.clone());
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.mode, SaveMode::Current);
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Сохранить");
+        let SaveDialogAction::Save { target, .. } = action else {
+            panic!("expected Save in Current mode, got {action:?}");
+        };
+        assert_eq!(target.mode, SaveMode::Current);
+        assert_eq!(target.path, existing);
+        assert_eq!(target.name, "atlas.gridmap");
+        assert!(!state.overwrite_pending);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_cancel_button_returns_cancel() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Отмена");
+        assert_eq!(action, SaveDialogAction::Cancel);
+        assert!(
+            state.open,
+            "show_save_dialog only reports Cancel; App closes the dialog"
+        );
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Шапка, тулбар и константы
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_top_bar_and_window_chrome_render_headless_without_actions() {
+        let ctx = headless_ctx();
+        let mut tabs = TabSet::new();
+        let tab_id = tabs.new_tab();
+        *tabs.active_mut().expect("new tab must be active") = demo_tab(tab_id);
+        let state = AppUiState::default();
+
+        let (action, output) =
+            run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+        assert_eq!(action, ChromeAction::None);
+        let texts: Vec<String> = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        for label in ["Файл", "Вид", "Репозиторий", "Справка"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "chrome must paint «{label}», painted: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.starts_with("Земли Семи")),
+            "chrome must paint the active tab title, painted: {texts:?}"
+        );
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
+            window_chrome(ui, &tabs, &state)
+        });
+        assert_eq!(action, ChromeAction::None);
+
+        let (action, output) =
+            run_ui_frame(&ctx, screen_input(), |ui| show_top_bar(ui, &tabs, &state));
+        assert_eq!(action, ChromeAction::None);
+        let texts: Vec<String> = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        for label in [
+            "Сохранить",
+            "Загрузить",
+            "Инспектор",
+            "Калькулятор",
+            "Черновик",
+            DEMO_TITLE,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "top bar must paint «{label}», painted: {texts:?}"
+            );
+        }
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_top_bar(ui, &tabs, &state)
+        });
+        assert_eq!(action, ChromeAction::None);
+
+        // Compact toolbar and narrow chrome with a dirty tab, flags and encoding progress.
+        assert!(set_project_title(
+            tabs.active_mut().expect("demo tab"),
+            "Грязный атлас"
+        ));
+        let compact_state = AppUiState {
+            inspector_open: false,
+            route_calculator_open: true,
+            shortcuts_open: false,
+            about_open: false,
+            maximized: true,
+            encoding: Some((1, 2)),
+        };
+        let action = run_ui_cleared(&ctx, screen_input_size(900.0, 400.0), |ui| {
+            window_chrome(ui, &tabs, &compact_state)
+        });
+        assert_eq!(action, ChromeAction::None);
+        let action = run_ui_cleared(&ctx, screen_input_size(1000.0, 400.0), |ui| {
+            show_top_bar(ui, &tabs, &compact_state)
+        });
+        assert_eq!(action, ChromeAction::None);
+
+        // Empty tab set renders empty-state labels without panicking.
+        let empty = TabSet::new();
+        let (action, output) =
+            run_ui_frame(&ctx, screen_input(), |ui| show_top_bar(ui, &empty, &state));
+        assert_eq!(action, ChromeAction::None);
+        let texts: Vec<String> = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        for label in ["Нет открытых атласов", "Нет вкладок"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "empty top bar must paint «{label}», painted: {texts:?}"
+            );
+        }
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
+            window_chrome(ui, &empty, &state)
+        });
+        assert_eq!(action, ChromeAction::None);
+
+        // Resize border areas render headlessly without panicking.
+        for _ in 0..2 {
+            run_ui_cleared(&ctx, screen_input(), |ui| show_resize_borders(ui.ctx()));
+        }
+    }
+
+    #[test]
+    fn task11_constants_and_projects_dir_match_shell_contract() {
+        assert_eq!(CHROME_HEIGHT, 38.0);
+        assert_eq!(TOP_BAR_HEIGHT, 64.0);
+        assert_eq!(SLUG_MAX_CHARS, 48);
+        assert_eq!(DEFAULT_FILE_SLUG, "gridmap-atlas");
+        assert_eq!(MAX_SAVE_NAME_CHARS, 100);
+        assert_eq!(MAX_RECENT_FOLDERS, 6);
+        assert_eq!(GRIDMAP_EXTENSION, "gridmap");
+        assert_eq!(GRIDMAP_SUFFIX, ".gridmap");
+
+        let dir = projects_dir();
+        assert_eq!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some("GridMapHelper")
+        );
+        assert_eq!(
+            github_available(),
+            GITHUB_URL.is_some_and(|url| !url.trim().is_empty())
+        );
+
+        let default_action = ChromeAction::default();
+        assert_eq!(default_action, ChromeAction::None);
+        assert!(!default_action.is_some());
+        assert!(!ChromeAction::None.is_some());
+        assert!(ChromeAction::NewProject.is_some());
+        assert!(ChromeAction::CloseTab(TabId::new(1)).is_some());
+    }
+}
+
 #[test]
 fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically() {
     let ctx = headless_ctx();
@@ -2567,7 +4213,11 @@ fn inspector_reverse_click_from_hours_to_path_name_preserves_hours_and_history()
     let mut state = InspectorState::default();
     let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     let fields = input_field_rects(&frame.shapes);
-    assert!(fields.len() >= 4, "path fields must render: {}", fields.len());
+    assert!(
+        fields.len() >= 4,
+        "path fields must render: {}",
+        fields.len()
+    );
     let name_rect = fields[0];
     let hours_rect = fields[3];
     assert!(hours_rect.top() > name_rect.top());
@@ -2614,7 +4264,7 @@ fn inspector_group_name_is_limited_to_sixty_chars_before_commit() {
     let name_shape = text_shape_positions(&typed.shapes)
         .into_iter()
         .map(|shape| shape.text)
-        .find(|text| text.starts_with('Г'))
+        .find(|text| text.chars().all(|ch| ch == 'Г') && text.chars().count() >= 10)
         .expect("typed group name must be painted");
     assert_eq!(name_shape.chars().count(), MAX_GROUP_NAME_CHARS);
     assert_eq!(name_shape, expected);
