@@ -2,6 +2,7 @@
 
 pub mod group;
 pub mod ids;
+pub mod layer_order;
 pub mod limits;
 pub mod location;
 pub mod note;
@@ -10,6 +11,7 @@ pub mod project;
 
 pub use group::{Group, GroupColor};
 pub use ids::{AnchorId, AssetId, GroupId, LocationId, NoteId, PathId, TabId};
+pub use layer_order::{LayerKind, layer_sort_key};
 pub use limits::*;
 pub use location::{Anchor, Location};
 pub use note::{Note, NoteAttachment, NoteTone};

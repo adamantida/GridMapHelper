@@ -6,16 +6,22 @@
 //! Подпись наследует `z_index` своего пути и находится над его линией; при равном
 //! `z_index`: пути, заметки, локации; внутри типа — обратный порядок массива.
 
+use std::collections::HashMap;
+
 use crate::model::{
-    AnchorId, Location, LocationId, Note, NoteId, Path, PathId, PathRouting, PathShape, Project,
+    AnchorId, LayerKind, Location, LocationId, Note, NoteId, Path, PathId, PathRouting, PathShape,
+    Project, layer_sort_key,
 };
 
 use super::base::{
     anchor_world_pos, anchor_world_pos_by_id, distance, location_card_rect, note_rect,
     resize_handle_center,
 };
-use super::labels::{PathLabel, layout_path_labels};
-use super::path::{PATH_HIT_TOLERANCE, path_geometry, resolved_waypoint_positions};
+use super::labels::{PathLabel, estimate_label_size, layout_path_labels_from_geometries};
+use super::path::{
+    PATH_HIT_TOLERANCE, PathGeometry, all_path_geometries, path_geometry,
+    resolved_waypoint_positions,
+};
 
 /// Радиус попадания в якорь (кнопка 28 px в макете).
 pub const ANCHOR_HIT_RADIUS: f32 = 14.0;
@@ -50,33 +56,36 @@ pub enum HitTarget {
 
 fn locations_top_first(project: &Project) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..project.locations.len()).collect();
-    indices.sort_by(|&a, &b| {
-        project.locations[b]
-            .z_index
-            .cmp(&project.locations[a].z_index)
-            .then_with(|| b.cmp(&a))
+    indices.sort_by_key(|&index| {
+        std::cmp::Reverse(layer_sort_key(
+            project.locations[index].z_index,
+            LayerKind::Location,
+            index,
+        ))
     });
     indices
 }
 
 fn notes_top_first(project: &Project) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..project.notes.len()).collect();
-    indices.sort_by(|&a, &b| {
-        project.notes[b]
-            .z_index
-            .cmp(&project.notes[a].z_index)
-            .then_with(|| b.cmp(&a))
+    indices.sort_by_key(|&index| {
+        std::cmp::Reverse(layer_sort_key(
+            project.notes[index].z_index,
+            LayerKind::Note,
+            index,
+        ))
     });
     indices
 }
 
 fn paths_top_first(project: &Project) -> Vec<usize> {
     let mut indices: Vec<usize> = (0..project.paths.len()).collect();
-    indices.sort_by(|&a, &b| {
-        project.paths[b]
-            .z_index
-            .cmp(&project.paths[a].z_index)
-            .then_with(|| b.cmp(&a))
+    indices.sort_by_key(|&index| {
+        std::cmp::Reverse(layer_sort_key(
+            project.paths[index].z_index,
+            LayerKind::Path,
+            index,
+        ))
     });
     indices
 }
@@ -221,16 +230,29 @@ pub fn hit_test_waypoint(
 ///
 /// `selected_location` и `selected_path` задают контекст выделения: ручка ресайза
 /// проверяется только у выбранной локации, waypoint-маркеры — только у выбранного
-/// пути. Подписи путей размещаются по размерам по умолчанию ([`layout_path_labels`]);
-/// для измеренных размеров используйте [`hit_test_with_labels`].
+/// пути. Подписи путей размещаются по размерам по умолчанию
+/// ([`super::labels::layout_path_labels`]); для измеренных размеров используйте
+/// [`hit_test_with_labels`].
 pub fn hit_test(
     project: &Project,
     point: [f32; 2],
     selected_location: Option<&LocationId>,
     selected_path: Option<&PathId>,
 ) -> Option<HitTarget> {
-    let labels = layout_path_labels(project);
-    hit_test_with_labels(project, point, selected_location, selected_path, &labels)
+    let geometries = all_path_geometries(project);
+    let labels = layout_path_labels_from_geometries(
+        project,
+        |path| estimate_label_size(&path.name, &path.duration),
+        &geometries,
+    );
+    hit_test_resolved(
+        project,
+        point,
+        selected_location,
+        selected_path,
+        &labels,
+        Some(&geometries),
+    )
 }
 
 /// Полный hit-test полотна с готовым списком подписей (например, измеренных canvas).
@@ -241,12 +263,33 @@ pub fn hit_test(
 /// и позиция пути в массиве): блок с большим `z_index` перекрывает подпись;
 /// перекрывающиеся подписи сортируются по `z_index` пути, при равенстве — обратный
 /// порядок массива путей. Подписи путей, отсутствующих в проекте, игнорируются.
+///
+/// Геометрия путей вычисляется лениво — только для блоков, чей ранг может
+/// перекрыть уже найденное попадание (подписи и блоки идут сверху вниз).
 pub fn hit_test_with_labels(
     project: &Project,
     point: [f32; 2],
     selected_location: Option<&LocationId>,
     selected_path: Option<&PathId>,
     labels: &[PathLabel],
+) -> Option<HitTarget> {
+    hit_test_resolved(
+        project,
+        point,
+        selected_location,
+        selected_path,
+        labels,
+        None,
+    )
+}
+
+fn hit_test_resolved(
+    project: &Project,
+    point: [f32; 2],
+    selected_location: Option<&LocationId>,
+    selected_path: Option<&PathId>,
+    labels: &[PathLabel],
+    geometries: Option<&HashMap<PathId, PathGeometry>>,
 ) -> Option<HitTarget> {
     if let Some(location_id) = hit_test_resize_handle(project, selected_location, point) {
         return Some(HitTarget::ResizeHandle { location_id });
@@ -272,13 +315,12 @@ pub fn hit_test_with_labels(
         else {
             continue;
         };
-        let rank = (
+        let (z, kind_rank, index) = layer_sort_key(
             project.paths[path_index].z_index,
-            2,
+            LayerKind::Path,
             path_index,
-            1,
-            label_index,
         );
+        let rank = (z, kind_rank, index, 1, label_index);
         consider_hit(
             &mut best,
             rank,
@@ -288,10 +330,19 @@ pub fn hit_test_with_labels(
         );
     }
     for block in blocks_top_first(project) {
+        let (z, kind_rank, index) = block.layer_key();
+        let rank = (z, kind_rank, index, 0, 0);
+        if best.as_ref().is_some_and(|(best_rank, _)| rank <= *best_rank) {
+            break;
+        }
         match block {
-            Block::Path(index, path) => {
-                let rank = (path.z_index, 2, index, 0, 0);
-                if let Some(geometry) = path_geometry(project, path)
+            Block::Path(_, path) => {
+                let geometry = if let Some(geometries) = geometries {
+                    geometries.get(&path.id).cloned()
+                } else {
+                    path_geometry(project, path)
+                };
+                if let Some(geometry) = geometry
                     && geometry.distance_to_point(point) <= PATH_HIT_TOLERANCE
                 {
                     consider_hit(
@@ -303,22 +354,22 @@ pub fn hit_test_with_labels(
                     );
                 }
             }
-            Block::Note(index, note) => {
+            Block::Note(_, note) => {
                 if note_rect(note).contains(point) {
                     consider_hit(
                         &mut best,
-                        (note.z_index, 1, index, 0, 0),
+                        rank,
                         HitTarget::Note {
                             note_id: note.id.clone(),
                         },
                     );
                 }
             }
-            Block::Location(index, location) => {
+            Block::Location(_, location) => {
                 if location_card_rect(location).contains(point) {
                     consider_hit(
                         &mut best,
-                        (location.z_index, 0, index, 0, 0),
+                        rank,
                         HitTarget::Location {
                             location_id: location.id.clone(),
                         },
@@ -349,11 +400,13 @@ enum Block<'a> {
 }
 
 impl Block<'_> {
-    fn sort_key(&self) -> (i32, u8, usize) {
+    fn layer_key(&self) -> (i32, u8, usize) {
         match self {
-            Block::Location(index, location) => (location.z_index, 0, *index),
-            Block::Note(index, note) => (note.z_index, 1, *index),
-            Block::Path(index, path) => (path.z_index, 2, *index),
+            Block::Location(index, location) => {
+                layer_sort_key(location.z_index, LayerKind::Location, *index)
+            }
+            Block::Note(index, note) => layer_sort_key(note.z_index, LayerKind::Note, *index),
+            Block::Path(index, path) => layer_sort_key(path.z_index, LayerKind::Path, *index),
         }
     }
 }
@@ -370,6 +423,6 @@ fn blocks_top_first(project: &Project) -> Vec<Block<'_>> {
     for (index, path) in project.paths.iter().enumerate() {
         blocks.push(Block::Path(index, path));
     }
-    blocks.sort_by_key(|block| std::cmp::Reverse(block.sort_key()));
+    blocks.sort_by_key(|block| std::cmp::Reverse(block.layer_key()));
     blocks
 }

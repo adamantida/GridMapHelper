@@ -18,7 +18,9 @@ use egui::{
 };
 
 use crate::app::actions::{self, ZOrderCommand};
-use crate::app::state::{BlockRef, InlineTarget, SelectModifiers, Selection, Toast, Tool};
+use crate::app::state::{
+    BlockRef, InlineTarget, SelectModifiers, Selection, Toast, Tool, group_of_block,
+};
 use crate::app::tab::AtlasTab;
 use crate::geometry::hit_test::{HitTarget, hit_test_with_labels};
 use crate::geometry::labels::PathLabel;
@@ -645,38 +647,11 @@ fn layer_items() -> Vec<ContextMenuItem> {
     ]
 }
 
-fn group_exists(project: &Project, group_id: &GroupId) -> bool {
-    project.groups.iter().any(|group| &group.id == group_id)
-}
-
-/// Группа, в которой состоит блок (если группа существует).
-fn group_of_location(project: &Project, id: &LocationId) -> Option<GroupId> {
-    project
-        .locations
-        .iter()
-        .find(|location| &location.id == id)
-        .and_then(|location| location.group_id.clone())
-        .filter(|group_id| group_exists(project, group_id))
-}
-
-/// Группа, в которой состоит заметка (если группа существует).
-fn group_of_note(project: &Project, id: &NoteId) -> Option<GroupId> {
-    project
-        .notes
-        .iter()
-        .find(|note| &note.id == id)
-        .and_then(|note| note.group_id.clone())
-        .filter(|group_id| group_exists(project, group_id))
-}
-
 /// Общая группа всех перечисленных блоков (если она одна и существует).
 fn common_group_of_blocks(project: &Project, blocks: &[BlockRef]) -> Option<GroupId> {
     let mut common: Option<GroupId> = None;
     for block in blocks {
-        let group_id = match block {
-            BlockRef::Location(id) => group_of_location(project, id)?,
-            BlockRef::Note(id) => group_of_note(project, id)?,
-        };
+        let group_id = group_of_block(project, block)?;
         match &common {
             Some(existing) if existing != &group_id => return None,
             Some(_) => {}
@@ -691,14 +666,14 @@ fn common_group_of_blocks(project: &Project, blocks: &[BlockRef]) -> Option<Grou
 pub fn selection_group_id(project: &Project, selection: &Selection) -> Option<GroupId> {
     match selection {
         Selection::Group(group_id) => {
-            if group_exists(project, group_id) {
+            if project.groups.iter().any(|group| &group.id == group_id) {
                 Some(group_id.clone())
             } else {
                 None
             }
         }
-        Selection::Location(id) => group_of_location(project, id),
-        Selection::Note(id) => group_of_note(project, id),
+        Selection::Location(id) => group_of_block(project, &BlockRef::Location(id.clone())),
+        Selection::Note(id) => group_of_block(project, &BlockRef::Note(id.clone())),
         Selection::Multi(_) => common_group_of_blocks(project, &selection.blocks(project)),
         Selection::None | Selection::Anchor(_) | Selection::Path(_) => None,
     }
@@ -708,16 +683,14 @@ pub fn selection_group_id(project: &Project, selection: &Selection) -> Option<Gr
 /// группе) и «Сгруппировать» (если текущее выделение содержит ≥2 блоков).
 fn block_group_items(
     project: &Project,
-    member_group: Option<&GroupId>,
+    member_group: Option<GroupId>,
     selection: &Selection,
 ) -> Vec<ContextMenuItem> {
     let mut actions = Vec::new();
-    if let Some(group_id) = member_group
-        && group_exists(project, group_id)
-    {
+    if let Some(group_id) = member_group {
         actions.push(ContextMenuItem::action(
             "Разгруппировать",
-            ContextCommand::Ungroup(group_id.clone()),
+            ContextCommand::Ungroup(group_id),
         ));
     }
     if selection.blocks(project).len() >= 2 {
@@ -753,11 +726,8 @@ fn location_menu(project: &Project, id: &LocationId, selection: &Selection) -> C
         ContextMenuItem::separator(),
     ];
     items.extend(layer_items());
-    items.extend(block_group_items(
-        project,
-        location.group_id.as_ref(),
-        selection,
-    ));
+    let member_group = group_of_block(project, &BlockRef::Location(id.clone()));
+    items.extend(block_group_items(project, member_group, selection));
     items.push(ContextMenuItem::separator());
     items.push(
         ContextMenuItem::action(
@@ -932,11 +902,8 @@ fn note_menu(project: &Project, id: &NoteId, selection: &Selection) -> ContextMe
     }
     items.push(ContextMenuItem::separator());
     items.extend(layer_items());
-    items.extend(block_group_items(
-        project,
-        note.group_id.as_ref(),
-        selection,
-    ));
+    let member_group = group_of_block(project, &BlockRef::Note(id.clone()));
+    items.extend(block_group_items(project, member_group, selection));
     items.push(ContextMenuItem::separator());
     items.push(
         ContextMenuItem::action("Удалить заметку", ContextCommand::DeleteNote(id.clone())).danger(),
@@ -1152,11 +1119,7 @@ pub fn context_target_for_click(
     }
     let keep_group = match &tab.selection {
         Selection::Group(group_id) => {
-            let member = match &block {
-                BlockRef::Location(id) => group_of_location(&tab.project, id),
-                BlockRef::Note(id) => group_of_note(&tab.project, id),
-            };
-            member.as_ref() == Some(group_id)
+            group_of_block(&tab.project, &block).as_ref() == Some(group_id)
         }
         _ => false,
     };

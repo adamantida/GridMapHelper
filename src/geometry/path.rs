@@ -1,7 +1,11 @@
 //! Формы линий (`Curved`, `Flex`, `Angular`), относительные waypoints, обход
 //! препятствий (`Around`), длина/середина/сэмплирование и наконечник пути.
 
-use crate::model::{AnchorId, MAX_WAYPOINTS, Path, PathRouting, PathShape, PathWaypoint, Project};
+use std::collections::HashMap;
+
+use crate::model::{
+    AnchorId, MAX_WAYPOINTS, Path, PathId, PathRouting, PathShape, PathWaypoint, Project,
+};
 
 use super::base::{
     ARROW_GAP, CubicCurve, EPSILON, Rect, add, anchor_world_pos_by_id, arrow_casing, arrow_core,
@@ -322,10 +326,13 @@ pub fn resolved_waypoint_positions(
 /// Геометрия пути по проекту: находит якоря A/B и препятствия `Around`
 /// (рамки всех локаций, кроме локаций source и target). `None`, если якорь не найден.
 pub fn path_geometry(project: &Project, path: &Path) -> Option<PathGeometry> {
-    let from_index = location_index_of_anchor(project, &path.from)?;
-    let to_index = location_index_of_anchor(project, &path.to)?;
     let a = anchor_world_pos_by_id(project, &path.from)?;
     let b = anchor_world_pos_by_id(project, &path.to)?;
+    if path.routing == PathRouting::Over {
+        return Some(build_over(a, b, path.shape, path.bend, &path.waypoints));
+    }
+    let from_index = location_index_of_anchor(project, &path.from)?;
+    let to_index = location_index_of_anchor(project, &path.to)?;
     let obstacles: Vec<Rect> = project
         .locations
         .iter()
@@ -334,6 +341,15 @@ pub fn path_geometry(project: &Project, path: &Path) -> Option<PathGeometry> {
         .map(|(_, location)| location_frame_rect(location))
         .collect();
     Some(path_geometry_with_obstacles(a, b, path, &obstacles))
+}
+
+/// Геометрии всех путей проекта (пути с несуществующими якорями пропускаются).
+pub(crate) fn all_path_geometries(project: &Project) -> HashMap<PathId, PathGeometry> {
+    project
+        .paths
+        .iter()
+        .filter_map(|path| path_geometry(project, path).map(|geometry| (path.id.clone(), geometry)))
+        .collect()
 }
 
 /// Геометрия пути между мировыми точками `a` и `b` с явными препятствиями.
@@ -558,66 +574,159 @@ fn build_around(
     waypoints: &[PathWaypoint],
     obstacles: &[Rect],
 ) -> PathGeometry {
+    if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+        return build_over(a, b, shape, bend, waypoints);
+    }
     let radius = corner_radius(shape);
-    let clearance_rects = expanded_obstacles(obstacles, 0.0);
-    if clearance_rects.is_empty() {
+    let mut has_obstacle = false;
+    let mut chord_blocked = false;
+    for obstacle in obstacles {
+        let Some(clearance) = clearance_rect(obstacle) else {
+            continue;
+        };
+        has_obstacle = true;
+        if point_strictly_inside(a, &clearance) || point_strictly_inside(b, &clearance) {
+            return build_over(a, b, shape, bend, waypoints);
+        }
+        if segment_hits_open_rect(a, b, &clearance) {
+            chord_blocked = true;
+        }
+    }
+    if !has_obstacle {
         return build_over(a, b, shape, bend, waypoints);
     }
-    let routing_rects = if radius > 0.0 {
-        expanded_obstacles(obstacles, radius)
-    } else {
-        clearance_rects.clone()
-    };
-    let Some(route) = visibility_route(a, b, &clearance_rects, &routing_rects) else {
-        return build_over(a, b, shape, bend, waypoints);
-    };
-    let route = simplify_route(&route);
-    if route.len() < 2 {
+    if !chord_blocked {
+        return straight_around_geometry(a, b, shape)
+            .unwrap_or_else(|| build_over(a, b, shape, bend, waypoints));
+    }
+
+    let pairs = obstacle_pairs(obstacles, radius);
+    if pairs.is_empty() {
         return build_over(a, b, shape, bend, waypoints);
     }
-    let segments = if shape == PathShape::Angular {
-        polyline_segments(&route)
-    } else {
-        fillet_route(&route, radius)
-    };
-    let dir = segments_end_dir(a, &segments);
+    let mut active = vec![false; pairs.len()];
+    for (index, (clearance, _)) in pairs.iter().enumerate() {
+        if segment_hits_open_rect(a, b, clearance) {
+            active[index] = true;
+        }
+    }
+
+    // Ленивое расширение набора препятствий: сначала только те, что пересекают хорду;
+    // остальные добавляются, только если найденный маршрут задевает их routing-rect.
+    loop {
+        let active_count = active.iter().filter(|&&is_active| is_active).count();
+        let mut clearance_rects = Vec::with_capacity(active_count);
+        let mut routing_rects = Vec::with_capacity(active_count);
+        for (index, (clearance, routing)) in pairs.iter().enumerate() {
+            if active[index] {
+                clearance_rects.push(*clearance);
+                routing_rects.push(*routing);
+            }
+        }
+        let Some(route) = visibility_route(a, b, &clearance_rects, &routing_rects) else {
+            return build_over(a, b, shape, bend, waypoints);
+        };
+        let route = simplify_route(&route);
+        if route.len() < 2 {
+            return build_over(a, b, shape, bend, waypoints);
+        }
+
+        let mut added_obstacle = false;
+        for (index, (_, routing)) in pairs.iter().enumerate() {
+            if active[index] {
+                continue;
+            }
+            if route_hits_rect(&route, routing) {
+                active[index] = true;
+                added_obstacle = true;
+            }
+        }
+        if added_obstacle {
+            continue;
+        }
+
+        let segments = if shape == PathShape::Angular {
+            polyline_segments(&route)
+        } else {
+            fillet_route(&route, radius)
+        };
+        let dir = segments_end_dir(a, &segments);
+        let full = PathGeometry {
+            start: a,
+            segments,
+            tip: b,
+            dir,
+            target: b,
+            shape,
+            routing: PathRouting::Around,
+        };
+        return match trim_path_end(full, ARROW_GAP) {
+            Some(trimmed) => trimmed,
+            None => build_over(a, b, shape, bend, waypoints),
+        };
+    }
+}
+
+fn valid_rect(rect: &Rect) -> bool {
+    rect.width > 0.0
+        && rect.height > 0.0
+        && rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+}
+
+fn clearance_rect(obstacle: &Rect) -> Option<Rect> {
+    let clearance = obstacle.inflate(ROUTE_CLEARANCE);
+    valid_rect(&clearance).then_some(clearance)
+}
+
+/// Канонически упорядоченные пары `(clearance, routing)` для препятствий:
+/// clearance = рамка + `ROUTE_CLEARANCE`, routing = clearance + радиус сглаживания.
+fn obstacle_pairs(obstacles: &[Rect], radius: f32) -> Vec<(Rect, Rect)> {
+    let mut pairs: Vec<(Rect, Rect)> = obstacles
+        .iter()
+        .filter_map(|obstacle| {
+            let clearance = clearance_rect(obstacle)?;
+            let routing = if radius > 0.0 {
+                obstacle.inflate(ROUTE_CLEARANCE + radius)
+            } else {
+                clearance
+            };
+            valid_rect(&routing).then_some((clearance, routing))
+        })
+        .collect();
+    pairs.sort_by(|(a, _), (b, _)| {
+        a.x.total_cmp(&b.x)
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| a.width.total_cmp(&b.width))
+            .then_with(|| a.height.total_cmp(&b.height))
+    });
+    pairs.dedup_by(|a, b| a.0 == b.0);
+    pairs
+}
+
+/// Прямая Around-геометрия для свободной хорды: отрезок A → tip (кончик за
+/// `ARROW_GAP` до B), без построения видимости-графа. `None`, если хорда короче
+/// `ARROW_GAP` (тогда вызывающий переходит на Over-fallback).
+fn straight_around_geometry(a: [f32; 2], b: [f32; 2], shape: PathShape) -> Option<PathGeometry> {
+    let dir = normalize_or_zero(sub(b, a));
     let full = PathGeometry {
         start: a,
-        segments,
+        segments: vec![PathSegment::Line { to: b }],
         tip: b,
         dir,
         target: b,
         shape,
         routing: PathRouting::Around,
     };
-    match trim_path_end(full, ARROW_GAP) {
-        Some(trimmed) => trimmed,
-        None => build_over(a, b, shape, bend, waypoints),
-    }
+    trim_path_end(full, ARROW_GAP)
 }
 
-fn expanded_obstacles(obstacles: &[Rect], extra_margin: f32) -> Vec<Rect> {
-    let margin = ROUTE_CLEARANCE + extra_margin;
-    let mut rects: Vec<Rect> = obstacles
-        .iter()
-        .map(|rect| rect.inflate(margin))
-        .filter(|rect| {
-            rect.width > 0.0
-                && rect.height > 0.0
-                && rect.x.is_finite()
-                && rect.y.is_finite()
-                && rect.width.is_finite()
-                && rect.height.is_finite()
-        })
-        .collect();
-    rects.sort_by(|a, b| {
-        a.x.total_cmp(&b.x)
-            .then_with(|| a.y.total_cmp(&b.y))
-            .then_with(|| a.width.total_cmp(&b.width))
-            .then_with(|| a.height.total_cmp(&b.height))
-    });
-    rects.dedup();
-    rects
+fn route_hits_rect(route: &[[f32; 2]], rect: &Rect) -> bool {
+    route
+        .windows(2)
+        .any(|pair| segment_hits_open_rect(pair[0], pair[1], rect))
 }
 
 fn point_strictly_inside(point: [f32; 2], rect: &Rect) -> bool {
@@ -736,6 +845,13 @@ fn segment_hits_open_rect(p: [f32; 2], q: [f32; 2], rect: &Rect) -> bool {
     let min_y = rect.y + inset;
     let max_y = rect.bottom() - inset;
     if min_x >= max_x || min_y >= max_y {
+        return false;
+    }
+    if p[0].max(q[0]) <= min_x
+        || p[0].min(q[0]) >= max_x
+        || p[1].max(q[1]) <= min_y
+        || p[1].min(q[1]) >= max_y
+    {
         return false;
     }
     let dx = q[0] - p[0];
