@@ -6700,6 +6700,9 @@ fn regression_t10_qa01_mouse_click_on_delete_item_does_not_confirm_in_same_frame
 
     let (_, _, dialog_outcome) = frame(input(), &mut tab, &mut state);
     assert_eq!(dialog_outcome, InputOutcome::default());
+    // egui 0.38 needs a sizing pass for a new Area before it becomes interactive.
+    let (_, _, dialog_outcome) = frame(input(), &mut tab, &mut state);
+    assert_eq!(dialog_outcome, InputOutcome::default());
     let menu = state.context_menu.clone().expect("menu must be open");
     let rect = menu.rect.expect("menu rect after rendering");
     let delete_y = menu_item_center_y(&menu, "Удалить локацию").expect("delete item");
