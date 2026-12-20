@@ -43,13 +43,19 @@ fn demo_project_matches_prototype_composition() {
     assert_close(pass.width, 372.0);
     assert_close(pass.aspect, 760.0 / 540.0);
     assert_eq!(pass.z_index, DEFAULT_BLOCK_Z);
-    assert_eq!(pass.group_id.as_ref().map(GroupId::as_str), Some(DEMO_GROUP_ID));
+    assert_eq!(
+        pass.group_id.as_ref().map(GroupId::as_str),
+        Some(DEMO_GROUP_ID)
+    );
 
     let harbor = &project.locations[1];
     assert_eq!(harbor.id.as_str(), DEMO_HARBOR_ID);
     assert_eq!(harbor.id.as_str(), "loc-harbor");
     assert_eq!(harbor.title, "Северная гавань");
-    assert_eq!(harbor.description, "Вольный порт, где начинаются все слухи.");
+    assert_eq!(
+        harbor.description,
+        "Вольный порт, где начинаются все слухи."
+    );
     assert_close(harbor.x, 120.0);
     assert_close(harbor.y, -300.0);
     assert_close(harbor.width, 318.0);
@@ -75,7 +81,13 @@ fn demo_project_matches_prototype_composition() {
     // Шесть якорей: по два на локацию, координаты нормализованы в [0, 1].
     let expected_anchors: [(&str, &str, &str, f32, f32); 6] = [
         ("loc-pass", "pin-pass-north", "Северные ворота", 0.84, 0.30),
-        ("loc-pass", "pin-pass-view", "Смотровая площадка", 0.64, 0.80),
+        (
+            "loc-pass",
+            "pin-pass-view",
+            "Смотровая площадка",
+            0.64,
+            0.80,
+        ),
         ("loc-harbor", "pin-harbor-pier", "Причал", 0.35, 0.398),
         (
             "loc-harbor",
@@ -84,8 +96,20 @@ fn demo_project_matches_prototype_composition() {
             0.73,
             0.55,
         ),
-        ("loc-observatory", "pin-obs-entry", "Вход в башню", 0.30, 0.76),
-        ("loc-observatory", "pin-obs-garden", "Сад камней", 0.77, 0.73),
+        (
+            "loc-observatory",
+            "pin-obs-entry",
+            "Вход в башню",
+            0.30,
+            0.76,
+        ),
+        (
+            "loc-observatory",
+            "pin-obs-garden",
+            "Сад камней",
+            0.77,
+            0.73,
+        ),
     ];
     let mut total_anchors = 0;
     for location in &project.locations {
@@ -190,7 +214,10 @@ fn demo_project_matches_prototype_composition() {
         "На перевале снова видели огни. Старый тракт перекрыт до рассвета — караван задержится на два дня."
     );
     assert_eq!(rumor.z_index, DEFAULT_BLOCK_Z);
-    assert_eq!(rumor.group_id.as_ref().map(GroupId::as_str), Some(DEMO_GROUP_ID));
+    assert_eq!(
+        rumor.group_id.as_ref().map(GroupId::as_str),
+        Some(DEMO_GROUP_ID)
+    );
     let attachment = rumor
         .attachment
         .as_ref()
@@ -256,11 +283,7 @@ fn demo_ids_are_unique_across_all_entities() {
             location.id
         );
         for anchor in &location.anchors {
-            assert!(
-                ids.insert(anchor.id.as_str()),
-                "дубликат ID: {}",
-                anchor.id
-            );
+            assert!(ids.insert(anchor.id.as_str()), "дубликат ID: {}", anchor.id);
         }
     }
     for path in &project.paths {
@@ -332,7 +355,11 @@ fn demo_assets_decode_embedded_svgs_with_clamped_width() {
 
         let data_url = encode_data_url("image/svg+xml", svg.as_bytes());
         assert_eq!(asset.original_data_url, data_url);
-        assert!(asset.original_data_url.starts_with("data:image/svg+xml;base64,"));
+        assert!(
+            asset
+                .original_data_url
+                .starts_with("data:image/svg+xml;base64,")
+        );
         let parsed = decode_data_url(&asset.original_data_url).expect("корректный SVG data URL");
         assert_eq!(parsed.media_type, "image/svg+xml");
         assert_eq!(parsed.bytes, svg.as_bytes());
@@ -352,7 +379,12 @@ fn demo_assets_decode_embedded_svgs_with_clamped_width() {
             decoded.width as usize * decoded.height as usize * 4
         );
         assert!(
-            decoded.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0),
+            decoded
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0),
             "растр демо-SVG не должен быть полностью прозрачным"
         );
     }
@@ -496,7 +528,10 @@ fn demo_project_is_a_valid_gridmap_v1_document() {
 fn demo_labels_are_free_of_cards_notes_and_each_other() {
     let project = demo_project();
     let obstacles = label_obstacles(&project);
-    assert_eq!(obstacles.len(), project.locations.len() + project.notes.len());
+    assert_eq!(
+        obstacles.len(),
+        project.locations.len() + project.notes.len()
+    );
     assert_eq!(obstacles.len(), 5);
 
     let labels = layout_path_labels_with(&project, |path| {

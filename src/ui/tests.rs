@@ -87,7 +87,7 @@ fn format_hours_value_handles_integers_fractions_rounding_and_non_finite() {
     assert_eq!(format_hours_value(80.0), "80");
     assert_eq!(format_hours_value(0.25), "0,25");
     assert_eq!(format_hours_value(0.1), "0,1");
-    assert_eq!(format_hours_value(3.14159), "3,14");
+    assert_eq!(format_hours_value(1.23456), "1,23");
     assert_eq!(format_hours_value(1.006), "1,01");
     assert_eq!(format_hours_value(0.996), "1");
     assert_eq!(format_hours_value(-2.5), "-2,5");
@@ -107,7 +107,7 @@ fn format_hours_appends_unit_and_handles_non_finite() {
     assert_eq!(format_hours(24.0), "24 ч");
     assert_eq!(format_hours(80.0), "80 ч");
     assert_eq!(format_hours(0.25), "0,25 ч");
-    assert_eq!(format_hours(3.14159), "3,14 ч");
+    assert_eq!(format_hours(1.23456), "1,23 ч");
     assert_eq!(format_hours(-1.5), "-1,5 ч");
     assert_eq!(format_hours(-24.0), "-24 ч");
     assert_eq!(format_hours(f32::NAN), "—");
@@ -193,7 +193,11 @@ fn plural_ru_handles_russian_cases_and_teens() {
         (122, "few"),
     ];
     for (n, expected) in cases {
-        assert_eq!(super::plural_ru(n, "one", "few", "many"), expected, "n = {n}");
+        assert_eq!(
+            super::plural_ru(n, "one", "few", "many"),
+            expected,
+            "n = {n}"
+        );
     }
 }
 
@@ -343,7 +347,10 @@ fn routes_empty_state_messages_are_specific_and_include_route_error() {
             RoutesEmptyState::IncompleteSelection,
             "Выберите, откуда и куда построить маршрут: нужны две разные локации.",
         ),
-        (RoutesEmptyState::SameLocation, "Откуда и куда совпадают. Выберите разные локации."),
+        (
+            RoutesEmptyState::SameLocation,
+            "Откуда и куда совпадают. Выберите разные локации.",
+        ),
         (
             RoutesEmptyState::NotCalculated,
             "Выберите локации и нажмите «Рассчитать» — покажем до 5 вариантов пути.",
@@ -575,7 +582,10 @@ fn confirm_dialog_renders_with_and_without_save_button_headless() {
     };
     assert_eq!(with_save.save_label.as_deref(), Some("Сохранить…"));
     assert_eq!(without_save.save_label, None);
-    assert_eq!(close_window.save_label.as_deref(), Some("Сохранить активную…"));
+    assert_eq!(
+        close_window.save_label.as_deref(),
+        Some("Сохранить активную…")
+    );
     assert!(matches!(
         &close_window.action,
         ConfirmAction::CloseWindow { .. }
@@ -827,10 +837,16 @@ fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
     assert_eq!(first.to, LocationId::from(DEMO_OBSERVATORY_ID));
     assert_close(first.total_hours, 48.0);
     assert_eq!(first.legs.len(), 1);
-    assert_eq!(first.path_ids(), vec![PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]);
+    assert_eq!(
+        first.path_ids(),
+        vec![PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]
+    );
     assert_eq!(first.legs[0].path_id, PathId::from(DEMO_SMUGGLERS_TRAIL_ID));
     assert_eq!(first.legs[0].from_location, LocationId::from(DEMO_PASS_ID));
-    assert_eq!(first.legs[0].to_location, LocationId::from(DEMO_OBSERVATORY_ID));
+    assert_eq!(
+        first.legs[0].to_location,
+        LocationId::from(DEMO_OBSERVATORY_ID)
+    );
     assert_close(first.legs[0].hours, 48.0);
 
     let second = &state.routes[1];
@@ -840,7 +856,10 @@ fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
     assert_eq!(second.legs.len(), 2);
     assert_eq!(
         second.path_ids(),
-        vec![PathId::from(DEMO_SALT_ROAD_ID), PathId::from(DEMO_FORGOTTEN_TRAIL_ID)]
+        vec![
+            PathId::from(DEMO_SALT_ROAD_ID),
+            PathId::from(DEMO_FORGOTTEN_TRAIL_ID)
+        ]
     );
     assert_eq!(second.legs[0].path_id, PathId::from(DEMO_SALT_ROAD_ID));
     assert_eq!(second.legs[0].from_location, LocationId::from(DEMO_PASS_ID));
@@ -850,7 +869,10 @@ fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
         second.legs[1].path_id,
         PathId::from(DEMO_FORGOTTEN_TRAIL_ID)
     );
-    assert_eq!(second.legs[1].from_location, LocationId::from(DEMO_HARBOR_ID));
+    assert_eq!(
+        second.legs[1].from_location,
+        LocationId::from(DEMO_HARBOR_ID)
+    );
     assert_eq!(
         second.legs[1].to_location,
         LocationId::from(DEMO_OBSERVATORY_ID)
@@ -1073,7 +1095,9 @@ fn route_calculator_scrolls_many_routes_and_large_matrix_headless() {
     assert_eq!(state.routes.len(), 1);
     assert_eq!(state.selected, Some(0));
     assert_eq!(
-        tab.route_highlight.as_ref().map(|highlight| highlight.len()),
+        tab.route_highlight
+            .as_ref()
+            .map(|highlight| highlight.len()),
         Some(23)
     );
 }
