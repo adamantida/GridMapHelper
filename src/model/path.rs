@@ -107,8 +107,9 @@ impl PathWaypoint {
 ///
 /// Число должно быть положительным целым или десятичным (разделитель `.` или `,`);
 /// регистр единицы не важен, пробелы по краям и между числом и единицей допускаются.
-/// Возвращает `None` для пустой строки, мусора, отсутствия единицы или
-/// неположительного/неконечного числа. Значение по умолчанию не подставляет.
+/// Возвращает `None` для пустой строки, мусора, отсутствия единицы,
+/// неположительного/неконечного числа или неконечного результата.
+/// Значение по умолчанию не подставляет.
 pub fn parse_duration_hours(duration: &str) -> Option<f32> {
     let trimmed = duration.trim();
     if trimmed.is_empty() {
@@ -129,7 +130,8 @@ pub fn parse_duration_hours(duration: &str) -> Option<f32> {
         _ => return None,
     };
 
-    Some(amount * hours_per_unit)
+    let hours = amount * hours_per_unit;
+    (hours.is_finite() && hours > 0.0).then_some(hours)
 }
 
 fn parse_positive_decimal(token: &str) -> Option<f32> {
