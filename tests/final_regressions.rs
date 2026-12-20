@@ -9,8 +9,8 @@ use image::{DynamicImage, Frame, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
-use gridmap_helper::app::actions::{self, LayerRef};
 use gridmap_helper::app::AtlasTab;
+use gridmap_helper::app::actions::{self, LayerRef};
 use gridmap_helper::assets::{
     AssetError, AssetStatus, AssetStore, DataUrlError, DecodeError, ImageAsset, PipelineEvent,
     WorkerPool, asset_id_from_hash, content_hash, decode_image, encode_avif_rgba, encode_data_url,
@@ -24,10 +24,10 @@ use gridmap_helper::geometry::{
     location_frame_rect, path_geometry,
 };
 use gridmap_helper::model::{
-    Anchor, AnchorId, AssetId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, LayerKind, Location, LocationId,
-    LOCATION_ASPECT_MAX, LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX, LOCATION_WIDTH_MIN, MAX_ATTACH,
-    MIN_ATTACH, Note, NoteId, NoteTone, Path, PathId, PathKind, PathRouting, PathShape, Project,
-    TabId, layer_sort_key,
+    Anchor, AnchorId, AssetId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, LOCATION_ASPECT_MAX,
+    LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX, LOCATION_WIDTH_MIN, LayerKind, Location, LocationId,
+    MAX_ATTACH, MIN_ATTACH, Note, NoteId, NoteTone, Path, PathId, PathKind, PathRouting, PathShape,
+    Project, TabId, layer_sort_key,
 };
 use gridmap_helper::persistence::{
     FORMAT_ID, FORMAT_VERSION, LoadError, ProjectFile, read_project_file, validate_project_file,
@@ -208,14 +208,22 @@ fn f01_probe_image_dimensions_reads_valid_formats_and_rejects_garbage() {
     }
 
     assert_eq!(probe_image_dimensions(&[]), None, "empty bytes");
-    assert_eq!(probe_image_dimensions(b"not an image at all"), None, "garbage");
-    assert_eq!(probe_image_dimensions(PNG_BROKEN), None, "broken PNG header");
-    assert_eq!(probe_image_dimensions(JPEG_BROKEN), None, "broken JPEG header");
     assert_eq!(
-        probe_image_dimensions(SVG_BROKEN),
+        probe_image_dimensions(b"not an image at all"),
         None,
-        "broken SVG body"
+        "garbage"
     );
+    assert_eq!(
+        probe_image_dimensions(PNG_BROKEN),
+        None,
+        "broken PNG header"
+    );
+    assert_eq!(
+        probe_image_dimensions(JPEG_BROKEN),
+        None,
+        "broken JPEG header"
+    );
+    assert_eq!(probe_image_dimensions(SVG_BROKEN), None, "broken SVG body");
     assert_eq!(
         probe_image_dimensions(AVIF_FTYP_ONLY),
         None,
@@ -248,10 +256,22 @@ fn f01_register_loaded_images_uses_probe_without_decoding() {
     assert_eq!(store.len(), 1);
 
     let rasters = [
-        ("image/jpeg", rgb_image(8, 6, [200, 40, 60], ImageFormat::Jpeg), (8, 6)),
-        ("image/webp", rgb_image(8, 6, [20, 60, 200], ImageFormat::WebP), (8, 6)),
+        (
+            "image/jpeg",
+            rgb_image(8, 6, [200, 40, 60], ImageFormat::Jpeg),
+            (8, 6),
+        ),
+        (
+            "image/webp",
+            rgb_image(8, 6, [20, 60, 200], ImageFormat::WebP),
+            (8, 6),
+        ),
         ("image/gif", gif_image(6, 4, [30, 180, 90, 255]), (6, 4)),
-        ("image/bmp", rgb_image(8, 6, [200, 180, 40], ImageFormat::Bmp), (8, 6)),
+        (
+            "image/bmp",
+            rgb_image(8, 6, [200, 180, 40], ImageFormat::Bmp),
+            (8, 6),
+        ),
     ];
     for (media_type, bytes, dimensions) in rasters {
         let url = encode_data_url(media_type, &bytes);
@@ -317,10 +337,7 @@ fn f01_loaded_corrupt_signatures_are_lazy_and_still_fail_decode() {
         .expect("AVIF signature must register lazily");
     let avif_asset = store.get(&avif_id).expect("lazily registered corrupt AVIF");
     assert_eq!(avif_asset.status, AssetStatus::Ready);
-    assert_eq!(
-        avif_asset.avif_data_url.as_deref(),
-        Some(avif_url.as_str())
-    );
+    assert_eq!(avif_asset.avif_data_url.as_deref(), Some(avif_url.as_str()));
     assert_eq!((avif_asset.width, avif_asset.height), (0, 0));
     assert!(avif_asset.thumbnail.is_none());
     assert!(decode_image(AVIF_FTYP_ONLY).is_err());
@@ -340,7 +357,10 @@ fn f01_loaded_corrupt_signatures_are_lazy_and_still_fail_decode() {
     assert!(garbage_store.is_empty());
     let err = register_loaded_image_from_data_url(&mut garbage_store, "data:image/png;base64,")
         .expect_err("empty payload must be rejected");
-    assert!(matches!(err, AssetError::DataUrl(DataUrlError::EmptyPayload)));
+    assert!(matches!(
+        err,
+        AssetError::DataUrl(DataUrlError::EmptyPayload)
+    ));
     assert!(garbage_store.is_empty());
 
     assert!(matches!(
@@ -480,13 +500,8 @@ fn f01_garbage_image_signature_is_still_rejected_by_validation_and_io() {
             ..
         }
     ));
-    let write_err = write_project_file(
-        dir.path().join("out.gridmap"),
-        &project,
-        &store,
-        None,
-    )
-    .expect_err("write garbage must fail");
+    let write_err = write_project_file(dir.path().join("out.gridmap"), &project, &store, None)
+        .expect_err("write garbage must fail");
     assert!(matches!(
         write_err,
         LoadError::ImageDecode {
@@ -546,7 +561,10 @@ fn f01_valid_roundtrip_keeps_asset_dimensions_and_statuses() {
         .expect("loaded AVIF asset");
     assert_eq!(loaded_avif.status, AssetStatus::Ready);
     assert_eq!((loaded_avif.width, loaded_avif.height), (20, 12));
-    assert_eq!(loaded_avif.avif_data_url.as_deref(), Some(avif_url.as_str()));
+    assert_eq!(
+        loaded_avif.avif_data_url.as_deref(),
+        Some(avif_url.as_str())
+    );
 }
 
 // ----------------------------------------------------------------------
@@ -986,7 +1004,11 @@ fn f02_around_routes_are_fast_correct_deterministic_and_avoid_obstacles() {
         .collect();
     let labels = layout_path_labels(&project);
     assert_eq!(labels.len(), project.paths.len());
-    assert_eq!(layout_path_labels(&project), labels, "labels are deterministic");
+    assert_eq!(
+        layout_path_labels(&project),
+        labels,
+        "labels are deterministic"
+    );
     let hit_point = [3300.0_f32, 2500.0_f32];
     assert_eq!(
         hit_test_with_labels(&project, hit_point, None, None, &labels),
@@ -1111,9 +1133,7 @@ fn f03_layer_kind_sort_key_and_layer_orders_are_consistent() {
     assert_eq!(layer_sort_key(-3, LayerKind::Path, 9), (-3, 2, 9));
     assert!(layer_sort_key(0, LayerKind::Location, 5) < layer_sort_key(0, LayerKind::Note, 0));
     assert!(layer_sort_key(0, LayerKind::Note, 0) < layer_sort_key(0, LayerKind::Path, 0));
-    assert!(
-        layer_sort_key(0, LayerKind::Location, 0) < layer_sort_key(0, LayerKind::Location, 1)
-    );
+    assert!(layer_sort_key(0, LayerKind::Location, 0) < layer_sort_key(0, LayerKind::Location, 1));
     assert!(layer_sort_key(-1, LayerKind::Path, 99) < layer_sort_key(0, LayerKind::Location, 0));
     assert!(layer_sort_key(2, LayerKind::Note, 99) < layer_sort_key(3, LayerKind::Note, 0));
     let mut keys = [
@@ -1257,7 +1277,10 @@ fn f03_hit_test_uses_reverse_layer_order_and_z_priority_for_labels() {
         title: "Hit notes".to_owned(),
         locations: vec![loc_a.clone()],
         paths: Vec::new(),
-        notes: vec![make_note("note-a", 50.0, 50.0), make_note("note-b", 50.0, 50.0)],
+        notes: vec![
+            make_note("note-a", 50.0, 50.0),
+            make_note("note-b", 50.0, 50.0),
+        ],
         groups: Vec::new(),
     };
     assert_eq!(
@@ -1281,7 +1304,10 @@ fn f03_hit_test_uses_reverse_layer_order_and_z_priority_for_labels() {
         0.0,
         300.0,
         1.5,
-        vec![make_anchor("pin-a", 0.2, 0.2), make_anchor("pin-b", 0.8, 0.8)],
+        vec![
+            make_anchor("pin-a", 0.2, 0.2),
+            make_anchor("pin-b", 0.8, 0.8),
+        ],
     );
     let path_1 = make_path(
         "way-1",
