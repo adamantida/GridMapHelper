@@ -17,11 +17,13 @@ use egui::{
 
 use crate::app::state::Tool;
 use crate::app::tab::AtlasTab;
+use crate::geometry::Camera;
 use crate::theme::FontRole;
 use crate::theme::palette::{ATLAS_MASTER, with_alpha};
 
 use super::input::{
-    CanvasState, InputOutcome, ZOOM_BUTTON_FACTOR, fit_atlas, reset_zoom_100, set_tool, zoom_by,
+    AnchorGhost, CanvasState, InputOutcome, ZOOM_BUTTON_FACTOR, fit_atlas, reset_zoom_100,
+    set_tool, zoom_by,
 };
 use super::text::{self, TextWrap};
 
@@ -159,8 +161,6 @@ pub struct ToolRailLayout {
     pub zoom_rect: Rect,
     /// Максимальная область плашки подсказки; `None`, если область слишком узкая.
     pub hint_rect: Option<Rect>,
-    /// Точка привязки тултипа справа от рельсы (левый центр).
-    pub tooltip_anchor: Pos2,
 }
 
 /// Раскладка плавающих элементов панели в области полотна `viewport`.
@@ -220,7 +220,6 @@ pub fn tool_rail_layout(viewport: Rect) -> ToolRailLayout {
         rail_rect,
         zoom_rect,
         hint_rect,
-        tooltip_anchor: pos2(rail_rect.right() + TOOLTIP_GAP, rail_rect.top()),
     }
 }
 
@@ -674,6 +673,38 @@ fn draw_hint(
     painter.galley(text_pos, galley, p.text_2);
 }
 
+/// Рисует призрак точки привязки (инструмент `P`) в экранных координатах.
+///
+/// Единственный владелец отрисовки призрака: `show_tool_rail` вызывает эту
+/// функцию на слое `Order::Middle` (поверх полотна, под плавающими панелями),
+/// когда `state.ghost` равен `Some`. Отдельный вызов из `App` не требуется;
+/// `render_canvas` призрак не рисует (в `CanvasOverlay` нет поля `ghost`).
+pub fn paint_anchor_ghost(painter: &Painter, viewport: Rect, camera: Camera, ghost: &AnchorGhost) {
+    let p = &ATLAS_MASTER;
+    let screen = camera.world_to_screen(ghost.world);
+    let center = pos2(viewport.min.x + screen[0], viewport.min.y + screen[1]);
+    let zoom = camera.zoom.clamp(0.35, 2.2);
+    let radius = 14.0 * zoom;
+    painter.circle_filled(center, radius + 9.0 * zoom, p.pin_ghost_halo);
+    painter.circle_filled(center, radius, p.pin_ghost_bg);
+    painter.circle_stroke(center, radius, Stroke::new(1.5 * zoom, p.pin_ghost_border));
+    let mut ring = Vec::with_capacity(25);
+    for step in 0..=24 {
+        let angle = step as f32 / 24.0 * std::f32::consts::TAU;
+        ring.push(center + vec2(angle.cos(), angle.sin()) * (radius + 4.0 * zoom));
+    }
+    painter.extend(egui::Shape::dashed_line(
+        &ring,
+        Stroke::new(1.2 * zoom, p.pin_ghost_border),
+        3.0 * zoom,
+        4.0 * zoom,
+    ));
+    let arm = 4.5 * zoom;
+    let stroke = Stroke::new(1.6 * zoom, p.pin_ghost_plus);
+    painter.line_segment([center + vec2(-arm, 0.0), center + vec2(arm, 0.0)], stroke);
+    painter.line_segment([center + vec2(0.0, -arm), center + vec2(0.0, arm)], stroke);
+}
+
 /// Рисует плавающую панель инструментов, блок масштаба и подсказку полотна.
 ///
 /// Вызывается после `render_canvas`/`show_inline_editor`/`show_context_menu`.
@@ -697,13 +728,14 @@ pub fn show_tool_rail(
     let mut hovered_button: Option<(usize, f32)> = None;
 
     // Призрак точки привязки рисуется на среднем слое: поверх полотна, но под
-    // плавающими панелями. Отдельный вызов paint_anchor_ghost из App не нужен.
+    // плавающими панелями. Владелец отрисовки призрака — этот модуль
+    // (`paint_anchor_ghost` + `show_tool_rail`); App вызывает только show_tool_rail.
     if let Some(ghost) = &state.ghost {
         let painter = ctx.layer_painter(egui::LayerId::new(
             Order::Middle,
             Id::unique("gridmap_anchor_ghost"),
         ));
-        super::input::paint_anchor_ghost(&painter, viewport, tab.camera, ghost);
+        paint_anchor_ghost(&painter, viewport, tab.camera, ghost);
     }
 
     let rail_area = egui::Area::new(Id::unique("gridmap_tool_rail"))

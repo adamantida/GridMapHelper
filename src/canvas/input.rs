@@ -15,7 +15,7 @@
 //! намерения (`Ctrl+S`, `Ctrl+O`, «Добавить изображение») возвращаются флагами
 //! [`InputOutcome`] — диалоги открывает `App`.
 
-use egui::{Color32, Context, Event, Key, Painter, PointerButton, Pos2, Rect, Vec2, pos2, vec2};
+use egui::{Context, Event, Key, PointerButton, Pos2, Rect, Vec2};
 
 use crate::app::actions::{self, PathError};
 use crate::app::state::{
@@ -26,17 +26,18 @@ use crate::geometry::base::Rect as WorldRect;
 use crate::geometry::hit_test::{HitTarget, hit_test_anchor, hit_test_with_labels};
 use crate::geometry::labels::PathLabel;
 use crate::geometry::{
-    Camera, DEFAULT_ZOOM, layout_path_labels, location_card_rect, location_image_rect, note_rect,
+    DEFAULT_ZOOM, layout_path_labels, location_card_rect, location_image_rect, note_rect,
     wheel_zoom_factor,
 };
 use crate::model::{AnchorId, LocationId, NoteId, PathId, Project};
-use crate::theme::palette::ATLAS_MASTER;
 
 use super::context_menu::{
     ContextMenuState, MenuKeyAction, apply_context_command, context_menu_for, menu_key_action,
     selection_group_id,
 };
 use super::render::{CanvasOverlay, DraftPath};
+
+pub use super::confirm::show_delete_confirmation;
 
 // ----------------------------------------------------------------------
 // Константы ввода
@@ -469,10 +470,6 @@ pub enum DeleteAction {
     Location(LocationId),
     /// Точка привязки и связанные с ней пути.
     Anchor(AnchorId),
-    /// Путь.
-    Path(PathId),
-    /// Заметка.
-    Note(NoteId),
     /// Участники группы или множественного выделения.
     Blocks(Vec<BlockRef>),
 }
@@ -510,10 +507,11 @@ pub struct CanvasState {
     pub context_menu: Option<ContextMenuState>,
     /// Ожидающее подтверждения удаление.
     pub pending_delete: Option<PendingDelete>,
+    /// Номер прохода egui, в котором создан `pending_delete` (защита от подтверждения
+    /// тем же `Enter`/`Space`, что активировал пункт меню). `None` — создан вне кадра.
+    pub pending_delete_pass: Option<u64>,
     /// Активный захват указателя (панорама, перетаскивание, рамка).
     pub capture: Option<PointerCapture>,
-    /// Последняя мировая позиция указателя внутри области полотна.
-    pub pointer_world: Option<[f32; 2]>,
     /// Удерживается ли `Space` для панорамы.
     pub space_down: bool,
 }
@@ -593,6 +591,10 @@ pub fn handle_canvas_input(
 
 /// То же, что [`handle_canvas_input`], с готовым списком подписей путей
 /// (например, измеренных `layout_canvas_labels(ctx, &project)`).
+///
+/// Ширины полей названия/времени подписи здесь оцениваются (как в
+/// `geometry::layout_path_labels`); для измеренных подписей используйте
+/// [`handle_canvas_input_with_measured_labels`] или [`handle_canvas_input_egui`].
 pub fn handle_canvas_input_with_labels(
     tab: &mut AtlasTab,
     state: &mut CanvasState,
@@ -600,8 +602,43 @@ pub fn handle_canvas_input_with_labels(
     input: &CanvasInput,
     labels: &[PathLabel],
 ) -> InputOutcome {
+    handle_canvas_input_internal(tab, state, viewport, input, labels, None)
+}
+
+fn measured_part_widths(ctx: &Context, project: &Project) -> super::layout::LabelPartWidths {
+    project
+        .paths
+        .iter()
+        .map(|path| (path.id.clone(), super::layout::label_part_widths(ctx, path)))
+        .collect()
+}
+
+/// То же, что [`handle_canvas_input`], с измеренными подписями
+/// (`layout_canvas_labels(ctx, &project)`) и измеренными ширинами полей подписи.
+///
+/// Двойной клик по подписи пути делит её на название/время по тем же измеренным
+/// ширинам, что `render_canvas` и [`super::inline_edit::inline_text_rect`].
+pub fn handle_canvas_input_with_measured_labels(
+    ctx: &Context,
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    viewport: Rect,
+    input: &CanvasInput,
+) -> InputOutcome {
+    let labels = super::render::layout_canvas_labels(ctx, &tab.project);
+    let part_widths = measured_part_widths(ctx, &tab.project);
+    handle_canvas_input_internal(tab, state, viewport, input, &labels, Some(&part_widths))
+}
+
+fn handle_canvas_input_internal(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    viewport: Rect,
+    input: &CanvasInput,
+    labels: &[PathLabel],
+    part_widths: Option<&super::layout::LabelPartWidths>,
+) -> InputOutcome {
     let mut outcome = InputOutcome::default();
-    state.pointer_world = None;
     if tab.inline_edit.is_some() || state.pending_delete.is_some() {
         state.space_down = input.space_down && !input.keyboard_captured;
         return outcome;
@@ -655,9 +692,6 @@ pub fn handle_canvas_input_with_labels(
         tab.camera
             .screen_to_world([position.x - viewport.min.x, position.y - viewport.min.y])
     });
-    if pointer_inside {
-        state.pointer_world = pointer_world;
-    }
     let primary_down = input.primary_down || (input.primary_pressed && !input.primary_released);
     let middle_down = input.middle_down || (input.middle_pressed && !input.middle_released);
 
@@ -732,11 +766,14 @@ pub fn handle_canvas_input_with_labels(
                 Tool::Select => outcome.merge(select_press(
                     tab,
                     state,
-                    position,
-                    world,
-                    input.modifiers,
-                    labels,
-                    input.primary_double_clicked,
+                    PressContext {
+                        screen: position,
+                        world,
+                        modifiers: input.modifiers,
+                        double_clicked: input.primary_double_clicked,
+                        labels,
+                        part_widths,
+                    },
                 )),
                 Tool::Point => outcome.merge(point_press(tab, state)),
                 Tool::Road => outcome.merge(road_press(tab, state, world)),
@@ -804,7 +841,13 @@ pub fn handle_canvas_input_with_labels(
         && let (Some(position), Some(world)) = (input.pointer, pointer_world)
         && viewport.contains(position)
     {
-        outcome.merge(try_double_click_inline(tab, state, world, labels));
+        outcome.merge(try_double_click_inline(
+            tab,
+            state,
+            world,
+            labels,
+            part_widths,
+        ));
     }
 
     outcome
@@ -815,6 +858,10 @@ pub fn handle_canvas_input_with_labels(
 /// Порядок вызова в кадре `App`: `handle_canvas_input_egui` → `render_canvas` →
 /// `show_inline_editor` → `show_context_menu` → `show_tool_rail` →
 /// `show_delete_confirmation`.
+///
+/// Когда открыто контекстное меню, все нажатия клавиш этого кадра потребляются из
+/// `ctx.input` после чтения: меню забирает клавиатуру, поэтому тот же `Enter`/`Space`
+/// не активирует открывшийся inline-редактор или подтверждение удаления ниже в кадре.
 pub fn handle_canvas_input_egui(
     ctx: &Context,
     viewport: Rect,
@@ -825,12 +872,35 @@ pub fn handle_canvas_input_egui(
         return InputOutcome::default();
     }
     let input = read_canvas_input(ctx, tab, state);
-    if state.context_menu.is_some() {
-        let labels: Vec<PathLabel> = Vec::new();
-        return handle_canvas_input_with_labels(tab, state, viewport, &input, &labels);
+    let menu_was_open = state.context_menu.is_some();
+    if menu_was_open && !input.keyboard_captured {
+        ctx.input_mut(|input| {
+            input
+                .events
+                .retain(|event| !matches!(event, Event::Key { pressed: true, .. }));
+        });
     }
+    let had_pending = state.pending_delete.is_some();
+    let had_inline = tab.inline_edit.is_some();
     let labels = super::render::layout_canvas_labels(ctx, &tab.project);
-    handle_canvas_input_with_labels(tab, state, viewport, &input, &labels)
+    let outcome = if menu_was_open {
+        handle_canvas_input_internal(tab, state, viewport, &input, &labels, None)
+    } else {
+        let part_widths = measured_part_widths(ctx, &tab.project);
+        handle_canvas_input_internal(tab, state, viewport, &input, &labels, Some(&part_widths))
+    };
+    if !had_pending && state.pending_delete.is_some() {
+        state.pending_delete_pass = Some(ctx.cumulative_pass_nr());
+    }
+    if !had_inline && let Some(edit) = &tab.inline_edit {
+        // Редактор открыт этим кадром (Enter/Space по пункту меню, двойной клик,
+        // создание пути/заметки): Enter этого же прохода не должен его коммитить.
+        let marker = (edit.target.clone(), ctx.cumulative_pass_nr());
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("gridmap_inline_edit_opened_pass"), marker);
+        });
+    }
+    outcome
 }
 
 // ----------------------------------------------------------------------
@@ -949,10 +1019,19 @@ fn try_double_click_inline(
     state: &mut CanvasState,
     world: [f32; 2],
     labels: &[PathLabel],
+    part_widths: Option<&super::layout::LabelPartWidths>,
 ) -> InputOutcome {
     let mut outcome = InputOutcome::default();
-    let Some(target) = super::inline_edit::inline_target_at_world(&tab.project, world, labels)
-    else {
+    let target = match part_widths {
+        Some(widths) => super::inline_edit::inline_target_at_world_with_widths(
+            &tab.project,
+            world,
+            labels,
+            widths,
+        ),
+        None => super::inline_edit::inline_target_at_world(&tab.project, world, labels),
+    };
+    let Some(target) = target else {
         return outcome;
     };
     tab.tool = Tool::Select;
@@ -963,18 +1042,32 @@ fn try_double_click_inline(
     outcome
 }
 
-fn select_press(
-    tab: &mut AtlasTab,
-    state: &mut CanvasState,
+#[derive(Clone, Copy)]
+struct PressContext<'a> {
     screen: Pos2,
     world: [f32; 2],
     modifiers: SelectModifiers,
-    labels: &[PathLabel],
     double_clicked: bool,
+    labels: &'a [PathLabel],
+    part_widths: Option<&'a super::layout::LabelPartWidths>,
+}
+
+fn select_press(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    press: PressContext<'_>,
 ) -> InputOutcome {
+    let PressContext {
+        screen,
+        world,
+        modifiers,
+        double_clicked,
+        labels,
+        part_widths,
+    } = press;
     let mut outcome = InputOutcome::default();
     if double_clicked && !modifiers.additive() && !modifiers.alt {
-        let inline = try_double_click_inline(tab, state, world, labels);
+        let inline = try_double_click_inline(tab, state, world, labels, part_widths);
         if inline.repaint {
             return inline;
         }
@@ -1635,6 +1728,7 @@ pub fn request_delete_location(
         message.push_str(" Прикреплённые заметки останутся на полотне.");
     }
     message.push_str(" Действие можно отменить кнопкой «Отменить».");
+    state.pending_delete_pass = None;
     state.pending_delete = Some(PendingDelete {
         title: format!("Удалить локацию «{title}»?"),
         message,
@@ -1700,6 +1794,7 @@ pub fn request_delete_anchor(
             }
         )
     };
+    state.pending_delete_pass = None;
     state.pending_delete = Some(PendingDelete {
         title: "Удалить точку привязки?".to_owned(),
         message,
@@ -1766,6 +1861,7 @@ pub fn request_delete_group(
     } else {
         group.name.trim()
     };
+    state.pending_delete_pass = None;
     state.pending_delete = Some(PendingDelete {
         title: format!("Удалить группу «{name}»?"),
         message: format!(
@@ -1792,6 +1888,7 @@ pub fn request_delete_blocks(
         return outcome;
     }
     let count = blocks.len();
+    state.pending_delete_pass = None;
     state.pending_delete = Some(PendingDelete {
         title: "Удалить выбранные блоки?".to_owned(),
         message: format!(
@@ -1813,6 +1910,7 @@ pub fn confirm_pending_delete(tab: &mut AtlasTab, state: &mut CanvasState) -> In
     let Some(pending) = state.pending_delete.take() else {
         return InputOutcome::default();
     };
+    state.pending_delete_pass = None;
     let mut outcome = InputOutcome::default();
     match pending.action {
         DeleteAction::Location(location_id) => {
@@ -1825,18 +1923,6 @@ pub fn confirm_pending_delete(tab: &mut AtlasTab, state: &mut CanvasState) -> In
             if actions::delete_anchor(tab, &anchor_id) {
                 outcome.repaint = true;
                 outcome.toast = Some(Toast::success("Точка и связанные пути удалены"));
-            }
-        }
-        DeleteAction::Path(path_id) => {
-            if actions::delete_path(tab, &path_id) {
-                outcome.repaint = true;
-                outcome.toast = Some(Toast::success("Путь удалён"));
-            }
-        }
-        DeleteAction::Note(note_id) => {
-            if actions::delete_note(tab, &note_id) {
-                outcome.repaint = true;
-                outcome.toast = Some(Toast::success("Заметка удалена"));
             }
         }
         DeleteAction::Blocks(blocks) => {
@@ -1867,190 +1953,9 @@ pub fn confirm_pending_delete(tab: &mut AtlasTab, state: &mut CanvasState) -> In
 /// Отменяет ожидающее удаление без изменения проекта.
 pub fn cancel_pending_delete(state: &mut CanvasState) -> InputOutcome {
     let mut outcome = InputOutcome::default();
+    state.pending_delete_pass = None;
     if state.pending_delete.take().is_some() {
         outcome.repaint = true;
     }
     outcome
-}
-
-fn modal_button(ui: &mut egui::Ui, width: f32, label: &str, primary: bool) -> bool {
-    let p = &ATLAS_MASTER;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), egui::Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    let (fill, stroke, text_color) = if primary {
-        (
-            if hovered {
-                Color32::from_rgba_unmultiplied(239, 129, 116, 54)
-            } else {
-                Color32::from_rgba_unmultiplied(239, 129, 116, 28)
-            },
-            p.danger_border,
-            p.danger_text,
-        )
-    } else {
-        (
-            if hovered { p.panel_3 } else { p.panel_2 },
-            p.line_strong,
-            p.text,
-        )
-    };
-    painter.rect_filled(rect, 9.0, fill);
-    painter.rect_stroke(
-        rect,
-        9.0,
-        egui::Stroke::new(1.0, stroke),
-        egui::StrokeKind::Inside,
-    );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        crate::theme::FontRole::SansBold.font_id(12.5),
-        text_color,
-    );
-    response.clicked()
-}
-
-/// Показывает модальное подтверждение удаления (`state.pending_delete`) по центру окна.
-///
-/// `Esc` — отмена, `Enter` — подтверждение, кнопки — мышью. Возвращает результат
-/// подтверждения/отмены для `App`; если ожидающего удаления нет — пустой результат.
-pub fn show_delete_confirmation(
-    ctx: &Context,
-    tab: &mut AtlasTab,
-    state: &mut CanvasState,
-) -> InputOutcome {
-    let Some(pending) = state.pending_delete.clone() else {
-        return InputOutcome::default();
-    };
-    let p = &ATLAS_MASTER;
-    let bounds = ctx.content_rect();
-    let width = 392.0;
-    let content_width = width - 40.0;
-    let message_style =
-        crate::canvas::text::TextStyle::new(crate::theme::FontRole::Sans, 12.5, 1.45, 0.0, false);
-    let message_galley = crate::canvas::text::layout_text(
-        ctx,
-        &pending.message,
-        message_style,
-        1.0,
-        p.text_2,
-        crate::canvas::text::TextWrap::width(content_width),
-    );
-    let message_height = message_galley.size().y;
-    let height = 20.0 + 24.0 + 10.0 + message_height + 20.0 + 34.0 + 20.0;
-    let top_left = pos2(
-        (bounds.center().x - width * 0.5).max(bounds.left() + 8.0),
-        (bounds.center().y - height * 0.5).max(bounds.top() + 8.0),
-    );
-    let mut confirm = false;
-    let mut cancel = false;
-    let area = egui::Area::new(egui::Id::unique("gridmap_delete_confirmation"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(top_left)
-        .movable(false)
-        .interactable(true)
-        .constrain(false);
-    area.show(ctx, |ui| {
-        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        let frame = egui::Frame::new()
-            .fill(p.panel_2)
-            .stroke(egui::Stroke::new(1.0, p.line_strong))
-            .corner_radius(egui::CornerRadius::same(16))
-            .inner_margin(egui::Margin::same(20))
-            .shadow(egui::Shadow {
-                offset: [0, 20],
-                blur: 40,
-                spread: 0,
-                color: Color32::from_black_alpha(170),
-            });
-        frame.show(ui, |ui| {
-            ui.set_min_width(content_width);
-            ui.set_max_width(content_width);
-            let (title_rect, _) =
-                ui.allocate_exact_size(vec2(content_width, 24.0), egui::Sense::hover());
-            ui.painter().text(
-                pos2(title_rect.left(), title_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                &pending.title,
-                crate::theme::FontRole::SerifBold.font_id(18.0),
-                p.text,
-            );
-            ui.add_space(10.0);
-            let (msg_rect, _) =
-                ui.allocate_exact_size(vec2(content_width, message_height), egui::Sense::hover());
-            ui.painter()
-                .galley(msg_rect.left_top(), message_galley.clone(), p.text_2);
-            ui.add_space(20.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
-                let button_width = (content_width - 10.0) * 0.5;
-                if modal_button(ui, button_width, &pending.cancel_label, false) {
-                    cancel = true;
-                }
-                if modal_button(ui, button_width, &pending.confirm_label, true) {
-                    confirm = true;
-                }
-            });
-        });
-    });
-    if cancel {
-        return cancel_pending_delete(state);
-    }
-    if confirm {
-        return confirm_pending_delete(tab, state);
-    }
-    let (escape, enter) = ctx.input(|input| {
-        (
-            input.key_pressed(Key::Escape),
-            input.key_pressed(Key::Enter) || input.key_pressed(Key::Space),
-        )
-    });
-    if escape {
-        return cancel_pending_delete(state);
-    }
-    if enter {
-        return confirm_pending_delete(tab, state);
-    }
-    InputOutcome::default()
-}
-
-// ----------------------------------------------------------------------
-// Отрисовка призрака точки (render.rs не рисует ghost)
-// ----------------------------------------------------------------------
-
-/// Рисует призрак точки привязки поверх полотна в экранных координатах.
-///
-/// `render_canvas` не знает о призраке (в `CanvasOverlay` нет поля `ghost`),
-/// поэтому `App` вызывает эту функцию после `render_canvas` тем же painter'ом
-/// (или на слое переднего плана), когда `state.ghost` равен `Some`.
-pub fn paint_anchor_ghost(painter: &Painter, viewport: Rect, camera: Camera, ghost: &AnchorGhost) {
-    let p = &ATLAS_MASTER;
-    let screen = camera.world_to_screen(ghost.world);
-    let center = pos2(viewport.min.x + screen[0], viewport.min.y + screen[1]);
-    let zoom = camera.zoom.clamp(0.35, 2.2);
-    let radius = 14.0 * zoom;
-    painter.circle_filled(center, radius + 9.0 * zoom, p.pin_ghost_halo);
-    painter.circle_filled(center, radius, p.pin_ghost_bg);
-    painter.circle_stroke(
-        center,
-        radius,
-        egui::Stroke::new(1.5 * zoom, p.pin_ghost_border),
-    );
-    let mut ring = Vec::with_capacity(25);
-    for step in 0..=24 {
-        let angle = step as f32 / 24.0 * std::f32::consts::TAU;
-        ring.push(center + vec2(angle.cos(), angle.sin()) * (radius + 4.0 * zoom));
-    }
-    painter.extend(egui::Shape::dashed_line(
-        &ring,
-        egui::Stroke::new(1.2 * zoom, p.pin_ghost_border),
-        3.0 * zoom,
-        4.0 * zoom,
-    ));
-    let arm = 4.5 * zoom;
-    let stroke = egui::Stroke::new(1.6 * zoom, p.pin_ghost_plus);
-    painter.line_segment([center + vec2(-arm, 0.0), center + vec2(arm, 0.0)], stroke);
-    painter.line_segment([center + vec2(0.0, -arm), center + vec2(0.0, arm)], stroke);
 }
