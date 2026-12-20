@@ -1414,8 +1414,8 @@ fn run_ui_frame<R>(
     let texture_ids_set: Vec<egui::TextureId> = output
         .textures_delta
         .set
-        .iter()
-        .map(|(texture_id, _)| *texture_id)
+        .keys()
+        .copied()
         .collect();
     let shapes = std::mem::take(&mut output.shapes);
     output.textures_delta.clear();
@@ -1542,7 +1542,10 @@ fn click_inspector(
     tab: &mut AtlasTab,
     state: &mut InspectorState,
 ) -> FrameOutput {
-    let press = raw_events_tall(vec![Event::PointerMoved(pos), pointer_button_event(pos, true)]);
+    let press = raw_events_tall(vec![
+        Event::PointerMoved(pos),
+        pointer_button_event(pos, true),
+    ]);
     let _ = inspector_frame(ctx, press, tab, state);
     let release = raw_events_tall(vec![pointer_button_event(pos, false)]);
     inspector_frame(ctx, release, tab, state).1
@@ -1697,7 +1700,10 @@ fn inspector_tab_transition_commits_title_and_commit_pending_commits_description
     let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     assert_eq!(response.delete_request, None);
     let fields = input_field_rects(&frame.shapes);
-    assert!(fields.len() >= 2, "title and description fields must render");
+    assert!(
+        fields.len() >= 2,
+        "title and description fields must render"
+    );
     let title_rect = fields[0];
     let desc_rect = fields[1];
     assert_close(title_rect.height(), FIELD_HEIGHT);
@@ -1742,9 +1748,15 @@ fn inspector_tab_transition_commits_title_and_commit_pending_commits_description
     );
     assert_eq!(tab.history.undo_len(), 1);
     assert!(state.commit_pending(&mut tab));
-    assert_eq!(demo_location(&tab, DEMO_PASS_ID).description, new_description);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        new_description
+    );
     assert_eq!(tab.history.undo_len(), 2);
-    assert!(!state.commit_pending(&mut tab), "second commit has no draft");
+    assert!(
+        !state.commit_pending(&mut tab),
+        "second commit has no draft"
+    );
 }
 
 #[test]
@@ -1819,10 +1831,7 @@ fn inspector_collapsing_section_commits_title_draft() {
     assert_eq!(tab.history.undo_len(), 0);
 
     let _ = click_inspector(&ctx, header_click, &mut tab, &mut state);
-    assert_eq!(
-        demo_location(&tab, DEMO_PASS_ID).title,
-        "Свёрнутый перевал"
-    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Свёрнутый перевал");
     assert_eq!(tab.history.undo_len(), 1);
     assert!(
         !state.commit_pending(&mut tab),
@@ -1831,7 +1840,11 @@ fn inspector_collapsing_section_commits_title_draft() {
 
     let (_, collapsed) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     let texts = text_shape_positions(&collapsed.shapes);
-    assert!(texts.iter().any(|shape| shape.text == "НАЗВАНИЕ И ОПИСАНИЕ"));
+    assert!(
+        texts
+            .iter()
+            .any(|shape| shape.text == "НАЗВАНИЕ И ОПИСАНИЕ")
+    );
     assert!(
         !texts
             .iter()
@@ -1858,16 +1871,25 @@ fn inspector_switching_tab_without_commit_pending_discards_previous_draft() {
     assert!(!fields.is_empty());
     let _ = click_inspector(&ctx, fields[0].center(), &mut tab_one, &mut state);
     let _ = type_into_focused(&ctx, "Черновик первой вкладки", &mut tab_one, &mut state);
-    assert_eq!(demo_location(&tab_one, DEMO_PASS_ID).title, "Старый перевал");
+    assert_eq!(
+        demo_location(&tab_one, DEMO_PASS_ID).title,
+        "Старый перевал"
+    );
 
     // Switching the active tab without commit_pending drops the old tab's draft.
     let _ = inspector_frame(&ctx, tall_screen_input(), &mut tab_two, &mut state);
-    assert_eq!(demo_location(&tab_one, DEMO_PASS_ID).title, "Старый перевал");
+    assert_eq!(
+        demo_location(&tab_one, DEMO_PASS_ID).title,
+        "Старый перевал"
+    );
     assert_eq!(tab_one.history.undo_len(), 0);
     assert!(!state.commit_pending(&mut tab_one));
 
     let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab_one, &mut state);
-    assert_eq!(demo_location(&tab_one, DEMO_PASS_ID).title, "Старый перевал");
+    assert_eq!(
+        demo_location(&tab_one, DEMO_PASS_ID).title,
+        "Старый перевал"
+    );
     assert_eq!(tab_one.history.undo_len(), 0);
     assert!(
         !text_shape_positions(&frame.shapes)
@@ -1887,7 +1909,10 @@ fn inspector_limits_title_and_description_lengths_before_commit() {
     let mut state = InspectorState::default();
     let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     assert_eq!(
-        demo_location(&tab, DEMO_PASS_ID).description.chars().count(),
+        demo_location(&tab, DEMO_PASS_ID)
+            .description
+            .chars()
+            .count(),
         MAX_TEXT_CHARS + 50,
         "rendering must not mutate the project"
     );
@@ -1914,7 +1939,10 @@ fn inspector_limits_title_and_description_lengths_before_commit() {
     // Focusing a description longer than MAX_TEXT_CHARS trims the draft buffer.
     let _ = click_inspector(&ctx, desc_rect.center(), &mut tab, &mut state);
     assert_eq!(
-        demo_location(&tab, DEMO_PASS_ID).description.chars().count(),
+        demo_location(&tab, DEMO_PASS_ID)
+            .description
+            .chars()
+            .count(),
         MAX_TEXT_CHARS + 50
     );
     assert!(state.commit_pending(&mut tab));
@@ -1993,9 +2021,9 @@ fn inspector_overview_handles_max_length_description_without_hanging() {
         "overview with a long description took {elapsed:?}"
     );
     let texts = text_shape_positions(&frame.shapes);
-    let truncated_sub = texts.iter().find(|shape| {
-        shape.text.starts_with("2 точки · ") && shape.text.contains('…')
-    });
+    let truncated_sub = texts
+        .iter()
+        .find(|shape| shape.text.starts_with("2 точки · ") && shape.text.contains('…'));
     assert!(
         truncated_sub.is_some(),
         "long location description must be elided in the overview row"
@@ -2011,7 +2039,9 @@ fn inspector_overview_creates_and_paints_thumbnail_texture_headless() {
     let mut tab = demo_tab(TabId::new(1));
     tab.selection = Selection::None;
     let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
-    let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
     let Some(asset) = tab.assets.get_mut(&pass_image) else {
         panic!("demo asset must exist");
     };
@@ -2097,7 +2127,10 @@ fn widget_helpers_format_titles_labels_and_truncate_long_text() {
     assert_eq!(display_title("   \t\n"), "Без названия");
     assert_eq!(display_title("  Старый перевал  "), "Старый перевал");
     assert_eq!(display_title("Северная гавань"), "Северная гавань");
-    assert_eq!(display_title("\u{2003}Обсерватория\u{2003}"), "Обсерватория");
+    assert_eq!(
+        display_title("\u{2003}Обсерватория\u{2003}"),
+        "Обсерватория"
+    );
 
     let ctx = headless_ctx();
     let font = egui::FontId::new(12.0, FontRole::Sans.family());
