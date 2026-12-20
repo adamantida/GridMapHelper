@@ -2,6 +2,18 @@
 
 use eframe::egui;
 
+pub mod actions;
+pub mod history;
+pub mod state;
+pub mod tab;
+pub mod tabs;
+
+pub use actions::*;
+pub use history::*;
+pub use state::*;
+pub use tab::*;
+pub use tabs::*;
+
 /// Минимальное приложение-каркас: тёмное окно 1440×900 с заглушкой.
 pub struct GridMapApp;
 
@@ -42,3 +54,6 @@ pub fn run() -> eframe::Result {
         Box::new(|cc| Ok(Box::new(GridMapApp::new(cc)))),
     )
 }
+
+#[cfg(test)]
+mod tests;
