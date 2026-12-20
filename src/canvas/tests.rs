@@ -20,16 +20,27 @@ fn input() -> RawInput {
     }
 }
 
+/// Runs one headless pass and clears its texture delta before `FullOutput` is
+/// dropped: egui 0.38 panics in `TexturesDelta::drop` on unapplied deltas.
+fn run_ui_cleared<R>(ctx: &Context, input: RawInput, mut run: impl FnMut(&mut egui::Ui) -> R) -> R {
+    let mut result = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        result = Some(run(ui));
+    });
+    output.textures_delta.clear();
+    result.expect("run_ui must invoke the closure exactly once")
+}
+
 fn warmed_ctx() -> Context {
     let ctx = Context::default();
-    let _ = ctx.run_ui(input(), |_ui| {});
+    run_ui_cleared(&ctx, input(), |_ui| {});
     ctx
 }
 
 fn headless_ctx() -> Context {
     let ctx = Context::default();
     crate::theme::install_fonts(&ctx);
-    let _ = ctx.run_ui(input(), |_ui| {});
+    run_ui_cleared(&ctx, input(), |_ui| {});
     ctx
 }
 
@@ -39,11 +50,9 @@ fn run_frame(
     state: &CanvasRenderState<'_>,
     textures: &mut TextureCache,
 ) -> CanvasFrameInfo {
-    let mut captured = None;
-    let _ = ctx.run_ui(input(), |ui| {
-        captured = Some(render_canvas(ui.painter(), viewport, state, textures));
-    });
-    captured.expect("render_canvas must run inside egui::Context::run_ui")
+    run_ui_cleared(ctx, input(), |ui| {
+        render_canvas(ui.painter(), viewport, state, textures)
+    })
 }
 
 fn assert_close(actual: f32, expected: f32, eps: f32) {
@@ -232,7 +241,10 @@ fn poll_until_done(ctx: &Context, cache: &mut TextureCache) -> usize {
         if cache.pending_count() == 0 {
             break;
         }
-        assert!(Instant::now() < deadline, "background texture decode timed out");
+        assert!(
+            Instant::now() < deadline,
+            "background texture decode timed out"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     uploaded
@@ -307,7 +319,7 @@ fn layout_measure_and_paint_text_work_headless() {
     let mut zoom1_width = 0.0;
     let mut zoom2_width = 0.0;
 
-    let _ = ctx.run_ui(input(), |ui| {
+    run_ui_cleared(&ctx, input(), |ui| {
         let style = TextRole::NoteTitle.style();
         let single = measure_text(ui.ctx(), "Старый перевал", style, 1.0, TextWrap::none());
         assert!(single.x > 0.0 && single.y > 0.0);
@@ -428,7 +440,10 @@ fn texture_byte_size_and_budget_defaults() {
     assert!(cache.peek(TabId::new(1), &asset).is_none());
     assert!(cache.failure(TabId::new(1), &asset).is_none());
     assert_eq!(TextureCache::with_budget(1234).budget_bytes(), 1234);
-    assert_eq!(TextureCache::default().budget_bytes(), TEXTURE_CACHE_BUDGET_BYTES);
+    assert_eq!(
+        TextureCache::default().budget_bytes(),
+        TEXTURE_CACHE_BUDGET_BYTES
+    );
 }
 
 #[test]
@@ -481,16 +496,27 @@ fn texture_cache_evicts_least_recently_used_and_stays_within_budget() {
     let d = AssetId::from("asset-d");
     let e = AssetId::from("asset-e");
     let mut cache = TextureCache::with_budget(800);
-    let image = |rgb: (u8, u8, u8)| {
-        ColorImage::filled([10, 10], Color32::from_rgb(rgb.0, rgb.1, rgb.2))
-    };
+    let image =
+        |rgb: (u8, u8, u8)| ColorImage::filled([10, 10], Color32::from_rgb(rgb.0, rgb.1, rgb.2));
 
-    assert!(cache.insert(&ctx, tab, a.clone(), image((255, 0, 0))).is_some());
-    assert!(cache.insert(&ctx, tab, b.clone(), image((0, 255, 0))).is_some());
+    assert!(
+        cache
+            .insert(&ctx, tab, a.clone(), image((255, 0, 0)))
+            .is_some()
+    );
+    assert!(
+        cache
+            .insert(&ctx, tab, b.clone(), image((0, 255, 0)))
+            .is_some()
+    );
     assert_eq!(cache.len(), 2);
     assert_eq!(cache.used_bytes(), 800);
 
-    assert!(cache.insert(&ctx, tab, c.clone(), image((0, 0, 255))).is_some());
+    assert!(
+        cache
+            .insert(&ctx, tab, c.clone(), image((0, 0, 255)))
+            .is_some()
+    );
     assert_eq!(cache.len(), 2);
     assert_eq!(cache.used_bytes(), 800);
     assert!(!cache.contains(tab, &a), "oldest texture A must be evicted");
@@ -499,14 +525,22 @@ fn texture_cache_evicts_least_recently_used_and_stays_within_budget() {
 
     // peek must not refresh the LRU position: B is now the oldest.
     assert!(cache.peek(tab, &b).is_some());
-    assert!(cache.insert(&ctx, tab, d.clone(), image((1, 2, 3))).is_some());
+    assert!(
+        cache
+            .insert(&ctx, tab, d.clone(), image((1, 2, 3)))
+            .is_some()
+    );
     assert!(!cache.contains(tab, &b), "peek must not refresh LRU order");
     assert!(cache.contains(tab, &c));
     assert!(cache.contains(tab, &d));
 
     // get refreshes the LRU position: C is touched, so D becomes the oldest.
     assert!(cache.get(tab, &c).is_some());
-    assert!(cache.insert(&ctx, tab, e.clone(), image((4, 5, 6))).is_some());
+    assert!(
+        cache
+            .insert(&ctx, tab, e.clone(), image((4, 5, 6)))
+            .is_some()
+    );
     assert!(!cache.contains(tab, &d), "get must refresh LRU order");
     assert!(cache.contains(tab, &c));
     assert!(cache.contains(tab, &e));
@@ -544,12 +578,27 @@ fn texture_cache_prefers_visible_textures_when_evicting() {
 
     let mut cache = TextureCache::with_budget(800);
     cache.begin_frame();
-    assert!(cache.insert(&ctx, tab, a.clone(), image(Color32::RED)).is_some());
-    assert!(cache.insert(&ctx, tab, b.clone(), image(Color32::GREEN)).is_some());
+    assert!(
+        cache
+            .insert(&ctx, tab, a.clone(), image(Color32::RED))
+            .is_some()
+    );
+    assert!(
+        cache
+            .insert(&ctx, tab, b.clone(), image(Color32::GREEN))
+            .is_some()
+    );
     cache.mark_visible(tab, &a);
-    assert!(cache.insert(&ctx, tab, c.clone(), image(Color32::BLUE)).is_some());
+    assert!(
+        cache
+            .insert(&ctx, tab, c.clone(), image(Color32::BLUE))
+            .is_some()
+    );
     assert!(cache.contains(tab, &a), "visible A must survive eviction");
-    assert!(!cache.contains(tab, &b), "invisible B must be evicted first");
+    assert!(
+        !cache.contains(tab, &b),
+        "invisible B must be evicted first"
+    );
     assert!(cache.contains(tab, &c));
     assert_eq!(cache.used_bytes(), 800);
 
@@ -557,13 +606,28 @@ fn texture_cache_prefers_visible_textures_when_evicting() {
     // visible textures only: the oldest visible one (A) is evicted.
     let mut all_visible = TextureCache::with_budget(800);
     all_visible.begin_frame();
-    assert!(all_visible.insert(&ctx, tab, a.clone(), image(Color32::RED)).is_some());
+    assert!(
+        all_visible
+            .insert(&ctx, tab, a.clone(), image(Color32::RED))
+            .is_some()
+    );
     all_visible.mark_visible(tab, &a);
-    assert!(all_visible.insert(&ctx, tab, b.clone(), image(Color32::GREEN)).is_some());
+    assert!(
+        all_visible
+            .insert(&ctx, tab, b.clone(), image(Color32::GREEN))
+            .is_some()
+    );
     all_visible.mark_visible(tab, &b);
     all_visible.mark_visible(tab, &c);
-    assert!(all_visible.insert(&ctx, tab, c.clone(), image(Color32::BLUE)).is_some());
-    assert!(!all_visible.contains(tab, &a), "oldest visible texture must be evicted");
+    assert!(
+        all_visible
+            .insert(&ctx, tab, c.clone(), image(Color32::BLUE))
+            .is_some()
+    );
+    assert!(
+        !all_visible.contains(tab, &a),
+        "oldest visible texture must be evicted"
+    );
     assert!(all_visible.contains(tab, &b));
     assert!(all_visible.contains(tab, &c));
     assert_eq!(all_visible.used_bytes(), 800);
@@ -571,9 +635,17 @@ fn texture_cache_prefers_visible_textures_when_evicting() {
     // An invisible insertion over a visible texture is rejected (evicted immediately).
     let mut protected = TextureCache::with_budget(400);
     protected.begin_frame();
-    assert!(protected.insert(&ctx, tab, a.clone(), image(Color32::RED)).is_some());
+    assert!(
+        protected
+            .insert(&ctx, tab, a.clone(), image(Color32::RED))
+            .is_some()
+    );
     protected.mark_visible(tab, &a);
-    assert!(protected.insert(&ctx, tab, b.clone(), image(Color32::GREEN)).is_none());
+    assert!(
+        protected
+            .insert(&ctx, tab, b.clone(), image(Color32::GREEN))
+            .is_none()
+    );
     assert!(protected.contains(tab, &a));
     assert!(!protected.contains(tab, &b));
     assert_eq!(protected.used_bytes(), 400);
@@ -586,15 +658,25 @@ fn texture_cache_rejects_oversized_and_invalid_images_with_failures() {
     let big = AssetId::from("asset-big");
     let mut tiny = TextureCache::with_budget(100);
     assert!(
-        tiny.insert(&ctx, tab, big.clone(), ColorImage::filled([10, 10], Color32::WHITE))
-            .is_none()
+        tiny.insert(
+            &ctx,
+            tab,
+            big.clone(),
+            ColorImage::filled([10, 10], Color32::WHITE)
+        )
+        .is_none()
     );
     assert!(!tiny.contains(tab, &big));
     assert_eq!(tiny.len(), 0);
     assert_eq!(tiny.used_bytes(), 0);
 
     let over = AssetId::from("asset-over");
-    assert!(!tiny.insert_decoded(&ctx, tab, over.clone(), DecodedImage::new(10, 10, vec![0; 400])));
+    assert!(!tiny.insert_decoded(
+        &ctx,
+        tab,
+        over.clone(),
+        DecodedImage::new(10, 10, vec![0; 400])
+    ));
     assert!(
         tiny.failure(tab, &over)
             .is_some_and(|message| message.contains("бюджет"))
@@ -603,14 +685,20 @@ fn texture_cache_rejects_oversized_and_invalid_images_with_failures() {
 
     let mut cache = TextureCache::with_budget(1000);
     let ok = AssetId::from("asset-ok");
-    assert!(cache.insert_decoded(&ctx, tab, ok.clone(), DecodedImage::new(10, 10, vec![7; 400])));
+    assert!(cache.insert_decoded(
+        &ctx,
+        tab,
+        ok.clone(),
+        DecodedImage::new(10, 10, vec![7; 400])
+    ));
     assert!(cache.contains(tab, &ok));
     assert_eq!(cache.used_bytes(), 400);
 
     let bad = AssetId::from("asset-bad");
     assert!(!cache.insert_decoded(&ctx, tab, bad.clone(), DecodedImage::new(2, 2, vec![0; 3])));
     assert!(
-        cache.failure(tab, &bad)
+        cache
+            .failure(tab, &bad)
             .is_some_and(|message| message.contains("размер"))
     );
     assert!(!cache.contains(tab, &bad));
@@ -663,9 +751,17 @@ fn texture_cache_request_decodes_in_background_and_handles_failures() {
     let uploaded = poll_until_done(&ctx, &mut cache);
     assert_eq!(uploaded, 0);
     assert!(!cache.contains(tab, &broken_id));
-    assert!(cache.failure(tab, &broken_id).is_some_and(|message| !message.is_empty()));
+    assert!(
+        cache
+            .failure(tab, &broken_id)
+            .is_some_and(|message| !message.is_empty())
+    );
     cache.request(tab, &broken_id, &broken);
-    assert_eq!(cache.pending_count(), 0, "a failed decode must not be restarted");
+    assert_eq!(
+        cache.pending_count(),
+        0,
+        "a failed decode must not be restarted"
+    );
 
     let empty_id = AssetId::from("asset-empty");
     let empty = image_asset("asset-empty", "");
@@ -691,7 +787,11 @@ fn texture_cache_ignores_late_results_for_a_cleared_tab() {
     assert_eq!(cache.clear_tab(tab), 0);
     assert_eq!(cache.pending_count(), 0);
     std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(cache.poll(&ctx), 0, "late results of a closed tab must be ignored");
+    assert_eq!(
+        cache.poll(&ctx),
+        0,
+        "late results of a closed tab must be ignored"
+    );
     assert!(!cache.contains(tab, &asset_id));
     assert_eq!(cache.used_bytes(), 0);
     assert_eq!(cache.len(), 0);
@@ -810,7 +910,7 @@ fn render_canvas_draws_all_object_kinds_headless_and_reports_frame_info() {
         &ctx,
         tab_id,
         asset_a.clone(),
-        DecodedImage::new(2, 2, vec![200, 80, 40, 255].repeat(4)),
+        DecodedImage::new(2, 2, [200, 80, 40, 255].repeat(4)),
     ));
 
     let camera = Camera::default();
@@ -875,10 +975,7 @@ fn render_canvas_draws_all_object_kinds_headless_and_reports_frame_info() {
 fn layout_canvas_labels_places_free_non_overlapping_labels() {
     let ctx = headless_ctx();
     let project = demo_project();
-    let mut labels = Vec::new();
-    let _ = ctx.run_ui(input(), |ui| {
-        labels = layout_canvas_labels(ui.ctx(), &project);
-    });
+    let labels = run_ui_cleared(&ctx, input(), |ui| layout_canvas_labels(ui.ctx(), &project));
     assert_eq!(labels.len(), project.paths.len());
     let obstacles = label_obstacles(&project);
     for label in &labels {
