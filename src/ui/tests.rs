@@ -3362,6 +3362,11 @@ mod task11_ui_tests {
         state: &mut SaveDialogState,
         tab: &mut AtlasTab,
     ) -> (SaveDialogAction, Vec<String>) {
+        // The first frame of a freshly opened egui Modal is a sizing pass: the
+        // layer is not interactive yet and paints no texts. Warm it up first.
+        let _ = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
         let (action, output) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
             show_save_dialog(ui.ctx(), state, tab)
         });
@@ -3378,6 +3383,10 @@ mod task11_ui_tests {
         tab: &mut AtlasTab,
         label: &str,
     ) -> SaveDialogAction {
+        // Warm up the modal sizing pass before reading label positions.
+        let _ = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
         let (_, output) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
             show_save_dialog(ui.ctx(), state, tab)
         });
@@ -3423,6 +3432,12 @@ mod task11_ui_tests {
 
         state.open_for(&tab, &[dir.path().to_path_buf()], None);
         assert!(state.open);
+        // The first frame of a freshly opened Modal is a sizing pass; warm it up
+        // so the next frame is interactive and handles Escape.
+        let warmup = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_save_dialog(ui.ctx(), &mut state, &mut tab)
+        });
+        assert_eq!(warmup, SaveDialogAction::None);
         let (action, _) = run_ui_frame(&ctx, input_with_events(vec![escape_event()]), |ui| {
             show_save_dialog(ui.ctx(), &mut state, &mut tab)
         });
