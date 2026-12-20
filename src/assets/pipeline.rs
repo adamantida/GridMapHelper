@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::model::AssetId;
+use crate::model::{AssetId, TabId};
 
 use super::avif::encode_avif;
 use super::decode::decode_image;
@@ -18,9 +18,6 @@ pub const THUMBNAIL_MAX_SIDE: u32 = 160;
 
 /// Максимальное число потоков пула по умолчанию.
 pub const WORKER_THREAD_LIMIT: usize = 4;
-
-/// Идентификатор вкладки, которой принадлежат задачи пула.
-pub type TabId = u64;
 
 /// Токен задачи: номер задачи, вкладка и поколение её очереди.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -240,7 +237,10 @@ impl WorkerPool {
         tokens.into_iter().next().expect("worker pool is shut down")
     }
 
-    /// Ставит в очередь AVIF-кодирование исходного изображения ассета.
+    /// Низкоуровневая постановка AVIF-кодирования в очередь: не читает и не меняет
+    /// `AssetStore`, поэтому статус `Encoding` должен выставить вызывающий.
+    /// Для одиночного ассета из хранилища используйте [`Self::enqueue_encode_asset`]
+    /// или [`Self::enqueue_pending`].
     pub fn enqueue_encode(
         &self,
         tab_id: TabId,
@@ -255,6 +255,28 @@ impl WorkerPool {
             }],
         );
         tokens.into_iter().next().expect("worker pool is shut down")
+    }
+
+    /// Ставит в очередь AVIF-кодирование ассета из хранилища и переводит его
+    /// в `Encoding` до отправки. Возвращает `None` без изменения хранилища,
+    /// если ассета нет, он уже `Ready`/`Encoding` или у него есть `avif_data_url`.
+    pub fn enqueue_encode_asset(
+        &self,
+        tab_id: TabId,
+        asset_id: &AssetId,
+        store: &mut AssetStore,
+    ) -> Option<JobToken> {
+        let original_data_url = {
+            let asset = store.get_mut(asset_id)?;
+            if asset.avif_data_url.is_some()
+                || matches!(asset.status, AssetStatus::Ready | AssetStatus::Encoding)
+            {
+                return None;
+            }
+            asset.status = AssetStatus::Encoding;
+            asset.original_data_url.clone()
+        };
+        Some(self.enqueue_encode(tab_id, asset_id.clone(), original_data_url))
     }
 
     /// Ставит в очередь все `Pending`/`Failed` ассеты без AVIF и переводит их в `Encoding`.

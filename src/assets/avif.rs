@@ -74,6 +74,9 @@ pub fn encode_avif_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>,
 }
 
 /// Декодирует AVIF-байты в `DecodedImage` (RGBA8).
+///
+/// Единственная точка вызова `av1oxide_image::decode_avif_bytes`; `decode_image`
+/// из `decode.rs` делегирует сюда и сопоставляет ошибки с `DecodeError`.
 pub fn decode_avif(bytes: &[u8]) -> Result<DecodedImage, AvifError> {
     if bytes.is_empty() {
         return Err(AvifError::Empty);
