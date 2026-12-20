@@ -15,7 +15,7 @@ use egui::{
     Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, vec2,
 };
 
-use crate::app::{AtlasTab, TabId};
+use crate::app::{AtlasTab, TabId, TabSet};
 use crate::assets::AssetStatus;
 use crate::model::limits::MAX_TITLE_CHARS;
 use crate::persistence::write_project_file;
@@ -317,6 +317,8 @@ pub enum SaveDialogError {
     NoCurrentFile,
     /// В хранилище вкладки ещё идёт фоновое AVIF-кодирование.
     EncodingInProgress,
+    /// Целевой файл уже открыт в другой вкладке (её `current_path` совпадает с целью).
+    PathAlreadyOpen(PathBuf),
 }
 
 impl SaveDialogError {
@@ -333,6 +335,10 @@ impl SaveDialogError {
                 "Идёт кодирование изображений в AVIF. Дождитесь завершения — сохранение пока недоступно."
                     .to_owned()
             }
+            Self::PathAlreadyOpen(path) => format!(
+                "Этот файл уже открыт в другой вкладке: «{}». Закройте ту вкладку или выберите другое имя или папку.",
+                path.display()
+            ),
         }
     }
 }
@@ -427,6 +433,63 @@ pub fn plan_save(state: &SaveDialogState, tab: &AtlasTab) -> Result<SaveTarget, 
     resolve_target(state, tab)
 }
 
+fn check_target_against_open_paths(
+    target: &SaveTarget,
+    open_paths: &[PathBuf],
+) -> Result<(), SaveDialogError> {
+    for open in open_paths {
+        if crate::app::files::paths_refer_to_same_file(&target.path, open) {
+            return Err(SaveDialogError::PathAlreadyOpen(open.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Проверяет, что целевой путь не совпадает с `current_path` другой открытой вкладки.
+///
+/// Сравнение путей идёт с канонизацией существующего файла или родительской папки
+/// (`app::files::paths_refer_to_same_file`). При совпадении возвращается
+/// [`SaveDialogError::PathAlreadyOpen`] с путём уже открытой вкладки.
+pub fn check_target_not_open_elsewhere(
+    target: &SaveTarget,
+    tab_id: TabId,
+    tabs: &TabSet,
+) -> Result<(), SaveDialogError> {
+    for other in tabs.tabs() {
+        if other.tab_id == tab_id {
+            continue;
+        }
+        let Some(open) = other.current_path.as_ref() else {
+            continue;
+        };
+        if crate::app::files::paths_refer_to_same_file(&target.path, open) {
+            return Err(SaveDialogError::PathAlreadyOpen(open.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Полный план сохранения с учётом всех открытых вкладок: [`plan_save`] плюс запрет
+/// сохранять в файл, уже открытый в другой вкладке.
+pub fn plan_save_for_tabs(
+    state: &SaveDialogState,
+    tab: &AtlasTab,
+    tabs: &TabSet,
+) -> Result<SaveTarget, SaveDialogError> {
+    let target = plan_save(state, tab)?;
+    check_target_not_open_elsewhere(&target, tab.tab_id, tabs)?;
+    Ok(target)
+}
+
+fn plan_dialog_save(
+    state: &SaveDialogState,
+    tab: &AtlasTab,
+) -> Result<SaveTarget, SaveDialogError> {
+    let target = plan_save(state, tab)?;
+    check_target_against_open_paths(&target, &state.other_open_paths)?;
+    Ok(target)
+}
+
 /// Сокращает длинный путь для компактной подписи, сохраняя начало и конец.
 #[must_use]
 pub fn shorten_path(path: &str, max_chars: usize) -> String {
@@ -479,6 +542,9 @@ pub struct SaveDialogState {
     pub open: bool,
     /// Вкладка, для которой открыто окно.
     pub tab_id: Option<TabId>,
+    /// Пути `current_path` остальных открытых вкладок (заполняет `App`): в них
+    /// записывать нельзя — файл уже открыт в другой вкладке.
+    pub other_open_paths: Vec<PathBuf>,
     /// Поле «Название проекта» (применяется к проекту только при успешной записи).
     pub title: String,
     /// Выбранное действие: новый файл или сохранение в текущий.
@@ -529,6 +595,7 @@ impl SaveDialogState {
         let (encoding_completed, encoding_total) = progress.unwrap_or((0, 0));
         self.open = true;
         self.tab_id = Some(tab.tab_id);
+        self.other_open_paths.clear();
         self.title = title.clone();
         self.mode = mode;
         self.folder = folder;
@@ -544,6 +611,7 @@ impl SaveDialogState {
     /// Закрывает окно, сбрасывая временные флаги; путь и снимок вкладки не трогаются.
     pub fn close(&mut self) {
         self.open = false;
+        self.other_open_paths.clear();
         self.overwrite_pending = false;
         self.error = None;
         self.name_edited = false;
@@ -610,9 +678,9 @@ pub fn save_tab_to(tab: &mut AtlasTab, target: &SaveTarget, title: &str) -> Resu
         Some(tab.camera.to_viewport()),
     )
     .map_err(|error| SaveError::Write(error.to_string()))?;
-    let before = tab.project.clone();
-    tab.project.title = new_title;
-    tab.history.record(before, &tab.project);
+    // Название применяется только после успешной записи файла и оформляется общей
+    // командой `app::actions::set_project_title` (одна запись истории при изменении).
+    let _ = crate::app::actions::set_project_title(tab, new_title);
     tab.mark_saved_to(target.path.clone());
     Ok(())
 }
@@ -653,7 +721,7 @@ pub fn show_save_dialog(
         state.overwrite_pending = false;
     }
     let p = palette();
-    let has_current = tab.current_path.is_some();
+    let has_current = mode_available(tab, SaveMode::Current);
     let modal = egui::Modal::new(Id::unique("gridmap_save_dialog"))
         .backdrop_color(with_alpha(p.bg, 172))
         .frame(
@@ -930,7 +998,7 @@ pub fn show_save_dialog(
             state.overwrite_pending = false;
         }
         if confirm_overwrite {
-            match plan_save(state, tab) {
+            match plan_dialog_save(state, tab) {
                 Ok(target) => {
                     state.error = None;
                     action = SaveDialogAction::Save {
@@ -946,7 +1014,7 @@ pub fn show_save_dialog(
             }
         }
         if primary_clicked && action == SaveDialogAction::None {
-            match plan_save(state, tab) {
+            match plan_dialog_save(state, tab) {
                 Err(error) => {
                     state.overwrite_pending = false;
                     state.error = Some(error_text(&error, state));

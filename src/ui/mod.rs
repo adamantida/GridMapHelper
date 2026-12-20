@@ -29,9 +29,10 @@ pub use route_calculator::{
 pub use save_dialog::{
     DEFAULT_FILE_SLUG, GRIDMAP_EXTENSION, GRIDMAP_SUFFIX, MAX_RECENT_FOLDERS, MAX_SAVE_NAME_CHARS,
     SLUG_MAX_CHARS, SaveDialogAction, SaveDialogError, SaveDialogState, SaveError, SaveMode,
-    SaveNameError, SavePathError, SaveTarget, add_recent_folder, default_save_mode,
-    encoding_in_progress, file_slug, mode_available, needs_overwrite, plan_save, save_path_preview,
-    save_tab_to, shorten_path, show_save_dialog, validate_save_folder, validate_save_name,
+    SaveNameError, SavePathError, SaveTarget, add_recent_folder, check_target_not_open_elsewhere,
+    default_save_mode, encoding_in_progress, file_slug, mode_available, needs_overwrite, plan_save,
+    plan_save_for_tabs, save_path_preview, save_tab_to, shorten_path, show_save_dialog,
+    validate_save_folder, validate_save_name,
 };
 pub use top_bar::{TOP_BAR_HEIGHT, save_state_label, show_top_bar, status_kind, status_text};
 pub use window_chrome::{
@@ -43,12 +44,7 @@ pub use window_chrome::{
 ///
 /// `one` — для 1, 21, 31…; `few` — для 2–4, 22–24…; `many` — для 0, 5–20, 25–30…
 /// (с учётом исключения 11–14).
-pub(crate) fn plural_ru(
-    n: u64,
-    one: &'static str,
-    few: &'static str,
-    many: &'static str,
-) -> &'static str {
+pub fn plural_ru(n: u64, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
     let mod100 = n % 100;
     let mod10 = n % 10;
     if (11..=14).contains(&mod100) {

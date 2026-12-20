@@ -1,0 +1,205 @@
+//! Файловые и системные помощники оболочки: папка проектов, проводник, поиск уже
+//! открытой вкладки по пути, ограниченное чтение изображений и типы отложенного
+//! импорта. Вынесено из `app::mod`, чтобы отделить OS/IO от eframe-интеграции.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use crate::model::limits::MAX_IMAGE_BYTES;
+use crate::model::{AssetId, TabId};
+
+use super::tabs::TabSet;
+
+/// Описание отложенного импорта изображения.
+///
+/// Создаётся при регистрации файла в `GridMapApp::import_image_bytes_async` и
+/// хранится в `GridMapApp::pending_imports` под токеном задачи декодирования.
+/// Когда `WorkerPool` возвращает `PipelineEvent::Decoded`, приложение добавляет
+/// локацию с этими параметрами и фактическим `aspect` декодированного изображения.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingImport {
+    /// Вкладка, в которую будет добавлена локация.
+    pub tab_id: TabId,
+    /// Ассет, зарегистрированный как `Pending` без декодирования.
+    pub asset_id: AssetId,
+    /// Заголовок будущей локации.
+    pub title: String,
+    /// Мировая X-координата левого верхнего угла.
+    pub x: f32,
+    /// Мировая Y-координата левого верхнего угла.
+    pub y: f32,
+    /// Ширина локации в мировых единицах.
+    pub width: f32,
+    /// Ассет создан именно этим импортом (`true`) или уже существовал в хранилище
+    /// до него (`false`, например, на него ссылается снимок Undo). При откате по
+    /// лимиту локаций удаляется только созданный этим импортом ассет.
+    pub created_asset: bool,
+}
+
+/// Итог регистрации файлов для фонового импорта.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImportReport {
+    /// Сколько файлов принято в фоновую обработку (ассет зарегистрирован, задача
+    /// декодирования поставлена в `WorkerPool`).
+    pub queued: usize,
+    /// Ошибки чтения/формата/лимита по файлам в виде `"<путь>: <сообщение>"`.
+    pub errors: Vec<String>,
+}
+
+impl ImportReport {
+    /// Были ли ошибки хотя бы по одному файлу.
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        !self.errors.is_empty()
+    }
+}
+
+/// Папка проектов по умолчанию: `Документы/GridMapHelper` (или домашняя папка).
+#[must_use]
+pub fn projects_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let base = match home {
+        Some(home) => {
+            let documents = home.join("Documents");
+            if documents.is_dir() { documents } else { home }
+        }
+        None => PathBuf::from("."),
+    };
+    base.join("GridMapHelper")
+}
+
+/// Читает файл изображения, не превышая `MAX_IMAGE_BYTES`.
+///
+/// Сначала проверяет размер через `metadata` и отклоняет слишком большие файлы, не
+/// читая их; затем читает не более `MAX_IMAGE_BYTES + 1` байт, поэтому файл,
+/// выросший после проверки, тоже будет отклонён без чтения остатка и без
+/// гигантского буфера. Возвращает понятную ошибку с путём/лимитом.
+pub fn read_image_file_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "размер файла {} байт превышает лимит {} байт",
+            metadata.len(),
+            MAX_IMAGE_BYTES
+        ));
+    }
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let capacity = metadata.len().min(MAX_IMAGE_BYTES as u64) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut limited = file.take(MAX_IMAGE_BYTES as u64 + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "размер файла {} байт превышает лимит {} байт",
+            bytes.len(),
+            MAX_IMAGE_BYTES
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Ищет уже открытую вкладку с тем же файлом.
+///
+/// Сравнивает точный путь, затем канонические пути (чтобы `dir\.\file.gridmap`
+/// совпадал с уже открытым `dir\file.gridmap`).
+#[must_use]
+pub fn find_open_tab(tabs: &TabSet, path: &Path) -> Option<TabId> {
+    if let Some(tab_id) = tabs.find_by_path(path) {
+        return Some(tab_id);
+    }
+    let canonical = std::fs::canonicalize(path).ok()?;
+    tabs.tabs()
+        .iter()
+        .find(|tab| {
+            tab.current_path
+                .as_ref()
+                .and_then(|open| std::fs::canonicalize(open).ok())
+                .as_deref()
+                == Some(canonical.as_path())
+        })
+        .map(|tab| tab.tab_id)
+}
+
+/// Канонический идентификатор пути для сравнения файлов.
+///
+/// Для существующего файла — `canonicalize`; для ещё не созданного — канонизация
+/// родительской папки (или `.`) плюс имя файла. `None`, если у пути нет имени или
+/// родитель недоступен.
+#[must_use]
+pub fn path_identity(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let name = path.file_name()?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = std::fs::canonicalize(parent).ok()?;
+    Some(canonical_parent.join(name))
+}
+
+/// Указывают ли два пути на один и тот же файл (с учётом канонизации).
+#[must_use]
+pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (path_identity(a), path_identity(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Открывает папку или выделяет файл в системном файловом менеджере.
+///
+/// Windows: `explorer.exe <папка>` или `explorer.exe /select,"<файл>"`;
+/// macOS: `open` / `open -R`; Unix: `xdg-open` (для файла — его папка).
+pub fn open_in_file_manager(path: &Path, select: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = std::process::Command::new("explorer.exe");
+        if select {
+            command.raw_arg(format!("/select,\"{}\"", path.display()));
+        } else {
+            command.arg(path);
+        }
+        command
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        if select {
+            command.arg("-R");
+        }
+        command
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if select {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}

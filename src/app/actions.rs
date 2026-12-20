@@ -247,6 +247,21 @@ pub fn add_location(
     Some(id)
 }
 
+/// Меняет название проекта (кампании).
+///
+/// Название обрезается до `MAX_TITLE_CHARS` символов; при изменении пишется одна
+/// запись истории. Пустое название допустимо — в интерфейсе оно показывается как
+/// «Без названия». Возвращает `true`, если проект изменился.
+pub fn set_project_title(tab: &mut AtlasTab, title: impl Into<String>) -> bool {
+    let title = clamp_text(title, MAX_TITLE_CHARS);
+    if tab.project.title == title {
+        return false;
+    }
+    let before = tab.project.clone();
+    tab.project.title = title;
+    tab.history.record(before, &tab.project)
+}
+
 /// Удаляет локацию каскадно: её точки и все связанные с ними пути; прикреплённые
 /// заметки открепляются и сохраняются на месте. Опустевшие группы удаляются.
 /// Ассеты не удаляются — Undo возвращает карточку с картинкой.

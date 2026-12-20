@@ -8,41 +8,46 @@
 
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Frame, Margin, Pos2, Rect, vec2};
 
 use crate::assets::{
-    AssetStatus, PipelineEvent, WorkerPool, encode_data_url, insert_image_from_bytes,
+    AssetStatus, DecodedImage, JobToken, PipelineEvent, WorkerPool, asset_id_for_bytes,
+    encode_data_url, insert_image_from_bytes, register_pending_image_from_bytes,
+    sniff_image_media_type,
 };
 use crate::canvas::{
     CanvasOverlay, CanvasRenderState, CanvasState, InputOutcome, TextureCache, ZOOM_BUTTON_FACTOR,
-    fit_atlas, handle_canvas_input_egui, render_canvas, reset_zoom_100, show_context_menu,
+    fit_atlas, handle_canvas_input_egui, render_canvas, show_context_menu,
     show_delete_confirmation, show_inline_editor, show_tool_rail, zoom_by,
 };
 use crate::demo;
 use crate::geometry::Camera;
-use crate::model::LocationId;
-use crate::model::limits::{MAX_IMAGE_BYTES, MAX_LOCATIONS, MAX_TITLE_CHARS};
+use crate::model::limits::{MAX_IMAGE_BYTES, MAX_LOCATIONS};
+use crate::model::{AssetId, LocationId};
 use crate::persistence::read_project_file;
 use crate::theme::palette;
 use crate::ui::{
     CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
     InspectorState, RouteDialogState, SaveDialogAction, SaveDialogState, SaveError, SaveMode,
-    TOP_BAR_HEIGHT, add_recent_folder, projects_dir, save_tab_to, show_about_dialog,
-    show_confirm_dialog, show_empty_state, show_error_dialog, show_inspector_panel,
-    show_resize_borders, show_route_calculator, show_save_dialog, show_shortcuts_dialog,
-    show_toasts, show_top_bar, window_chrome, window_title,
+    TOP_BAR_HEIGHT, add_recent_folder, check_target_not_open_elsewhere, save_tab_to,
+    show_about_dialog, show_confirm_dialog, show_empty_state, show_error_dialog,
+    show_inspector_panel, show_resize_borders, show_route_calculator, show_save_dialog,
+    show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome, window_title,
 };
 
 pub mod actions;
+pub mod files;
 pub mod history;
 pub mod state;
 pub mod tab;
 pub mod tabs;
 
 pub use actions::*;
+pub use files::*;
 pub use history::*;
 pub use state::*;
 pub use tab::*;
@@ -83,6 +88,71 @@ impl Default for AppUiState {
     }
 }
 
+/// Глобальные горячие клавиши приложения, перехваченные в кадре.
+///
+/// `take_global_shortcuts` извлекает и потребляет эти события из `ctx.input`,
+/// поэтому обработчик полотна не получает их повторно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GlobalShortcuts {
+    /// `Ctrl+S` — открыть окно сохранения (всегда, даже при фокусе в поле ввода).
+    pub save: bool,
+    /// `Ctrl+O` — открыть диалог выбора файла `.gridmap`.
+    pub open: bool,
+    /// `Ctrl+N` — создать новую пустую вкладку.
+    pub new_tab: bool,
+}
+
+impl GlobalShortcuts {
+    /// Не найдено ни одной глобальной горячей клавиши.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        !(self.save || self.open || self.new_tab)
+    }
+}
+
+/// Извлекает глобальные `Ctrl+S` / `Ctrl+O` / `Ctrl+N` из событий кадра.
+///
+/// Срабатывает независимо от фокуса в текстовом поле, инспекторе или
+/// inline-редакторе: события этих сочетаний потребляются из `ctx.input` (с
+/// `Ctrl`/`Cmd`, без `Alt`). Остальные события не затрагиваются.
+#[must_use]
+pub fn take_global_shortcuts(ctx: &egui::Context) -> GlobalShortcuts {
+    let mut shortcuts = GlobalShortcuts::default();
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if !(modifiers.command || modifiers.ctrl) || modifiers.alt {
+                return true;
+            }
+            match key {
+                egui::Key::S => {
+                    shortcuts.save = true;
+                    false
+                }
+                egui::Key::O => {
+                    shortcuts.open = true;
+                    false
+                }
+                egui::Key::N => {
+                    shortcuts.new_tab = true;
+                    false
+                }
+                _ => true,
+            }
+        });
+    });
+    shortcuts
+}
+
 /// Прогресс фонового AVIF-кодирования вкладки (счётчики пула воркеров).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EncodingProgress {
@@ -106,6 +176,9 @@ pub struct GridMapApp {
     pub inspector: InspectorState,
     /// Окно калькулятора маршрутов; `None` — закрыто.
     pub route_dialog: Option<RouteDialogState>,
+    /// Состояния калькулятора неактивных вкладок (активная хранится в `route_dialog`):
+    /// переключение вкладок сохраняет выбранный маршрут и его подсветку.
+    pub route_dialogs: HashMap<TabId, RouteDialogState>,
     /// Ожидающее подтверждение закрытия вкладки/окна.
     pub confirm: Option<ConfirmDialog>,
     /// Модальное окно ошибки.
@@ -126,6 +199,9 @@ pub struct GridMapApp {
     pub toasts: Vec<Toast>,
     /// Действие, выполняемое после успешного сохранения из подтверждения закрытия.
     pub pending_after_save: Option<ConfirmAction>,
+    /// Отложенные импорты изображений: токен задачи декодирования → параметры
+    /// будущей локации (локация добавляется по событию `Decoded`).
+    pub pending_imports: HashMap<JobToken, PendingImport>,
     /// Пользователь подтвердил выход — окно нужно закрыть.
     pub exit_requested: bool,
     /// Последняя известная область полотна (для команд зума/«Вписать» из меню).
@@ -154,6 +230,7 @@ impl GridMapApp {
             textures: TextureCache::new(),
             inspector: InspectorState::default(),
             route_dialog: None,
+            route_dialogs: HashMap::new(),
             confirm: None,
             error: None,
             save_dialog: SaveDialogState::default(),
@@ -164,6 +241,7 @@ impl GridMapApp {
             recent_folders: Vec::new(),
             toasts: Vec::new(),
             pending_after_save: None,
+            pending_imports: HashMap::new(),
             exit_requested: false,
             last_viewport: Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0)),
             toast_until: Vec::new(),
@@ -220,11 +298,6 @@ impl GridMapApp {
                     fit_atlas(tab, self.last_viewport);
                 }
             }
-            ChromeAction::ResetZoom => {
-                if let Some(tab) = self.tabs.active_mut() {
-                    reset_zoom_100(tab, self.last_viewport);
-                }
-            }
             ChromeAction::ToggleInspector => {
                 if self.ui.inspector_open
                     && let Some(tab) = self.tabs.active_mut()
@@ -246,12 +319,13 @@ impl GridMapApp {
 
     /// Создаёт новую пустую вкладку «Новый атлас» и делает её активной.
     pub fn new_tab(&mut self) {
+        let from = self.tabs.active_id();
         if let Some(tab) = self.tabs.active_mut() {
             self.inspector.commit_pending(tab);
         }
-        self.tabs.new_tab();
+        let new_id = self.tabs.new_tab();
         self.canvas = CanvasState::new();
-        self.close_route_dialog();
+        self.switch_route_dialog(from, Some(new_id));
     }
 
     /// Переключает активную вкладку, фиксируя черновик инспектора прежней вкладки.
@@ -262,9 +336,10 @@ impl GridMapApp {
         if let Some(current) = self.tabs.active_mut() {
             self.inspector.commit_pending(current);
         }
+        let from = self.tabs.active_id();
         if self.tabs.activate(tab_id) {
             self.canvas = CanvasState::new();
-            self.close_route_dialog();
+            self.switch_route_dialog(from, Some(tab_id));
         }
     }
 
@@ -294,15 +369,22 @@ impl GridMapApp {
         self.textures.clear_tab(tab_id);
         self.worker_pool.cancel_tab(tab_id);
         let _ = self.encoding.remove(&tab_id);
+        self.pending_imports.retain(|job, _| job.tab_id != tab_id);
         self.inspector.remove_tab(tab_id);
+        let _ = self.route_dialogs.remove(&tab_id);
+        if was_active {
+            // Состояние закрытой активной вкладки больше не нужно; ниже восстановим
+            // сессию калькулятора новой активной вкладки.
+            self.route_dialog = None;
+        }
         if self.tabs.is_empty() {
             // Последняя вкладка закрыта — оставляем пустой «Новый атлас».
             self.tabs.new_tab();
             self.canvas = CanvasState::new();
-            self.close_route_dialog();
+            self.restore_route_dialog_for_active();
         } else if was_active {
             self.canvas = CanvasState::new();
-            self.close_route_dialog();
+            self.restore_route_dialog_for_active();
         }
         self.push_toast(Toast::info("Вкладка закрыта"));
     }
@@ -349,6 +431,8 @@ impl GridMapApp {
             self.inspector.remove_tab(tab_id);
         }
         self.encoding.clear();
+        self.pending_imports.clear();
+        self.route_dialogs.clear();
         self.textures.clear();
         self.save_dialog.close();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -377,9 +461,10 @@ impl GridMapApp {
                             if let Some(current) = self.tabs.active_mut() {
                                 self.inspector.commit_pending(current);
                             }
+                            let from = self.tabs.active_id();
                             self.tabs.activate(tab_id);
                             self.canvas = CanvasState::new();
-                            self.close_route_dialog();
+                            self.switch_route_dialog(from, Some(tab_id));
                         }
                         self.pending_after_save = Some(ConfirmAction::CloseTab(tab_id));
                         self.open_save_dialog();
@@ -396,12 +481,13 @@ impl GridMapApp {
                     } else {
                         self.tabs.dirty_tabs().first().map(|tab| tab.tab_id)
                     };
+                    let from = self.tabs.active_id();
                     if let Some(tab_id) = target
                         && self.tabs.active_id() != Some(tab_id)
                         && self.tabs.activate(tab_id)
                     {
                         self.canvas = CanvasState::new();
-                        self.close_route_dialog();
+                        self.switch_route_dialog(from, Some(tab_id));
                     }
                     self.pending_after_save = Some(ConfirmAction::CloseWindow { dirty_titles });
                     self.open_save_dialog();
@@ -411,21 +497,74 @@ impl GridMapApp {
         ctx.request_repaint();
     }
 
+    /// Восстанавливает состояние калькулятора для текущей активной вкладки.
+    fn restore_route_dialog_for_active(&mut self) {
+        if !self.ui.route_calculator_open {
+            self.route_dialog = None;
+            return;
+        }
+        let active_id = self.tabs.active_id();
+        self.route_dialog = Some(
+            active_id
+                .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
+                .unwrap_or_default(),
+        );
+    }
+
+    /// Запоминает состояние калькулятора покидаемой вкладки и восстанавливает
+    /// состояние новой активной вкладки. Подсветка маршрута остаётся на вкладке и
+    /// соответствует восстановленному выбору маршрута.
+    fn switch_route_dialog(&mut self, from: Option<TabId>, to: Option<TabId>) {
+        if from == to {
+            return;
+        }
+        if let Some(from_id) = from
+            && let Some(state) = self.route_dialog.take()
+        {
+            let _ = self.route_dialogs.insert(from_id, state);
+        }
+        if let Some(to_id) = to {
+            if self.ui.route_calculator_open {
+                self.route_dialog = Some(self.route_dialogs.remove(&to_id).unwrap_or_default());
+            } else {
+                let _ = self.route_dialogs.remove(&to_id);
+                self.route_dialog = None;
+            }
+        } else {
+            self.route_dialog = None;
+        }
+    }
+
+    /// Полностью закрывает калькулятор: удаляет сессии всех вкладок и снимает
+    /// подсветку маршрута на всех вкладках.
     fn close_route_dialog(&mut self) {
         self.route_dialog = None;
         self.ui.route_calculator_open = false;
+        self.route_dialogs.clear();
+        self.clear_all_route_highlights();
+    }
+
+    fn clear_all_route_highlights(&mut self) {
+        let tab_ids: Vec<TabId> = self.tabs.tabs().iter().map(|tab| tab.tab_id).collect();
+        for tab_id in tab_ids {
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                tab.clear_route_highlight();
+            }
+        }
     }
 
     /// Переключает плавающее окно калькулятора маршрутов.
     pub fn toggle_route_calculator(&mut self) {
         if self.ui.route_calculator_open || self.route_dialog.is_some() {
             self.close_route_dialog();
-            if let Some(tab) = self.tabs.active_mut() {
-                tab.clear_route_highlight();
-            }
         } else {
             self.ui.route_calculator_open = true;
-            self.route_dialog = Some(RouteDialogState::default());
+            let active_id = self.tabs.active_id();
+            self.route_dialog = Some(
+                active_id
+                    .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
+                    .unwrap_or_default(),
+            );
         }
     }
 
@@ -439,8 +578,15 @@ impl GridMapApp {
         } = self;
         if let Some(tab) = tabs.active_mut() {
             let committed = inspector.commit_pending(tab);
+            // Отмена во время inline-редактирования: сначала отменяем черновик
+            // inline (не коммитим его скрыто), затем отменяем предыдущее действие.
+            let cancelled_inline = if tab.inline_edit.is_some() {
+                cancel_inline_edit(tab)
+            } else {
+                false
+            };
             let undone = tab.undo();
-            if committed || undone {
+            if committed || cancelled_inline || undone {
                 *canvas = CanvasState::new();
             }
         }
@@ -456,8 +602,15 @@ impl GridMapApp {
         } = self;
         if let Some(tab) = tabs.active_mut() {
             let committed = inspector.commit_pending(tab);
+            // Повтор во время inline-редактирования: отменяем черновик inline, чтобы
+            // он не закоммитился скрыто при потере фокуса, затем выполняем redo.
+            let cancelled_inline = if tab.inline_edit.is_some() {
+                cancel_inline_edit(tab)
+            } else {
+                false
+            };
             let redone = tab.redo();
-            if committed || redone {
+            if committed || cancelled_inline || redone {
                 *canvas = CanvasState::new();
             }
         }
@@ -477,12 +630,22 @@ impl GridMapApp {
             encoding,
             ..
         } = self;
+        let Some(active_id) = tabs.active_id() else {
+            return;
+        };
+        let other_open_paths: Vec<PathBuf> = tabs
+            .tabs()
+            .iter()
+            .filter(|other| other.tab_id != active_id)
+            .filter_map(|other| other.current_path.clone())
+            .collect();
         let Some(tab) = tabs.active_mut() else {
             return;
         };
         inspector.commit_pending(tab);
         let progress = encoding_status_for(tab, encoding);
         save_dialog.open_for(tab, recent_folders.as_slice(), progress);
+        save_dialog.other_open_paths = other_open_paths;
     }
 
     /// Применяет результат окна сохранения: отмена, успешная запись или inline-ошибка.
@@ -499,25 +662,34 @@ impl GridMapApp {
                 target,
                 title,
             } => {
-                let result: Result<(), SaveError> = {
+                // Файл, уже открытый в другой вкладке, перезаписывать нельзя.
+                if let Err(error) = check_target_not_open_elsewhere(&target, tab_id, &self.tabs) {
+                    self.save_dialog.error = Some(error.message());
+                    self.save_dialog.overwrite_pending = false;
+                    ctx.request_repaint();
+                    return;
+                }
+                let result: Option<Result<(), SaveError>> = {
                     let Self {
                         tabs, inspector, ..
                     } = self;
-                    let use_fallback = tabs.index_of(tab_id).is_none();
-                    let tab = if use_fallback {
-                        tabs.active_mut()
-                    } else {
-                        tabs.get_mut(tab_id)
-                    };
-                    match tab {
+                    // Строго по tab_id: никогда не сохраняем чужую/активную вкладку
+                    // вместо той, для которой открыто окно сохранения.
+                    match tabs.get_mut(tab_id) {
                         Some(tab) => {
                             inspector.commit_pending(tab);
-                            save_tab_to(tab, &target, &title)
+                            Some(save_tab_to(tab, &target, &title))
                         }
-                        None => Err(SaveError::Write(
-                            "вкладка для сохранения больше не открыта".to_owned(),
-                        )),
+                        None => None,
                     }
+                };
+                let Some(result) = result else {
+                    self.merge_recent_folders();
+                    self.save_dialog.close();
+                    self.pending_after_save = None;
+                    self.push_toast(Toast::alert("Вкладка для сохранения больше не открыта"));
+                    ctx.request_repaint();
+                    return;
                 };
                 match result {
                     Ok(()) => {
@@ -545,7 +717,16 @@ impl GridMapApp {
                                     self.after_tab_closed(id, was_active);
                                 }
                             }
-                            Some(ConfirmAction::CloseWindow { .. }) => self.begin_exit(ctx),
+                            Some(ConfirmAction::CloseWindow { .. }) => {
+                                // После сохранения одной вкладки пересчитываем оставшиеся
+                                // грязные: окно закрывается только когда их не осталось
+                                // или пользователь явно подтвердил закрытие без сохранения.
+                                if let Some(dialog) = self.tabs.request_close_window() {
+                                    self.confirm = Some(dialog);
+                                } else {
+                                    self.begin_exit(ctx);
+                                }
+                            }
                             None => {}
                         }
                     }
@@ -610,6 +791,7 @@ impl GridMapApp {
                 let title = loaded.project.title.clone();
                 let viewport = loaded.viewport;
                 let fit_rect = self.last_viewport;
+                let from = self.tabs.active_id();
                 let tab_id = self
                     .tabs
                     .open_project(loaded.project, loaded.assets, path.clone());
@@ -622,7 +804,7 @@ impl GridMapApp {
                     }
                 }
                 self.canvas = CanvasState::new();
-                self.close_route_dialog();
+                self.switch_route_dialog(from, Some(tab_id));
                 let label = if title.trim().is_empty() {
                     path.file_name()
                         .map(|name| name.to_string_lossy().into_owned())
@@ -649,7 +831,9 @@ impl GridMapApp {
         }
     }
 
-    /// «Загрузить» / «Добавить изображение»: выбор изображений и импорт в активную вкладку.
+    /// «Загрузить» / «Добавить изображение»: выбор изображений и фоновый импорт в
+    /// активную вкладку. Декодирование и AVIF-кодирование идут в `WorkerPool`;
+    /// локации добавляются по мере готовности (`poll_worker_events`).
     pub fn import_images_dialog(&mut self, ctx: &egui::Context) {
         let Some(paths) = rfd::FileDialog::new()
             .add_filter(
@@ -661,36 +845,219 @@ impl GridMapApp {
         else {
             return;
         };
-        let mut added = 0usize;
-        let mut errors: Vec<String> = Vec::new();
+        let report = self.import_image_files(&paths);
+        if report.has_errors() {
+            self.error = Some(
+                ErrorDialog::new(
+                    "Не удалось добавить изображения",
+                    format!(
+                        "Принято в обработку: {}. Не удалось обработать файлов: {}.",
+                        report.queued,
+                        report.errors.len()
+                    ),
+                )
+                .with_details(report.errors.join("\n")),
+            );
+        } else if report.queued > 0 {
+            self.push_toast(Toast::success(format!("Импорт запущен: {}", report.queued)));
+        }
+        ctx.request_repaint();
+    }
+
+    /// Регистрирует файлы изображений для фонового импорта в активную вкладку.
+    ///
+    /// Файлы читаются ограниченно (`read_image_file_bounded`), затем каждый
+    /// передаётся в [`GridMapApp::import_image_bytes_async`]; UI-поток изображения не
+    /// декодирует. Ошибки чтения/формата/лимита возвращаются в [`ImportReport`] без
+    /// показа диалогов; локации появляются после `poll_worker_events`.
+    pub fn import_image_files(&mut self, paths: &[PathBuf]) -> ImportReport {
+        let mut report = ImportReport::default();
         for path in paths {
             let title = path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Новая локация".to_owned());
-            match std::fs::read(&path) {
-                Ok(bytes) => match self.import_image_bytes(&bytes, &title) {
-                    Ok(_) => added += 1,
-                    Err(message) => errors.push(format!("{}: {message}", path.display())),
-                },
-                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            let result = match read_image_file_bounded(path) {
+                Ok(bytes) => self.import_image_bytes_async(&bytes, &title).map(|_| ()),
+                Err(message) => Err(message),
+            };
+            match result {
+                Ok(()) => report.queued += 1,
+                Err(message) => report.errors.push(format!("{}: {message}", path.display())),
             }
         }
-        if !errors.is_empty() {
-            self.error = Some(
-                ErrorDialog::new(
-                    "Не удалось добавить изображения",
-                    format!(
-                        "Добавлено изображений: {added}. Не удалось обработать файлов: {}.",
-                        errors.len()
-                    ),
-                )
-                .with_details(errors.join("\n")),
-            );
-        } else if added > 0 {
-            self.push_toast(Toast::success(format!("Добавлено изображений: {added}")));
+        report
+    }
+
+    /// Регистрирует изображение для фонового импорта без декодирования в UI-потоке.
+    ///
+    /// Проверяет размер и медиатип по сигнатуре, создаёт `Pending`-ассет
+    /// (`register_pending_image_from_bytes`, дедупликация по SHA-256) и ставит
+    /// задачу `Decode` в `WorkerPool`. Возвращает токен задачи; параметры будущей
+    /// локации сохраняются в [`GridMapApp::pending_imports`]. Локация добавляется в
+    /// `poll_worker_events` при получении `PipelineEvent::Decoded` (с фактическим
+    /// `aspect`), после чего для не-AVIF исходника ставится `EncodeAvif`.
+    pub fn import_image_bytes_async(
+        &mut self,
+        bytes: &[u8],
+        title: &str,
+    ) -> Result<JobToken, String> {
+        if bytes.is_empty() {
+            return Err("файл пуст".to_owned());
         }
-        ctx.request_repaint();
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "размер файла {} байт превышает лимит {} байт",
+                bytes.len(),
+                MAX_IMAGE_BYTES
+            ));
+        }
+        let media_type = sniff_image_media_type(bytes).ok_or_else(|| {
+            "неподдерживаемый формат изображения (ожидаются PNG, JPEG, WebP, GIF, BMP, SVG или AVIF)"
+                .to_owned()
+        })?;
+        let data_url = encode_data_url(media_type, bytes);
+        let Self {
+            tabs,
+            worker_pool,
+            last_viewport,
+            pending_imports,
+            ..
+        } = self;
+        let tab = tabs
+            .active_mut()
+            .ok_or_else(|| "нет открытой вкладки".to_owned())?;
+        // Дедупликация могла вернуть существующий ассет (например, из снимка Undo):
+        // при откате по лимиту локаций удаляем только созданный этим импортом.
+        let preexisting = tab.assets.contains_key(&asset_id_for_bytes(bytes));
+        let asset_id = register_pending_image_from_bytes(&mut tab.assets, &data_url, bytes)
+            .map_err(|error| format!("не удалось зарегистрировать изображение: {error}"))?;
+        let location_width = 340.0_f32;
+        let viewport_w = last_viewport.width().max(1.0);
+        let viewport_h = last_viewport.height().max(1.0);
+        let world_center = tab
+            .camera
+            .screen_to_world([viewport_w * 0.5, viewport_h * 0.5]);
+        let queued = pending_imports
+            .values()
+            .filter(|pending| pending.tab_id == tab.tab_id)
+            .count();
+        let cascade = ((tab.project.locations.len() + queued) % 6) as f32 * 28.0;
+        let x = world_center[0] - location_width * 0.5 + cascade;
+        let y = world_center[1] - location_width * 0.5 + cascade;
+        let title = if title.trim().is_empty() {
+            "Новая локация".to_owned()
+        } else {
+            title.trim().to_owned()
+        };
+        let tab_id = tab.tab_id;
+        let job = worker_pool.enqueue_decode(tab_id, Some(asset_id.clone()), data_url);
+        pending_imports.insert(
+            job,
+            PendingImport {
+                tab_id,
+                asset_id,
+                title,
+                x,
+                y,
+                width: location_width,
+                created_asset: !preexisting,
+            },
+        );
+        Ok(job)
+    }
+
+    /// Применяет результат фонового декодирования изображения (`PipelineEvent::Decoded`).
+    ///
+    /// Обновляет размеры и превью ассета; для отложенного импорта добавляет локацию
+    /// с фактическим `aspect` (одна запись истории) и после этого ставит AVIF-кодирование
+    /// (для исходного AVIF ассет сразу становится `Ready` без перекодирования).
+    fn apply_decoded_image(
+        &mut self,
+        job: JobToken,
+        asset_id: &AssetId,
+        image: &Arc<DecodedImage>,
+        thumbnail: &Arc<DecodedImage>,
+    ) {
+        let aspect = if image.width > 0 && image.height > 0 {
+            image.width as f32 / image.height as f32
+        } else {
+            1.0
+        };
+        let import = self.pending_imports.remove(&job);
+        let had_import = import.is_some();
+        let mut added = false;
+        let mut error_toast: Option<Toast> = None;
+        {
+            let Self {
+                tabs,
+                worker_pool,
+                encoding,
+                ..
+            } = self;
+            let Some(tab) = tabs.get_mut(job.tab_id) else {
+                return;
+            };
+            let present = if let Some(asset) = tab.assets.get_mut(asset_id) {
+                asset.width = image.width;
+                asset.height = image.height;
+                asset.thumbnail = Some(Arc::clone(thumbnail));
+                let already_avif = asset.original_data_url.starts_with("data:image/avif")
+                    || asset.avif_data_url.is_some();
+                if already_avif && asset.status != AssetStatus::Ready {
+                    asset.avif_data_url = Some(asset.original_data_url.clone());
+                    asset.status = AssetStatus::Ready;
+                }
+                true
+            } else {
+                false
+            };
+            if !present {
+                return;
+            }
+            if let Some(import) = import {
+                match add_location(
+                    tab,
+                    import.title.as_str(),
+                    asset_id.clone(),
+                    import.x,
+                    import.y,
+                    import.width,
+                    aspect,
+                ) {
+                    Some(_) => added = true,
+                    None => {
+                        let referenced = tab
+                            .project
+                            .locations
+                            .iter()
+                            .any(|location| &location.image == asset_id);
+                        if import.created_asset && !referenced {
+                            let _ = tab.assets.remove(asset_id);
+                        }
+                        error_toast = Some(Toast::alert(format!(
+                            "Не удалось добавить локацию «{}»: достигнут лимит локаций ({MAX_LOCATIONS})",
+                            import.title
+                        )));
+                    }
+                }
+            }
+            if (!had_import || added) && tab.assets.contains_key(asset_id) {
+                let tab_id = tab.tab_id;
+                if worker_pool
+                    .enqueue_encode_asset(tab_id, asset_id, &mut tab.assets)
+                    .is_some()
+                {
+                    let _ = encoding.entry(tab_id).or_default();
+                }
+            }
+        }
+        if let Some(toast) = error_toast {
+            self.push_toast(toast);
+        }
+        if added && self.tabs.active_id() == Some(job.tab_id) {
+            self.canvas.clear_tool_transients();
+        }
     }
 
     /// Импортирует изображение из байтов в активную вкладку как новую локацию.
@@ -710,7 +1077,10 @@ impl GridMapApp {
                 MAX_IMAGE_BYTES
             ));
         }
-        let media_type = sniff_image_media_type(bytes)?;
+        let media_type = sniff_image_media_type(bytes).ok_or_else(|| {
+            "неподдерживаемый формат изображения (ожидаются PNG, JPEG, WebP, GIF, BMP, SVG или AVIF)"
+                .to_owned()
+        })?;
         let data_url = encode_data_url(media_type, bytes);
         let Self {
             tabs,
@@ -723,6 +1093,7 @@ impl GridMapApp {
         let tab = tabs
             .active_mut()
             .ok_or_else(|| "нет открытой вкладки".to_owned())?;
+        let preexisting = tab.assets.contains_key(&asset_id_for_bytes(bytes));
         let asset_id = insert_image_from_bytes(&mut tab.assets, &data_url, bytes)
             .map_err(|error| format!("не удалось декодировать изображение: {error}"))?;
         let (width, height) = match tab.assets.get(&asset_id) {
@@ -754,11 +1125,12 @@ impl GridMapApp {
         let Some(location_id) =
             add_location(tab, title, asset_id.clone(), x, y, location_width, aspect)
         else {
-            if !tab
-                .project
-                .locations
-                .iter()
-                .any(|location| location.image == asset_id)
+            if !preexisting
+                && !tab
+                    .project
+                    .locations
+                    .iter()
+                    .any(|location| location.image == asset_id)
             {
                 let _ = tab.assets.remove(&asset_id);
             }
@@ -841,6 +1213,36 @@ impl GridMapApp {
     // Ввод полотна, тосты, фоновые события
     // ------------------------------------------------------------------
 
+    /// Обрабатывает глобальные `Ctrl+S` / `Ctrl+O` / `Ctrl+N` на уровне приложения.
+    ///
+    /// События этих сочетаний извлекаются и потребляются из `ctx.input` до обработки
+    /// полотна, поэтому работают и при фокусе в текстовом поле/инспекторе/inline-
+    /// редакторе и не дублируются вводом полотна. При открытом модальном или
+    /// справочном окне события потребляются, но действий нет (rfd не вызывается).
+    /// Возвращает набор обнаруженных сочетаний.
+    pub fn handle_global_shortcuts(&mut self, ctx: &egui::Context) -> GlobalShortcuts {
+        let shortcuts = take_global_shortcuts(ctx);
+        if shortcuts.is_empty() || self.any_modal_open() {
+            return shortcuts;
+        }
+        if let Some(tab) = self.tabs.active_mut()
+            && tab.inline_edit.is_some()
+        {
+            // Перед файловой командой фиксируем незавершённый inline-текст.
+            let _ = commit_inline_edit(tab);
+        }
+        if shortcuts.save {
+            self.pending_after_save = None;
+            self.open_save_dialog();
+        } else if shortcuts.new_tab {
+            self.new_tab();
+        } else if shortcuts.open {
+            self.open_project_dialog(ctx);
+        }
+        ctx.request_repaint();
+        shortcuts
+    }
+
     /// Обрабатывает намерения, возвращённые вводом полотна, меню и панелью инструментов.
     pub fn handle_input_outcome(&mut self, ctx: &egui::Context, outcome: InputOutcome) {
         if outcome.reveal_inspector {
@@ -911,6 +1313,64 @@ impl GridMapApp {
                         changed = true;
                     }
                 }
+                PipelineEvent::Decoded {
+                    job,
+                    asset_id,
+                    image,
+                    thumbnail,
+                } => {
+                    if !self.worker_pool.is_current(job.tab_id, job.generation) {
+                        let _ = self.pending_imports.remove(job);
+                    } else if let Some(asset_id) = asset_id {
+                        self.apply_decoded_image(*job, asset_id, image, thumbnail);
+                        changed = true;
+                    }
+                }
+                PipelineEvent::DecodeFailed {
+                    job,
+                    asset_id,
+                    error,
+                } => {
+                    if self.worker_pool.is_current(job.tab_id, job.generation) {
+                        let pending = self.pending_imports.remove(job);
+                        let title = pending.as_ref().map(|import| import.title.clone());
+                        // Ассет, существовавший до импорта (например, в снимке Undo),
+                        // не удаляем — только помечаем Failed.
+                        let created_asset =
+                            pending.as_ref().is_some_and(|import| import.created_asset);
+                        let target_asset = asset_id
+                            .clone()
+                            .or_else(|| pending.as_ref().map(|import| import.asset_id.clone()));
+                        if let Some(asset_id) = target_asset
+                            && let Some(tab) = self.tabs.get_mut(job.tab_id)
+                        {
+                            let referenced = tab
+                                .project
+                                .locations
+                                .iter()
+                                .any(|location| location.image == asset_id);
+                            let still_pending = self.pending_imports.values().any(|import| {
+                                import.tab_id == job.tab_id && import.asset_id == asset_id
+                            });
+                            if (referenced || still_pending || !created_asset)
+                                && let Some(asset) = tab.assets.get_mut(&asset_id)
+                            {
+                                asset.status = AssetStatus::Failed;
+                                asset.avif_data_url = None;
+                                asset.thumbnail = None;
+                            } else {
+                                let _ = tab.assets.remove(&asset_id);
+                            }
+                        }
+                        let label = title.map(|title| format!(" «{title}»")).unwrap_or_default();
+                        self.push_toast(Toast::alert(format!(
+                            "Не удалось декодировать изображение{label}: {error}. Файл не добавлен в атлас."
+                        )));
+                        changed = true;
+                    } else {
+                        let _ = self.pending_imports.remove(job);
+                    }
+                }
                 PipelineEvent::AvifFailed { job, error, .. } => {
                     if self.worker_pool.is_current(job.tab_id, job.generation) {
                         if let Some(tab) = self.tabs.get_mut(job.tab_id) {
@@ -946,8 +1406,14 @@ impl GridMapApp {
         }
     }
 
-    fn any_modal_open(&self) -> bool {
-        self.confirm.is_some() || self.error.is_some() || self.save_dialog.open
+    /// Открыто ли модальное окно или справочное окно, изолирующее ввод полотна.
+    #[must_use]
+    pub fn any_modal_open(&self) -> bool {
+        self.confirm.is_some()
+            || self.error.is_some()
+            || self.save_dialog.open
+            || self.ui.shortcuts_open
+            || self.ui.about_open
     }
 
     fn begin_frame(&mut self, ctx: &egui::Context) {
@@ -1005,7 +1471,15 @@ impl GridMapApp {
                     encoding,
                     ..
                 } = self;
-                if let Some(tab) = tabs.active_mut() {
+                let target_id = save_dialog.tab_id;
+                save_dialog.other_open_paths = tabs
+                    .tabs()
+                    .iter()
+                    .filter(|other| Some(other.tab_id) != target_id)
+                    .filter_map(|other| other.current_path.clone())
+                    .collect();
+                let target = target_id.and_then(|tab_id| tabs.get_mut(tab_id));
+                if let Some(tab) = target {
                     match encoding_status_for(tab, encoding) {
                         Some((done, total)) => {
                             save_dialog.encoding_completed = done;
@@ -1039,6 +1513,7 @@ impl eframe::App for GridMapApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.begin_frame(&ctx);
+        self.handle_global_shortcuts(&ctx);
 
         // 1. Шапка окна: меню, вкладки, «+», GitHub, кнопки окна.
         let mut chrome_action = ChromeAction::None;
@@ -1097,6 +1572,9 @@ impl eframe::App for GridMapApp {
 
         // 4. Полотно: ввод → отрисовка → пустое состояние → inline-редактор →
         //    контекстное меню → панель инструментов → подтверждение удаления.
+        // При открытом модальном/справочном окне ввод полотна не обрабатывается:
+        // модалки изолируют клавиатуру (Delete, Ctrl+Z/Y/G, инструменты, зум и т.д.).
+        let modal_open = self.any_modal_open();
         let mut canvas_outcome = InputOutcome::default();
         {
             let Self {
@@ -1122,7 +1600,9 @@ impl eframe::App for GridMapApp {
                     if let Some(request) = inspector_delete.take() {
                         outcome.merge(request_inspector_delete(tab, canvas, request));
                     }
-                    outcome.merge(handle_canvas_input_egui(&ctx, viewport, tab, canvas));
+                    if !modal_open && canvas.pending_delete.is_none() && tab.inline_edit.is_none() {
+                        outcome.merge(handle_canvas_input_egui(&ctx, viewport, tab, canvas));
+                    }
 
                     let painter = ui.painter().clone();
                     let mut overlay = CanvasOverlay::new();
@@ -1151,6 +1631,7 @@ impl eframe::App for GridMapApp {
         self.handle_input_outcome(&ctx, canvas_outcome);
 
         // 5. Калькулятор маршрутов (плавающее окно).
+        let mut route_window_closed = false;
         if self.ui.route_calculator_open {
             let Self {
                 tabs,
@@ -1167,7 +1648,14 @@ impl eframe::App for GridMapApp {
             if closed {
                 *route_dialog = None;
                 ui_state.route_calculator_open = false;
+                route_window_closed = true;
             }
+        }
+        if route_window_closed {
+            // Закрытие окна калькулятора завершает сессии маршрутов на всех вкладках:
+            // сохранённые состояния удаляются, подсветка снимается.
+            self.route_dialogs.clear();
+            self.clear_all_route_highlights();
         }
 
         // 6. Модальные и справочные окна, тосты.
@@ -1236,36 +1724,31 @@ fn configure_style(ctx: &egui::Context) {
 // Свободные функции интеграции
 // ----------------------------------------------------------------------
 
-/// Меняет название проекта одной записью истории (для окна сохранения и тестов).
-///
-/// В `app::actions` отдельного действия для названия проекта нет; функция
-/// записывает снимок `before` в `History` и обрезает название до `MAX_TITLE_CHARS`.
-pub fn set_project_title(tab: &mut AtlasTab, title: impl Into<String>) -> bool {
-    let title: String = title.into().chars().take(MAX_TITLE_CHARS).collect();
-    if tab.project.title == title {
-        return false;
-    }
-    let before = tab.project.clone();
-    tab.project.title = title;
-    tab.history.record(before, &tab.project)
-}
-
 /// Обрабатывает запрос удаления из инспектора по тем же правилам, что и `Delete`
 /// на полотне: каскадные удаления — через подтверждение (`state.pending_delete`),
 /// путь и заметка — сразу; все изменения идут через `app::actions`.
+///
+/// Если запрос создал новое подтверждение, выставляется `pending_delete_fresh`:
+/// первый `Enter`/`Space` (тот, что активировал кнопку инспектора) не подтверждает
+/// удаление в том же кадре — подтверждение требует отдельного действия.
 pub fn request_inspector_delete(
     tab: &mut AtlasTab,
     state: &mut CanvasState,
     request: InspectorDeleteRequest,
 ) -> InputOutcome {
-    match request {
+    let had_pending = state.pending_delete.is_some();
+    let outcome = match request {
         InspectorDeleteRequest::Location(id) => {
             crate::canvas::request_delete_location(tab, state, &id)
         }
         InspectorDeleteRequest::Anchor(id) => crate::canvas::request_delete_anchor(tab, state, &id),
         InspectorDeleteRequest::Path(id) => crate::canvas::request_delete_path(tab, state, &id),
         InspectorDeleteRequest::Note(id) => crate::canvas::request_delete_note(tab, state, &id),
+    };
+    if !had_pending && state.pending_delete.is_some() {
+        state.pending_delete_fresh = true;
     }
+    outcome
 }
 
 /// Прогресс AVIF-кодирования вкладки для показа в тулбаре и окне сохранения.
@@ -1290,101 +1773,6 @@ pub fn encoding_status_for(
     let done = stored.completed.min(stored.total);
     let total = stored.total.max(done + encoding_now);
     Some((done, total))
-}
-
-fn find_open_tab(tabs: &TabSet, path: &FsPath) -> Option<TabId> {
-    if let Some(tab_id) = tabs.find_by_path(path) {
-        return Some(tab_id);
-    }
-    let canonical = std::fs::canonicalize(path).ok()?;
-    tabs.tabs()
-        .iter()
-        .find(|tab| {
-            tab.current_path
-                .as_ref()
-                .and_then(|open| std::fs::canonicalize(open).ok())
-                .as_deref()
-                == Some(canonical.as_path())
-        })
-        .map(|tab| tab.tab_id)
-}
-
-/// Определяет медиатип изображения по сигнатуре содержимого.
-fn sniff_image_media_type(bytes: &[u8]) -> Result<&'static str, String> {
-    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let prefix_len = stripped.len().min(4096);
-    let prefix = String::from_utf8_lossy(&stripped[..prefix_len]);
-    let trimmed = prefix.trim_start();
-    if trimmed.starts_with('<') && trimmed.to_ascii_lowercase().contains("<svg") {
-        return Ok("image/svg+xml");
-    }
-    if crate::assets::decode::is_avif_bytes(bytes) {
-        return Ok("image/avif");
-    }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Ok("image/png");
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Ok("image/jpeg");
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Ok("image/gif");
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Ok("image/webp");
-    }
-    if bytes.starts_with(b"BM") {
-        return Ok("image/bmp");
-    }
-    Err(
-        "неподдерживаемый формат изображения (ожидаются PNG, JPEG, WebP, GIF, BMP, SVG или AVIF)"
-            .to_owned(),
-    )
-}
-
-/// Открывает папку или выделяет файл в системном файловом менеджере.
-fn open_in_file_manager(path: &FsPath, select: bool) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = std::process::Command::new("explorer.exe");
-        if select {
-            command.raw_arg(format!("/select,\"{}\"", path.display()));
-        } else {
-            command.arg(path);
-        }
-        command
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut command = std::process::Command::new("open");
-        if select {
-            command.arg("-R");
-        }
-        command
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let target = if select {
-            path.parent().unwrap_or(path)
-        } else {
-            path
-        };
-        std::process::Command::new("xdg-open")
-            .arg(target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    }
 }
 
 #[cfg(test)]

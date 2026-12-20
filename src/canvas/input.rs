@@ -1626,22 +1626,11 @@ pub fn reset_zoom_100(tab: &mut AtlasTab, viewport: Rect) -> bool {
 // Удаление с подтверждением
 // ----------------------------------------------------------------------
 
-fn plural_ru<'a>(count: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let last_two = count % 100;
-    let last = count % 10;
-    if (11..=14).contains(&last_two) {
-        many
-    } else if last == 1 {
-        one
-    } else if (2..=4).contains(&last) {
-        few
-    } else {
-        many
-    }
-}
-
 fn blocks_count_text(count: usize) -> String {
-    format!("{count} {}", plural_ru(count, "блок", "блока", "блоков"))
+    format!(
+        "{count} {}",
+        crate::ui::plural_ru(count as u64, "блок", "блока", "блоков")
+    )
 }
 
 fn find_location<'a>(project: &'a Project, id: &LocationId) -> Option<&'a crate::model::Location> {
@@ -1709,13 +1698,13 @@ pub fn request_delete_location(
     if anchor_count > 0 {
         lost.push(format!(
             "{anchor_count} {}",
-            plural_ru(anchor_count, "точка", "точки", "точек")
+            crate::ui::plural_ru(anchor_count as u64, "точка", "точки", "точек")
         ));
     }
     if path_count > 0 {
         lost.push(format!(
             "{path_count} {}",
-            plural_ru(path_count, "путь", "пути", "путей")
+            crate::ui::plural_ru(path_count as u64, "путь", "пути", "путей")
         ));
     }
     let mut message = String::from("Картинка, рамка и табличка будут убраны с полотна.");
@@ -1777,7 +1766,7 @@ pub fn request_delete_anchor(
     } else {
         format!(
             "К точке «{name}» привязано {attached} {}. {} тоже {} удалён{}.",
-            plural_ru(attached, "путь", "пути", "путей"),
+            crate::ui::plural_ru(attached as u64, "путь", "пути", "путей"),
             if attached % 10 == 1 && attached % 100 != 11 {
                 "Он"
             } else {

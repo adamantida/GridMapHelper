@@ -19,7 +19,7 @@ pub mod pipeline;
 pub use crate::model::TabId;
 pub use avif::{AVIF_QUALITY, AVIF_SPEED, AvifError};
 pub use avif::{decode_avif, encode_avif, encode_avif_rgba};
-pub use decode::{DecodeError, decode_image};
+pub use decode::{DecodeError, decode_image, sniff_image_media_type};
 pub use pipeline::{ApplyOutcome, JobToken, PipelineEvent};
 pub use pipeline::{THUMBNAIL_MAX_SIDE, WORKER_THREAD_LIMIT, WorkerPool};
 
@@ -260,6 +260,53 @@ pub fn insert_image_from_bytes(
         } else {
             AssetStatus::Pending
         },
+    };
+    store.insert(id.clone(), asset);
+    Ok(id)
+}
+
+/// Регистрирует изображение в хранилище как `Pending` без декодирования.
+///
+/// Используется асинхронным импортом: UI-поток не декодирует пиксели, а лишь
+/// проверяет размер, определяет медиатип по сигнатуре ([`sniff_image_media_type`])
+/// и дедуплицирует содержимое по SHA-256. Новый ассет получает `width = 0`,
+/// `height = 0`, `thumbnail = None`, `avif_data_url = None` и статус
+/// [`AssetStatus::Pending`]; размеры и превью заполняются после фонового
+/// декодирования (`PipelineEvent::Decoded`). Если байты уже есть в хранилище,
+/// возвращается существующий `AssetId` без изменения ассета.
+pub fn register_pending_image_from_bytes(
+    store: &mut AssetStore,
+    original_data_url: &str,
+    bytes: &[u8],
+) -> Result<AssetId, DecodeError> {
+    if bytes.is_empty() {
+        return Err(DecodeError::Empty);
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(DecodeError::TooLarge {
+            size: bytes.len(),
+            max: MAX_IMAGE_BYTES,
+        });
+    }
+    let hash = content_hash(bytes);
+    if let Some(existing) = find_asset_by_hash(store, &hash) {
+        return Ok(existing);
+    }
+    if sniff_image_media_type(bytes).is_none() {
+        return Err(DecodeError::UnsupportedFormat(
+            "не удалось определить формат по содержимому".to_owned(),
+        ));
+    }
+    let id = asset_id_from_hash(&hash);
+    let asset = ImageAsset {
+        id: id.clone(),
+        content_hash: hash,
+        original_data_url: original_data_url.to_owned(),
+        avif_data_url: None,
+        width: 0,
+        height: 0,
+        thumbnail: None,
+        status: AssetStatus::Pending,
     };
     store.insert(id.clone(), asset);
     Ok(id)
