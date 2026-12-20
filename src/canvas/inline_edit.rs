@@ -636,13 +636,13 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
     let target = edit.target.clone();
     let editor_id = inline_editor_id(&target);
     let marker_id = focus_marker_id(&target);
-    let opened_this_pass = ctx
-        .data(|data| {
-            data.get_temp::<(InlineTarget, u64)>(Id::unique("gridmap_inline_edit_opened_pass"))
-        })
-        .is_some_and(|(opened_target, pass)| {
-            opened_target == target && pass == ctx.cumulative_pass_nr()
+    let fresh_key = Id::unique(("gridmap_inline_edit_fresh", &target));
+    let opened_this_pass = ctx.data(|data| data.get_temp::<bool>(fresh_key).unwrap_or(false));
+    if opened_this_pass {
+        ctx.data_mut(|data| {
+            data.remove_temp::<bool>(fresh_key);
         });
+    }
     match take_inline_key(ctx, &target) {
         InlineKeyAction::Cancel => {
             let _ = cancel_inline_edit(tab);
