@@ -4432,7 +4432,10 @@ mod task11_app_tests {
         app.apply_chrome_action(&ctx, ChromeAction::ZoomIn);
         let zoomed_in = app.tabs.get(demo_id).expect("demo tab").camera;
         assert!(zoomed_in.zoom > initial.zoom);
-        task11_assert_close(zoomed_in.zoom, (initial.zoom * ZOOM_BUTTON_FACTOR).min(MAX_ZOOM));
+        task11_assert_close(
+            zoomed_in.zoom,
+            (initial.zoom * ZOOM_BUTTON_FACTOR).min(MAX_ZOOM),
+        );
         assert_eq!(
             app.tabs.get(demo_id).expect("demo tab").history.undo_len(),
             0,
@@ -4450,11 +4453,17 @@ mod task11_app_tests {
         for _ in 0..40 {
             app.apply_chrome_action(&ctx, ChromeAction::ZoomIn);
         }
-        task11_assert_close(app.tabs.get(demo_id).expect("demo tab").camera.zoom, MAX_ZOOM);
+        task11_assert_close(
+            app.tabs.get(demo_id).expect("demo tab").camera.zoom,
+            MAX_ZOOM,
+        );
         for _ in 0..80 {
             app.apply_chrome_action(&ctx, ChromeAction::ZoomOut);
         }
-        task11_assert_close(app.tabs.get(demo_id).expect("demo tab").camera.zoom, MIN_ZOOM);
+        task11_assert_close(
+            app.tabs.get(demo_id).expect("demo tab").camera.zoom,
+            MIN_ZOOM,
+        );
 
         // Fit is deterministic and idempotent; it differs from a forced extreme camera.
         app.tabs.get_mut(demo_id).expect("demo tab").camera = Camera {
@@ -4553,11 +4562,7 @@ mod task11_app_tests {
         let pass_id = LocationId::from(DEMO_PASS_ID);
         {
             let tab = app.tabs.get_mut(demo_id).expect("demo tab");
-            assert!(set_location_title(
-                tab,
-                &pass_id,
-                "Переименованный перевал"
-            ));
+            assert!(set_location_title(tab, &pass_id, "Переименованный перевал"));
         }
         assert_eq!(
             task11_location(app.tabs.get(demo_id).expect("demo tab"), DEMO_PASS_ID).title,
@@ -4700,7 +4705,11 @@ mod task11_app_tests {
         );
         assert!(app.error.is_none());
         assert_eq!(
-            app.tabs.get(demo_id).expect("demo tab").current_path.as_ref(),
+            app.tabs
+                .get(demo_id)
+                .expect("demo tab")
+                .current_path
+                .as_ref(),
             Some(&dir.path().join("missing.gridmap"))
         );
 
@@ -4805,7 +4814,10 @@ mod task11_app_tests {
         assert_eq!(app.save_dialog.tab_id, Some(demo_id));
         assert_eq!(app.save_dialog.title, "Закрываемый атлас");
         assert_eq!(app.save_dialog.mode, SaveMode::NewFile);
-        assert_eq!(app.pending_after_save, Some(ConfirmAction::CloseTab(demo_id)));
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseTab(demo_id))
+        );
         assert!(app.tabs.get(demo_id).is_some());
         assert!(!app.exit_requested);
 
@@ -4831,10 +4843,16 @@ mod task11_app_tests {
         );
         assert!(!app.save_dialog.overwrite_pending);
         assert_eq!(app.save_dialog.tab_id, Some(demo_id));
-        assert!(app.tabs.get(demo_id).is_some(), "failed save must not close the tab");
+        assert!(
+            app.tabs.get(demo_id).is_some(),
+            "failed save must not close the tab"
+        );
         assert!(app.tabs.get(demo_id).expect("demo tab").dirty());
         assert_eq!(app.tabs.get(demo_id).expect("demo tab").current_path, None);
-        assert_eq!(app.pending_after_save, Some(ConfirmAction::CloseTab(demo_id)));
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseTab(demo_id))
+        );
         assert!(app.toasts.is_empty());
         assert!(app.error.is_none());
 
@@ -5007,7 +5025,10 @@ mod task11_app_tests {
             .message
             .find("Первый")
             .expect("message must list the other dirty tab");
-        assert!(second_pos < first_pos, "active dirty tab must be listed first");
+        assert!(
+            second_pos < first_pos,
+            "active dirty tab must be listed first"
+        );
         assert!(!app.exit_requested);
         assert_eq!(app.tabs.len(), 2);
 
@@ -5329,7 +5350,10 @@ mod task11_app_tests {
                 .collect::<Vec<_>>(),
             projects_before
         );
-        let dialog = app.error.as_ref().expect("open failure must set the error dialog");
+        let dialog = app
+            .error
+            .as_ref()
+            .expect("open failure must set the error dialog");
         assert_eq!(dialog.title, "Не удалось открыть атлас");
         assert!(dialog.message.contains("Открытые вкладки не изменены"));
         assert!(
@@ -5392,10 +5416,7 @@ mod task11_app_tests {
         );
         assert!(app.save_dialog.recent_folders.is_empty());
         // Encoding progress and recent folders are passed into the dialog.
-        app.recent_folders = vec![
-            dir.path().join("missing-recent"),
-            dir.path().to_path_buf(),
-        ];
+        app.recent_folders = vec![dir.path().join("missing-recent"), dir.path().to_path_buf()];
         app.encoding.insert(
             demo_id,
             EncodingProgress {
@@ -5448,7 +5469,10 @@ mod task11_app_tests {
         assert_eq!(app.save_dialog.mode, SaveMode::NewFile);
         assert_eq!(app.save_dialog.folder.as_deref(), Some(dir.path()));
         assert_eq!(app.save_dialog.file_name, "ishodnoe-imya");
-        assert_eq!(app.save_dialog.recent_folders, vec![dir.path().to_path_buf()]);
+        assert_eq!(
+            app.save_dialog.recent_folders,
+            vec![dir.path().to_path_buf()]
+        );
         let target = plan_save(&app.save_dialog, app.tabs.active().expect("demo tab"))
             .expect("valid save plan");
         assert_eq!(target.path, dir.path().join("ishodnoe-imya.gridmap"));
@@ -5954,9 +5978,9 @@ mod task11_app_tests {
             asset.avif_data_url = None;
             (id.clone(), asset.original_data_url.clone())
         };
-        let job = app
-            .worker_pool
-            .enqueue_encode(tab_id, asset_id.clone(), "data:image/png;base64,AAAA");
+        let job =
+            app.worker_pool
+                .enqueue_encode(tab_id, asset_id.clone(), "data:image/png;base64,AAAA");
         assert_eq!(job.tab_id, tab_id);
         assert_eq!(app.active_encoding(), Some((0, 1)));
         assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
@@ -6078,10 +6102,7 @@ mod task11_app_tests {
             },
         );
         assert!(app.save_dialog.open);
-        assert_eq!(
-            app.save_dialog.error.as_deref(),
-            Some("сохранённая ошибка")
-        );
+        assert_eq!(app.save_dialog.error.as_deref(), Some("сохранённая ошибка"));
         assert_eq!(app.toasts.len(), 1);
 
         // Without a modal, save_requested opens the save dialog.
@@ -6203,10 +6224,7 @@ mod task11_app_tests {
         let confirmed = confirm_pending_delete(&mut tab, &mut state);
         assert!(confirmed.repaint);
         assert_eq!(
-            confirmed
-                .toast
-                .as_ref()
-                .map(|toast| toast.message.as_str()),
+            confirmed.toast.as_ref().map(|toast| toast.message.as_str()),
             Some("Точка и связанные пути удалены")
         );
         assert!(
