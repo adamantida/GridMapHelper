@@ -175,6 +175,7 @@ impl std::fmt::Debug for TabUiState {
 struct FieldDraft {
     key: FieldKey,
     text: String,
+    original: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2227,7 +2228,88 @@ fn field_char_limit(key: &FieldKey) -> usize {
     }
 }
 
-fn commit_field_text(tab: &mut AtlasTab, state: &mut TabUiState, key: &FieldKey, text: &str) {
+fn field_current_text(tab: &AtlasTab, key: &FieldKey) -> Option<String> {
+    let project = &tab.project;
+    match key {
+        FieldKey::LocationTitle(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .map(|location| location.title.clone()),
+        FieldKey::LocationDescription(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .map(|location| location.description.clone()),
+        FieldKey::LocationX(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .map(|location| format_number(location.x)),
+        FieldKey::LocationY(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .map(|location| format_number(location.y)),
+        FieldKey::LocationWidth(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .map(|location| format_number(location.width)),
+        FieldKey::AnchorName(id) => {
+            anchor_owner(project, id).map(|(_, anchor)| anchor.name.clone())
+        }
+        FieldKey::PathName(id) => project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .map(|path| path.name.clone()),
+        FieldKey::PathDuration(id) => project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .map(|path| path.duration.clone()),
+        FieldKey::PathDescription(id) => project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .map(|path| path.description.clone()),
+        FieldKey::PathTravelHours(id) => project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .map(|path| format_number(path.travel_hours)),
+        FieldKey::NoteTitle(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .map(|note| note.title.clone()),
+        FieldKey::NoteText(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .map(|note| note.text.clone()),
+        FieldKey::GroupName(id) => project
+            .groups
+            .iter()
+            .find(|group| &group.id == id)
+            .map(|group| group.name.clone()),
+    }
+}
+
+fn commit_field_text(
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    key: &FieldKey,
+    text: &str,
+    original: &str,
+) {
+    // Устаревший черновик не применяем: если значение поля в проекте уже
+    // изменилось относительно исходного (например, черновик уже закоммичен),
+    // повторный коммит старого текста откатил бы правку и создал лишнюю запись.
+    if field_current_text(tab, key).as_deref() != Some(original) {
+        return;
+    }
     match apply_field(tab, key, text) {
         Ok(()) => {
             if state
@@ -2248,7 +2330,7 @@ fn commit_draft(tab: &mut AtlasTab, state: &mut TabUiState) -> bool {
     let Some(draft) = state.draft.take() else {
         return false;
     };
-    commit_field_text(tab, state, &draft.key, &draft.text);
+    commit_field_text(tab, state, &draft.key, &draft.text, &draft.original);
     true
 }
 
@@ -2271,14 +2353,14 @@ fn text_field(
     let p = palette();
     let limit = field_char_limit(&key);
     let was_focused = state.draft.as_ref().is_some_and(|draft| draft.key == key);
-    let mut buffer = if was_focused {
+    let (mut buffer, original) = if was_focused {
         state
             .draft
             .take()
-            .map(|draft| draft.text)
-            .unwrap_or_default()
+            .map(|draft| (draft.text, draft.original))
+            .unwrap_or_else(|| (current.clone(), current.clone()))
     } else {
-        current
+        (current.clone(), current)
     };
     if buffer.chars().count() > limit {
         buffer = buffer.chars().take(limit).collect();
@@ -2352,13 +2434,19 @@ fn text_field(
     let lost = was_focused && !focused_now;
     if lost {
         if !escape {
-            commit_field_text(tab, state, &key, &buffer);
+            commit_field_text(tab, state, &key, &buffer, &original);
         }
         return;
     }
     if focused_now {
         if let Some(previous) = state.draft.take() {
-            commit_field_text(tab, state, &previous.key, &previous.text);
+            commit_field_text(
+                tab,
+                state,
+                &previous.key,
+                &previous.text,
+                &previous.original,
+            );
         }
         if escape {
             response.surrender_focus();
@@ -2371,7 +2459,11 @@ fn text_field(
         {
             state.error = None;
         }
-        state.draft = Some(FieldDraft { key, text: buffer });
+        state.draft = Some(FieldDraft {
+            key,
+            text: buffer,
+            original,
+        });
     }
 }
 
