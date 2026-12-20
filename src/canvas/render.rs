@@ -32,8 +32,8 @@ use crate::geometry::labels::{
 };
 use crate::geometry::path::{PathGeometry, path_geometry, resolved_waypoint_positions};
 use crate::model::{
-    AnchorId, GroupId, Location, LocationId, Note, NoteId, Path, PathId, PathKind, PathRouting,
-    PathShape, Project,
+    AnchorId, GroupId, LayerKind, Location, LocationId, Note, NoteId, Path, PathId, PathKind,
+    PathRouting, PathShape, Project, layer_sort_key,
 };
 use crate::theme::palette::{
     self, ANCHOR_DOT_RADIUS, ANCHOR_RADIUS, ATLAS_MASTER, DOT_GRID_SPACING, FRAME_INNER_RADIUS,
@@ -61,37 +61,32 @@ pub enum CanvasObjectId {
 }
 
 /// Возвращает порядок отрисовки объектов: по возрастанию `z_index`, при равенстве —
-/// стабильно: локации, заметки, пути (в порядке массивов проекта).
+/// стабильно: локации, заметки, пути (в порядке массивов проекта). Ключ порядка —
+/// [`layer_sort_key`].
 #[must_use]
 pub fn z_order(project: &Project) -> Vec<CanvasObjectId> {
-    let mut items: Vec<(i32, u8, usize, CanvasObjectId)> =
+    let mut items: Vec<((i32, u8, usize), CanvasObjectId)> =
         Vec::with_capacity(project.locations.len() + project.notes.len() + project.paths.len());
     for (index, location) in project.locations.iter().enumerate() {
         items.push((
-            location.z_index,
-            0,
-            index,
+            layer_sort_key(location.z_index, LayerKind::Location, index),
             CanvasObjectId::Location(location.id.clone()),
         ));
     }
     for (index, note) in project.notes.iter().enumerate() {
         items.push((
-            note.z_index,
-            1,
-            index,
+            layer_sort_key(note.z_index, LayerKind::Note, index),
             CanvasObjectId::Note(note.id.clone()),
         ));
     }
     for (index, path) in project.paths.iter().enumerate() {
         items.push((
-            path.z_index,
-            2,
-            index,
+            layer_sort_key(path.z_index, LayerKind::Path, index),
             CanvasObjectId::Path(path.id.clone()),
         ));
     }
-    items.sort_by_key(|(z, rank, index, _)| (*z, *rank, *index));
-    items.into_iter().map(|(_, _, _, id)| id).collect()
+    items.sort_by_key(|(key, _)| *key);
+    items.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Черновик пути (инструмент «Путь со стрелкой»): от якоря `from` к наведённому

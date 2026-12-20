@@ -5,10 +5,12 @@
 //! свободный (при необходимости — из расширенного fallback-поиска), иначе — с
 //! минимальной площадью пересечения.
 
+use std::collections::HashMap;
+
 use crate::model::{Path, PathId, Project};
 
 use super::base::{Rect, location_card_rect, note_rect};
-use super::path::{PathGeometry, path_geometry};
+use super::path::{PathGeometry, all_path_geometries, path_geometry};
 
 /// Высота плашки подписи пути (мировые px, как в макете).
 pub const LABEL_HEIGHT: f32 = 28.0;
@@ -271,9 +273,12 @@ pub fn choose_path_label_pos(
 /// Размещает подписи всех путей проекта последовательно (в порядке массива путей)
 /// с размерами по умолчанию из [`estimate_label_size`].
 pub fn layout_path_labels(project: &Project) -> Vec<PathLabel> {
-    layout_path_labels_with(project, |path| {
-        estimate_label_size(&path.name, &path.duration)
-    })
+    let geometries = all_path_geometries(project);
+    layout_path_labels_from_geometries(
+        project,
+        |path| estimate_label_size(&path.name, &path.duration),
+        &geometries,
+    )
 }
 
 /// Размещает подписи всех путей проекта, получая размер плашки из `label_size`.
@@ -285,15 +290,28 @@ pub fn layout_path_labels_with<F>(project: &Project, label_size: F) -> Vec<PathL
 where
     F: Fn(&Path) -> [f32; 2],
 {
+    let geometries = all_path_geometries(project);
+    layout_path_labels_from_geometries(project, label_size, &geometries)
+}
+
+/// Размещает подписи, переиспользуя уже вычисленные геометрии путей.
+pub(crate) fn layout_path_labels_from_geometries<F>(
+    project: &Project,
+    label_size: F,
+    geometries: &HashMap<PathId, PathGeometry>,
+) -> Vec<PathLabel>
+where
+    F: Fn(&Path) -> [f32; 2],
+{
     let obstacles = label_obstacles(project);
     let mut placed: Vec<Rect> = Vec::with_capacity(project.paths.len());
     let mut labels = Vec::with_capacity(project.paths.len());
     for path in &project.paths {
-        let Some(geometry) = path_geometry(project, path) else {
+        let Some(geometry) = geometries.get(&path.id) else {
             continue;
         };
         let size = label_size(path);
-        let placement = choose_label_pos(&geometry, size, &obstacles, &placed);
+        let placement = choose_label_pos(geometry, size, &obstacles, &placed);
         placed.push(placement.rect);
         labels.push(PathLabel {
             path_id: path.id.clone(),

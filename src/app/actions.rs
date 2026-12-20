@@ -90,27 +90,29 @@ pub enum ZOrderCommand {
 }
 
 /// Эффективный порядок отрисовки: по возрастанию `z_index`; при равенстве — локации,
-/// затем заметки, затем пути в порядке массива.
+/// затем заметки, затем пути в порядке массива. Ключ порядка — [`layer_sort_key`].
 pub fn layer_order(project: &Project) -> Vec<LayerRef> {
-    let mut entries: Vec<(i32, u8, usize, LayerRef)> = Vec::new();
+    let mut entries: Vec<((i32, u8, usize), LayerRef)> = Vec::new();
     for (index, location) in project.locations.iter().enumerate() {
-        let layer = LayerRef::Location(location.id.clone());
-        entries.push((location.z_index, 0, index, layer));
+        entries.push((
+            layer_sort_key(location.z_index, LayerKind::Location, index),
+            LayerRef::Location(location.id.clone()),
+        ));
     }
     for (index, note) in project.notes.iter().enumerate() {
-        let layer = LayerRef::Note(note.id.clone());
-        entries.push((note.z_index, 1, index, layer));
+        entries.push((
+            layer_sort_key(note.z_index, LayerKind::Note, index),
+            LayerRef::Note(note.id.clone()),
+        ));
     }
     for (index, path) in project.paths.iter().enumerate() {
-        let layer = LayerRef::Path(path.id.clone());
-        entries.push((path.z_index, 2, index, layer));
+        entries.push((
+            layer_sort_key(path.z_index, LayerKind::Path, index),
+            LayerRef::Path(path.id.clone()),
+        ));
     }
-    entries.sort_by_key(|(z_index, kind, index, _)| (*z_index, *kind, *index));
-    let mut order = Vec::new();
-    for (_, _, _, layer) in entries {
-        order.push(layer);
-    }
-    order
+    entries.sort_by_key(|(key, _)| *key);
+    entries.into_iter().map(|(_, layer)| layer).collect()
 }
 
 /// Применяет команду слоя к текущему выделению (`AtlasTab::selection`).
