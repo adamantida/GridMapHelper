@@ -177,6 +177,7 @@ impl TabSet {
             let dialog = ConfirmDialog {
                 title: format!("Закрыть вкладку «{title}»?"),
                 message: format!("«{title}»: несохранённые изменения будут потеряны."),
+                save_label: Some("Сохранить…".to_owned()),
                 confirm_label: "Закрыть без сохранения".to_owned(),
                 cancel_label: "Отмена".to_owned(),
                 action: ConfirmAction::CloseTab(tab_id),
@@ -253,6 +254,7 @@ impl TabSet {
         Some(ConfirmDialog {
             title: "Закрыть окно с несохранёнными изменениями?".to_owned(),
             message,
+            save_label: Some("Сохранить активную…".to_owned()),
             confirm_label: "Закрыть без сохранения".to_owned(),
             cancel_label: "Отмена".to_owned(),
             action: ConfirmAction::CloseWindow {

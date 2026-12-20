@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use thiserror::Error;
 
-use crate::geometry::{DEFAULT_BEND, anchor_world_pos_by_id, default_waypoints};
+use crate::geometry::{DEFAULT_BEND, anchor_world_pos_by_id, default_waypoints, find_anchor};
 use crate::model::*;
 
 use super::state::{
@@ -46,6 +46,9 @@ pub enum PathError {
     /// Путь между этой парой точек уже существует (в любом направлении).
     #[error("эти точки уже соединены путём")]
     Duplicate,
+    /// Достигнут лимит числа путей в атласе (`MAX_PATHS`).
+    #[error("достигнут лимит числа путей в атласе")]
+    TooManyPaths,
 }
 
 /// Ошибки группировки блоков.
@@ -57,6 +60,9 @@ pub enum GroupError {
     /// Блок не найден в проекте.
     #[error("блок не найден")]
     BlockNotFound(BlockRef),
+    /// Достигнут лимит числа групп в атласе (`MAX_GROUPS`).
+    #[error("достигнут лимит числа групп в атласе")]
+    TooManyGroups,
 }
 
 /// Ссылка на объект, участвующий в сортировке слоёв.
@@ -202,9 +208,11 @@ pub fn send_to_back(tab: &mut AtlasTab) -> bool {
 
 /// Добавляет локацию; возвращает её идентификатор.
 ///
-/// Заголовок — `title`, описание пустое, слой `DEFAULT_BLOCK_Z`. Ширина ограничивается
-/// `[MIN_LOCATION_WIDTH, MAX_LOCATION_WIDTH]`, неконечные координаты заменяются нулём,
-/// неконечный или неположительный `aspect` — единицей. Новая локация становится выделенной.
+/// Заголовок — `title` (обрезается до `MAX_TITLE_CHARS` символов), описание пустое, слой
+/// `DEFAULT_BLOCK_Z`. Ширина ограничивается `[MIN_LOCATION_WIDTH, MAX_LOCATION_WIDTH]`,
+/// неконечные координаты заменяются нулём, неконечный или неположительный `aspect` —
+/// единицей. Новая локация становится выделенной. Если в атласе уже `MAX_LOCATIONS`
+/// локаций, возвращает `None` без изменения проекта и истории.
 pub fn add_location(
     tab: &mut AtlasTab,
     title: impl Into<String>,
@@ -213,11 +221,15 @@ pub fn add_location(
     y: f32,
     width: f32,
     aspect: f32,
-) -> LocationId {
+) -> Option<LocationId> {
+    if tab.project.locations.len() >= MAX_LOCATIONS {
+        return None;
+    }
+    let title = clamp_text(title, MAX_TITLE_CHARS);
     let id = LocationId(new_id("loc"));
     let location = Location {
         id: id.clone(),
-        title: title.into(),
+        title,
         description: String::new(),
         image,
         x: finite_or_zero(x),
@@ -232,7 +244,7 @@ pub fn add_location(
     tab.project.locations.push(location);
     tab.history.record(before, &tab.project);
     tab.selection = Selection::Location(id.clone());
-    id
+    Some(id)
 }
 
 /// Удаляет локацию каскадно: её точки и все связанные с ними пути; прикреплённые
@@ -278,7 +290,7 @@ pub fn set_location_title(
     location_id: &LocationId,
     title: impl Into<String>,
 ) -> bool {
-    let title = title.into();
+    let title = clamp_text(title, MAX_TITLE_CHARS);
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
@@ -298,7 +310,7 @@ pub fn set_location_description(
     location_id: &LocationId,
     description: impl Into<String>,
 ) -> bool {
-    let description = description.into();
+    let description = clamp_text(description, MAX_TEXT_CHARS);
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
@@ -367,7 +379,8 @@ pub fn resize_location(tab: &mut AtlasTab, location_id: &LocationId, width: f32)
 /// Добавляет точку привязки к локации; `(u, v)` ограничиваются `[0, 1]`.
 ///
 /// Новая точка становится выделенной; имя — «Точка N». Неконечные координаты
-/// отклоняются (`None`).
+/// отклоняются (`None`). Если у локации уже `MAX_ANCHORS_PER_LOCATION` точек,
+/// возвращает `None` без изменения проекта и истории.
 pub fn add_anchor(
     tab: &mut AtlasTab,
     location_id: &LocationId,
@@ -378,6 +391,9 @@ pub fn add_anchor(
         return None;
     }
     let location = find_location(&tab.project, location_id)?;
+    if location.anchors.len() >= MAX_ANCHORS_PER_LOCATION {
+        return None;
+    }
     let anchor = Anchor {
         id: AnchorId(new_id("pin")),
         name: format!("Точка {}", location.anchors.len() + 1),
@@ -397,9 +413,10 @@ pub fn add_anchor(
 /// Удаляет точку привязки и все связанные с ней пути. Если точка была выделена,
 /// выделяется её локация (как в макете).
 pub fn delete_anchor(tab: &mut AtlasTab, anchor_id: &AnchorId) -> bool {
-    let Some(location_id) = anchor_location(&tab.project, anchor_id) else {
+    let Some((location, _)) = find_anchor(&tab.project, anchor_id) else {
         return false;
     };
+    let location_id = location.id.clone();
     let was_selected = matches!(&tab.selection, Selection::Anchor(id) if id == anchor_id);
     let before = tab.project.clone();
     for location in &mut tab.project.locations {
@@ -419,8 +436,8 @@ pub fn delete_anchor(tab: &mut AtlasTab, anchor_id: &AnchorId) -> bool {
 
 /// Переименовывает точку привязки.
 pub fn set_anchor_name(tab: &mut AtlasTab, anchor_id: &AnchorId, name: impl Into<String>) -> bool {
-    let name = name.into();
-    let Some(anchor) = find_anchor(&tab.project, anchor_id) else {
+    let name = clamp_text(name, MAX_TITLE_CHARS);
+    let Some((_, anchor)) = find_anchor(&tab.project, anchor_id) else {
         return false;
     };
     if anchor.name == name {
@@ -438,7 +455,8 @@ pub fn set_anchor_name(tab: &mut AtlasTab, anchor_id: &AnchorId, name: impl Into
 /// Дубликат между той же парой точек в любом направлении запрещён (`PathError::Duplicate`),
 /// как и путь из точки в неё же. Новый путь получает параметры по умолчанию макета
 /// (`DEFAULT_BEND`, `DEFAULT_TRAVEL_HOURS`, `DEFAULT_PATH_Z`), становится выделенным,
-/// инструмент переключается на `Tool::Select`. При ошибке проект и история не меняются.
+/// инструмент переключается на `Tool::Select`. При достижении `MAX_PATHS` возвращается
+/// `PathError::TooManyPaths`. При ошибке проект и история не меняются.
 pub fn add_path(tab: &mut AtlasTab, from: &AnchorId, to: &AnchorId) -> Result<PathId, PathError> {
     if find_anchor(&tab.project, from).is_none() {
         return Err(PathError::AnchorNotFound(from.clone()));
@@ -454,6 +472,9 @@ pub fn add_path(tab: &mut AtlasTab, from: &AnchorId, to: &AnchorId) -> Result<Pa
     });
     if duplicate {
         return Err(PathError::Duplicate);
+    }
+    if tab.project.paths.len() >= MAX_PATHS {
+        return Err(PathError::TooManyPaths);
     }
     let id = PathId(new_id("way"));
     let path = Path {
@@ -516,7 +537,7 @@ pub fn swap_path_direction(tab: &mut AtlasTab, path_id: &PathId) -> bool {
 
 /// Переименовывает путь.
 pub fn set_path_name(tab: &mut AtlasTab, path_id: &PathId, name: impl Into<String>) -> bool {
-    let name = name.into();
+    let name = clamp_text(name, MAX_TITLE_CHARS);
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
@@ -536,7 +557,7 @@ pub fn set_path_duration(
     path_id: &PathId,
     duration: impl Into<String>,
 ) -> bool {
-    let duration = duration.into();
+    let duration = clamp_text(duration, MAX_TITLE_CHARS);
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
@@ -556,7 +577,7 @@ pub fn set_path_description(
     path_id: &PathId,
     description: impl Into<String>,
 ) -> bool {
-    let description = description.into();
+    let description = clamp_text(description, MAX_TEXT_CHARS);
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
@@ -766,8 +787,12 @@ pub fn set_waypoint(
 /// Добавляет заметку «Заметка Мастера» в мировых координатах `(x, y)`.
 ///
 /// Заметка становится выделенной, инструмент переключается на `Tool::Select`.
-/// Неконечные координаты заменяются нулём.
-pub fn add_note(tab: &mut AtlasTab, x: f32, y: f32) -> NoteId {
+/// Неконечные координаты заменяются нулём. Если в атласе уже `MAX_NOTES` заметок,
+/// возвращает `None` без изменения проекта и истории.
+pub fn add_note(tab: &mut AtlasTab, x: f32, y: f32) -> Option<NoteId> {
+    if tab.project.notes.len() >= MAX_NOTES {
+        return None;
+    }
     let id = NoteId(new_id("note"));
     let note = Note {
         id: id.clone(),
@@ -785,7 +810,7 @@ pub fn add_note(tab: &mut AtlasTab, x: f32, y: f32) -> NoteId {
     tab.history.record(before, &tab.project);
     tab.selection = Selection::Note(id.clone());
     tab.tool = Tool::Select;
-    id
+    Some(id)
 }
 
 /// Удаляет заметку; опустевшая группа удаляется.
@@ -809,7 +834,7 @@ pub fn delete_note(tab: &mut AtlasTab, note_id: &NoteId) -> bool {
 
 /// Меняет заголовок заметки.
 pub fn set_note_title(tab: &mut AtlasTab, note_id: &NoteId, title: impl Into<String>) -> bool {
-    let title = title.into();
+    let title = clamp_text(title, MAX_TITLE_CHARS);
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
@@ -825,7 +850,7 @@ pub fn set_note_title(tab: &mut AtlasTab, note_id: &NoteId, title: impl Into<Str
 
 /// Меняет текст заметки.
 pub fn set_note_text(tab: &mut AtlasTab, note_id: &NoteId, text: impl Into<String>) -> bool {
-    let text = text.into();
+    let text = clamp_text(text, MAX_TEXT_CHARS);
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
@@ -935,6 +960,8 @@ pub fn detach_note(tab: &mut AtlasTab, note_id: &NoteId) -> bool {
 /// Имя — «Группа N» (наименьший свободный номер), цвет — следующий по кругу
 /// `GROUP_COLOR_CYCLE`. Блоки, уже состоявшие в других группах, переносятся в новую;
 /// опустевшие старые группы удаляются. Выделение переключается на новую группу.
+/// Если в атласе уже `MAX_GROUPS` групп, возвращается `GroupError::TooManyGroups`
+/// без изменения проекта и истории.
 pub fn group_blocks(tab: &mut AtlasTab, blocks: &[BlockRef]) -> Result<GroupId, GroupError> {
     let mut unique: Vec<BlockRef> = Vec::new();
     for block in blocks {
@@ -949,6 +976,9 @@ pub fn group_blocks(tab: &mut AtlasTab, blocks: &[BlockRef]) -> Result<GroupId, 
         if !block_exists(&tab.project, block) {
             return Err(GroupError::BlockNotFound(block.clone()));
         }
+    }
+    if tab.project.groups.len() >= MAX_GROUPS {
+        return Err(GroupError::TooManyGroups);
     }
     let group_id = GroupId(new_id("grp"));
     let name = next_group_name(&tab.project.groups);
@@ -1008,7 +1038,7 @@ pub fn ungroup(tab: &mut AtlasTab, group_id: &GroupId) -> bool {
 /// `MAX_GROUP_NAME_CHARS` символами; пустое имя отклоняется.
 pub fn rename_group(tab: &mut AtlasTab, group_id: &GroupId, name: impl Into<String>) -> bool {
     let raw = name.into();
-    let name: String = raw.trim().chars().take(MAX_GROUP_NAME_CHARS).collect();
+    let name = clamp_text(raw.trim(), MAX_GROUP_NAME_CHARS);
     if name.is_empty() {
         return false;
     }
@@ -1123,11 +1153,13 @@ pub fn move_group(tab: &mut AtlasTab, group_id: &GroupId, dx: f32, dy: f32) -> b
 /// Начинает перетаскивание: открывает транзакцию истории и запоминает вид drag.
 ///
 /// Для `DragKind::Move` требуется непустое выделение блоков, для `Resize` — существующая
-/// локация, для `Waypoint` — существующий путь и допустимый индекс (для пустых
-/// `waypoints` допускаются индексы точек формы по умолчанию). Повторный вызов во время
-/// активной сессии возвращает `false`.
+/// локация, для `Waypoint` — существующий путь в режиме `Over` с формой `Flex`/`Angular`
+/// и допустимый индекс (для пустых `waypoints` допускаются индексы точек формы по
+/// умолчанию). Перетаскивание недоступно, если уже идёт сессия drag, активно
+/// inline-редактирование или открыта чужая транзакция истории; в этих случаях
+/// возвращается `false` без изменения состояния.
 pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
-    if tab.drag.is_some() {
+    if tab.drag.is_some() || tab.inline_edit.is_some() || tab.history.in_transaction() {
         return false;
     }
     let valid = match &kind {
@@ -1137,10 +1169,10 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
             let Some(path) = find_path(&tab.project, path_id) else {
                 return false;
             };
+            if path.routing != PathRouting::Over || path.shape == PathShape::Curved {
+                return false;
+            }
             if path.waypoints.is_empty() {
-                if path.shape == PathShape::Curved {
-                    return false;
-                }
                 let defaults = default_waypoints_for(&tab.project, path);
                 *index < defaults.len()
             } else {
@@ -1223,10 +1255,19 @@ pub fn cancel_drag(tab: &mut AtlasTab) -> bool {
 }
 
 /// Начинает inline-редактирование поля: открывает транзакцию истории и запоминает
-/// исходный текст. Предыдущее незавершённое редактирование сначала коммитится.
+/// исходный текст.
+///
+/// Если идёт перетаскивание или открыта чужая транзакция истории (например, поле
+/// инспектора), возвращает `false` без изменения состояния. Предыдущее незавершённое
+/// inline-редактирование сначала коммитится, затем начинается новое.
 pub fn begin_inline_edit(tab: &mut AtlasTab, target: InlineTarget) -> bool {
+    if tab.drag.is_some() {
+        return false;
+    }
     if tab.inline_edit.is_some() {
         commit_inline_edit(tab);
+    } else if tab.history.in_transaction() {
+        return false;
     }
     let Some(original) = inline_text(&tab.project, &target).map(str::to_owned) else {
         return false;
@@ -1242,16 +1283,19 @@ pub fn begin_inline_edit(tab: &mut AtlasTab, target: InlineTarget) -> bool {
 
 /// Обновляет текст активного inline-редактирования и сразу записывает его в проект
 /// без отдельной записи истории (одна операция на фокус → коммит).
+///
+/// Значение обрезается до лимита поля: `MAX_TITLE_CHARS` для заголовков, имён и
+/// длительности, `MAX_TEXT_CHARS` для текста заметки.
 pub fn update_inline_edit(tab: &mut AtlasTab, text: impl Into<String>) -> bool {
-    let text = text.into();
     let Some(edit) = &mut tab.inline_edit else {
         return false;
     };
+    let target = edit.target.clone();
+    let text = clamp_text(text, inline_limit(&target));
     if edit.text == text {
         return false;
     }
     edit.text.clone_from(&text);
-    let target = edit.target.clone();
     let Some(slot) = inline_text_mut(&mut tab.project, &target) else {
         return false;
     };
@@ -1342,6 +1386,23 @@ fn clamp_width(width: f32) -> f32 {
     }
 }
 
+fn clamp_text(text: impl Into<String>, max_chars: usize) -> String {
+    let text = text.into();
+    if text.chars().count() <= max_chars {
+        text
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+fn inline_limit(target: &InlineTarget) -> usize {
+    if matches!(target, InlineTarget::NoteText(_)) {
+        MAX_TEXT_CHARS
+    } else {
+        MAX_TITLE_CHARS
+    }
+}
+
 fn find_in_slice<'a>(locations: &'a [Location], id: &LocationId) -> Option<&'a Location> {
     locations.iter().find(|l| &l.id == id)
 }
@@ -1378,33 +1439,11 @@ fn find_group_mut<'a>(project: &'a mut Project, id: &GroupId) -> Option<&'a mut 
     project.groups.iter_mut().find(|g| &g.id == id)
 }
 
-fn find_anchor<'a>(project: &'a Project, anchor_id: &AnchorId) -> Option<&'a Anchor> {
-    for location in &project.locations {
-        for anchor in &location.anchors {
-            if &anchor.id == anchor_id {
-                return Some(anchor);
-            }
-        }
-    }
-    None
-}
-
 fn find_anchor_mut<'a>(project: &'a mut Project, anchor_id: &AnchorId) -> Option<&'a mut Anchor> {
     for location in &mut project.locations {
         for anchor in &mut location.anchors {
             if &anchor.id == anchor_id {
                 return Some(anchor);
-            }
-        }
-    }
-    None
-}
-
-fn anchor_location(project: &Project, anchor_id: &AnchorId) -> Option<LocationId> {
-    for location in &project.locations {
-        for anchor in &location.anchors {
-            if &anchor.id == anchor_id {
-                return Some(location.id.clone());
             }
         }
     }
@@ -1574,14 +1613,13 @@ fn apply_waypoint_drag(
     let Some(path) = find_path(project, path_id) else {
         return false;
     };
+    if path.routing != PathRouting::Over || path.shape == PathShape::Curved {
+        return false;
+    }
     let from = path.from.clone();
     let to = path.to.clone();
-    let shape = path.shape;
     let materialized = path.waypoints.is_empty();
     let mut waypoints = if materialized {
-        if shape == PathShape::Curved {
-            return false;
-        }
         default_waypoints_for(project, path)
     } else {
         path.waypoints.clone()
