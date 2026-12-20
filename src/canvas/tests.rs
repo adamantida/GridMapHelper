@@ -31,6 +31,25 @@ fn run_ui_cleared<R>(ctx: &Context, input: RawInput, mut run: impl FnMut(&mut eg
     result.expect("run_ui must invoke the closure exactly once")
 }
 
+/// Runs one headless pass and returns the repaint delay requested for the root viewport.
+fn run_ui_with_repaint<R>(
+    ctx: &Context,
+    input: RawInput,
+    mut run: impl FnMut(&mut egui::Ui) -> R,
+) -> (R, Duration) {
+    let mut result = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        result = Some(run(ui));
+    });
+    output.textures_delta.clear();
+    let repaint_delay = output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map_or(Duration::MAX, |viewport| viewport.repaint_delay);
+    let value = result.expect("run_ui must invoke the closure exactly once");
+    (value, repaint_delay)
+}
+
 fn warmed_ctx() -> Context {
     let ctx = Context::default();
     run_ui_cleared(&ctx, input(), |_ui| {});
@@ -40,6 +59,14 @@ fn warmed_ctx() -> Context {
 fn headless_ctx() -> Context {
     let ctx = Context::default();
     crate::theme::install_fonts(&ctx);
+    run_ui_cleared(&ctx, input(), |_ui| {});
+    ctx
+}
+
+/// Context warmed by two passes so egui's startup repaint is fully consumed.
+fn quiescent_ctx() -> Context {
+    let ctx = Context::default();
+    run_ui_cleared(&ctx, input(), |_ui| {});
     run_ui_cleared(&ctx, input(), |_ui| {});
     ctx
 }
@@ -62,13 +89,17 @@ fn assert_close(actual: f32, expected: f32, eps: f32) {
     );
 }
 
-fn png_data_url() -> String {
-    let image = image::RgbaImage::from_pixel(3, 2, image::Rgba([200, 40, 40, 255]));
+fn png_data_url_with_size(width: u32, height: u32) -> String {
+    let image = image::RgbaImage::from_pixel(width, height, image::Rgba([200, 40, 40, 255]));
     let mut cursor = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image)
         .write_to(&mut cursor, image::ImageFormat::Png)
         .expect("test PNG must encode");
     encode_data_url("image/png", cursor.get_ref())
+}
+
+fn png_data_url() -> String {
+    png_data_url_with_size(3, 2)
 }
 
 fn demo_project() -> Project {
@@ -231,6 +262,13 @@ fn image_asset(id: &str, data_url: &str) -> ImageAsset {
         thumbnail: None,
         status: AssetStatus::Pending,
     }
+}
+
+fn png_asset(id: &str, width: u32, height: u32) -> ImageAsset {
+    let mut asset = image_asset(id, &png_data_url_with_size(width, height));
+    asset.width = width;
+    asset.height = height;
+    asset
 }
 
 fn poll_until_done(ctx: &Context, cache: &mut TextureCache) -> usize {
@@ -424,6 +462,7 @@ fn layout_measure_and_paint_text_work_headless() {
 #[test]
 fn texture_byte_size_and_budget_defaults() {
     assert_eq!(TEXTURE_CACHE_BUDGET_BYTES, 256 * 1024 * 1024);
+    assert_eq!(TEXTURE_POLL_INTERVAL, Duration::from_millis(30));
     assert_eq!(texture_byte_size(100, 50), 20_000);
     assert_eq!(texture_byte_size(1, 1), 4);
     assert_eq!(texture_byte_size(0, 100), 0);
@@ -439,6 +478,7 @@ fn texture_byte_size_and_budget_defaults() {
     assert!(!cache.contains(TabId::new(1), &asset));
     assert!(cache.peek(TabId::new(1), &asset).is_none());
     assert!(cache.failure(TabId::new(1), &asset).is_none());
+    assert!(!cache.is_budget_deferred(TabId::new(1), &asset));
     assert_eq!(TextureCache::with_budget(1234).budget_bytes(), 1234);
     assert_eq!(
         TextureCache::default().budget_bytes(),
@@ -714,6 +754,20 @@ fn texture_cache_rejects_oversized_and_invalid_images_with_failures() {
     assert_eq!(cache.failure(tab, &bad), None);
     assert!(cache.contains(tab, &bad));
     assert_eq!(cache.used_bytes(), 416);
+
+    // A request whose asset estimate alone exceeds the budget fails immediately
+    // and is not counted as pending or budget-deferred.
+    let huge_id = AssetId::from("asset-huge-request");
+    let huge_asset = png_asset("asset-huge-request", 10, 10);
+    tiny.begin_frame();
+    tiny.request(tab, &huge_id, &huge_asset);
+    assert_eq!(tiny.pending_count(), 0);
+    assert!(!tiny.is_pending(tab, &huge_id));
+    assert!(!tiny.is_budget_deferred(tab, &huge_id));
+    assert!(
+        tiny.failure(tab, &huge_id)
+            .is_some_and(|message| message.contains("бюджет"))
+    );
 }
 
 #[test]
@@ -795,6 +849,169 @@ fn texture_cache_ignores_late_results_for_a_cleared_tab() {
     assert!(!cache.contains(tab, &asset_id));
     assert_eq!(cache.used_bytes(), 0);
     assert_eq!(cache.len(), 0);
+}
+
+#[test]
+fn texture_cache_poll_requests_repaint_only_while_pending() {
+    let ctx = quiescent_ctx();
+    let tab = TabId::new(1);
+    let asset_id = AssetId::from("asset-slow");
+    let mut cache = TextureCache::with_budget(1_000_000);
+
+    // Empty cache: nothing is pending, so poll must not schedule a repaint.
+    let (uploaded, repaint_delay) = run_ui_with_repaint(&ctx, input(), |ui| cache.poll(ui.ctx()));
+    assert_eq!(uploaded, 0);
+    assert_eq!(repaint_delay, Duration::MAX);
+    assert!(!ctx.has_requested_repaint());
+
+    // A large valid-base64 payload keeps the worker busy while poll runs in the
+    // same frame; the pending decode must schedule a repaint after the poll interval.
+    let payload = "A".repeat(4 * 1024 * 1024);
+    let slow = image_asset("asset-slow", &format!("data:image/png;base64,{payload}"));
+    let (uploaded, repaint_delay) = run_ui_with_repaint(&ctx, input(), |ui| {
+        cache.begin_frame();
+        cache.request(tab, &asset_id, &slow);
+        cache.poll(ui.ctx())
+    });
+    assert_eq!(uploaded, 0);
+    assert_eq!(
+        cache.pending_count(),
+        1,
+        "the slow payload must still be pending during the same-frame poll"
+    );
+    assert_eq!(TEXTURE_POLL_INTERVAL, Duration::from_millis(30));
+    assert_eq!(repaint_delay, TEXTURE_POLL_INTERVAL);
+    assert!(ctx.has_requested_repaint());
+
+    // Once the worker finishes, the next poll has nothing pending and stops
+    // requesting repaints (the failed key is not counted as pending).
+    poll_until_done(&ctx, &mut cache);
+    assert_eq!(cache.pending_count(), 0);
+    let (uploaded, repaint_delay) = run_ui_with_repaint(&ctx, input(), |ui| cache.poll(ui.ctx()));
+    assert_eq!(uploaded, 0);
+    assert_eq!(repaint_delay, Duration::MAX);
+    assert!(!ctx.has_requested_repaint());
+}
+
+#[test]
+fn texture_cache_defers_visible_textures_over_budget_and_retries_when_budget_frees() {
+    let ctx = warmed_ctx();
+    let tab = TabId::new(1);
+    let a = AssetId::from("asset-a");
+    let b = AssetId::from("asset-b");
+    let c = AssetId::from("asset-c");
+    let image = || ColorImage::filled([10, 10], Color32::from_rgb(10, 20, 30));
+    let asset_a = png_asset("asset-a", 10, 10);
+    let asset_b = png_asset("asset-b", 10, 10);
+    let asset_c = png_asset("asset-c", 10, 10);
+    // Each 10×10 texture is estimated at 400 bytes; two fit into the 800-byte budget.
+    let mut cache = TextureCache::with_budget(800);
+    cache.begin_frame();
+    cache.mark_visible(tab, &a);
+    assert!(cache.insert(&ctx, tab, a.clone(), image()).is_some());
+    cache.mark_visible(tab, &b);
+    assert!(cache.insert(&ctx, tab, b.clone(), image()).is_some());
+    assert_eq!(cache.used_bytes(), 800);
+    assert!(!cache.is_budget_deferred(tab, &a));
+    assert!(!cache.is_budget_deferred(tab, &c));
+
+    // C is visible too, so decoding it exceeds the budget and evicts the oldest visible texture A.
+    cache.mark_visible(tab, &c);
+    cache.request(tab, &c, &asset_c);
+    assert_eq!(cache.pending_count(), 1);
+    assert_eq!(poll_until_done(&ctx, &mut cache), 1);
+    assert!(cache.contains(tab, &c));
+    assert!(cache.contains(tab, &b));
+    assert!(!cache.contains(tab, &a));
+    assert_eq!(cache.used_bytes(), 800);
+    assert!(cache.is_budget_deferred(tab, &a));
+
+    // On the next frames A stays visible but deferred: request must not enqueue it again.
+    for _ in 0..3 {
+        cache.begin_frame();
+        cache.mark_visible(tab, &a);
+        cache.mark_visible(tab, &b);
+        cache.mark_visible(tab, &c);
+        cache.request(tab, &a, &asset_a);
+        cache.request(tab, &b, &asset_b);
+        cache.request(tab, &c, &asset_c);
+        assert_eq!(cache.poll(&ctx), 0);
+        assert_eq!(
+            cache.pending_count(),
+            0,
+            "deferred key must not be re-requested every frame"
+        );
+        assert!(!cache.is_pending(tab, &a));
+        assert!(cache.is_budget_deferred(tab, &a));
+        assert_eq!(cache.used_bytes(), 800);
+    }
+
+    // Freeing budget space (removing B) lets the deferred A be decoded again.
+    assert!(cache.remove(tab, &b));
+    cache.begin_frame();
+    cache.mark_visible(tab, &a);
+    cache.mark_visible(tab, &c);
+    cache.request(tab, &a, &asset_a);
+    assert_eq!(cache.pending_count(), 1);
+    assert!(cache.is_pending(tab, &a));
+    assert!(!cache.is_budget_deferred(tab, &a));
+    assert_eq!(poll_until_done(&ctx, &mut cache), 1);
+    assert!(cache.contains(tab, &a));
+    assert!(cache.contains(tab, &c));
+    assert!(!cache.contains(tab, &b));
+    assert!(!cache.is_budget_deferred(tab, &a));
+    assert_eq!(cache.used_bytes(), 800);
+}
+
+#[test]
+fn texture_cache_defers_over_budget_visible_set_until_visibility_shrinks() {
+    let ctx = warmed_ctx();
+    let tab = TabId::new(1);
+    let a = AssetId::from("asset-a");
+    let b = AssetId::from("asset-b");
+    let c = AssetId::from("asset-c");
+    let image = || ColorImage::filled([10, 10], Color32::from_rgb(30, 40, 50));
+    let asset_a = png_asset("asset-a", 10, 10);
+    let asset_c = png_asset("asset-c", 10, 10);
+    let mut cache = TextureCache::with_budget(800);
+    cache.begin_frame();
+    cache.mark_visible(tab, &a);
+    assert!(cache.insert(&ctx, tab, a.clone(), image()).is_some());
+    cache.mark_visible(tab, &b);
+    assert!(cache.insert(&ctx, tab, b.clone(), image()).is_some());
+
+    cache.mark_visible(tab, &c);
+    cache.request(tab, &c, &asset_c);
+    assert_eq!(poll_until_done(&ctx, &mut cache), 1);
+    assert!(!cache.contains(tab, &a));
+    assert!(cache.is_budget_deferred(tab, &a));
+    assert_eq!(cache.used_bytes(), 800);
+
+    // Still all three visible: A remains deferred and is not re-queued.
+    cache.begin_frame();
+    cache.mark_visible(tab, &a);
+    cache.mark_visible(tab, &b);
+    cache.mark_visible(tab, &c);
+    cache.request(tab, &a, &asset_a);
+    assert_eq!(cache.pending_count(), 0);
+    assert!(cache.is_budget_deferred(tab, &a));
+
+    // B leaves the visible area; the visible working set is now C + A = 800 bytes.
+    cache.begin_frame();
+    cache.mark_visible(tab, &a);
+    cache.mark_visible(tab, &c);
+    cache.request(tab, &a, &asset_a);
+    assert_eq!(cache.pending_count(), 1);
+    assert!(!cache.is_budget_deferred(tab, &a));
+    assert_eq!(poll_until_done(&ctx, &mut cache), 1);
+    assert!(cache.contains(tab, &a));
+    assert!(cache.contains(tab, &c));
+    assert!(
+        !cache.contains(tab, &b),
+        "invisible B must be evicted before visible A"
+    );
+    assert!(!cache.is_budget_deferred(tab, &a));
+    assert_eq!(cache.used_bytes(), 800);
 }
 
 #[test]
@@ -969,6 +1186,83 @@ fn render_canvas_draws_all_object_kinds_headless_and_reports_frame_info() {
     assert_eq!(info.textures_pending, 1);
     assert_eq!(info.group_frames_drawn, 0);
     assert_eq!(info.multi_frames_drawn, 1);
+}
+
+#[test]
+fn render_canvas_draws_selected_overlapping_objects_and_decorations_headless() {
+    let ctx = headless_ctx();
+    let tab_id = TabId::new(1);
+    let mut project = demo_project();
+    // Overlap blocks and paths so selected low-z objects sit under higher-z ones;
+    // selection rings/glows must still be drawn in the top overlay without panics.
+    project.locations[1].x = 60.0;
+    project.locations[1].y = 30.0;
+    project.locations[1].z_index = 20;
+    project.notes[1].x = 90.0;
+    project.notes[1].y = 70.0;
+    project.notes[1].z_index = 30;
+    project.notes[0].z_index = 40;
+    for (index, path) in project.paths.iter_mut().enumerate() {
+        path.z_index = 50 + index as i32;
+    }
+    let mut assets = AssetStore::default();
+    let mut textures = TextureCache::with_budget(1_000_000);
+    for id in ["asset-a", "asset-b"] {
+        let asset_id = AssetId::from(id);
+        assets.insert(asset_id.clone(), png_asset(id, 4, 4));
+        assert!(textures.insert_decoded(
+            &ctx,
+            tab_id,
+            asset_id,
+            DecodedImage::new(4, 4, [180, 90, 40, 255].repeat(16)),
+        ));
+    }
+
+    let mut overlay = CanvasOverlay::new();
+    let blocks = HashSet::from([
+        BlockRef::Location(LocationId::from("loc-a")),
+        BlockRef::Note(NoteId::from("note-2")),
+    ]);
+    overlay.apply_selection(&Selection::Multi(blocks), &project);
+    overlay.selected_locations.insert(LocationId::from("loc-b"));
+    overlay.selected_notes.insert(NoteId::from("note-1"));
+    overlay.selected_path = Some(PathId::from("way-flex"));
+    overlay.selected_anchor = Some(AnchorId::from("pin-a"));
+    overlay.selected_group = Some(GroupId::from("grp-1"));
+    overlay.hover_location = Some(LocationId::from("loc-a"));
+    overlay.hover_note = Some(NoteId::from("note-1"));
+    overlay.hover_path = Some(PathId::from("way-curved"));
+    overlay.hover_anchor = Some(AnchorId::from("pin-c"));
+    overlay.hover_waypoint = Some((PathId::from("way-flex"), 0));
+    overlay.hover_resize_handle = Some(LocationId::from("loc-b"));
+    overlay.draft = Some(DraftPath::to_cursor(
+        AnchorId::from("pin-a"),
+        [420.0, 220.0],
+    ));
+    overlay.marquee = Some(WorldRect::new(-20.0, -10.0, 240.0, 180.0));
+    overlay.show_resize_handles = true;
+    let highlighted = HashSet::from([PathId::from("way-curved")]);
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+    for (zoom, offset) in [
+        (0.35, [80.0, 60.0]),
+        (1.0, [0.0, 0.0]),
+        (2.2, [-320.0, -180.0]),
+    ] {
+        let camera = Camera::new(offset[0], offset[1], zoom);
+        let state = CanvasRenderState::new(&project, &assets, camera, tab_id, &overlay)
+            .with_route_highlight(&highlighted);
+        let info = run_frame(&ctx, viewport, &state, &mut textures);
+        assert_eq!(info.locations_drawn, 2);
+        assert_eq!(info.notes_drawn, 2);
+        assert_eq!(info.paths_drawn, 4);
+        assert_eq!(info.labels_drawn, 4);
+        assert_eq!(info.anchors_drawn, 4);
+        assert_eq!(info.waypoints_drawn, 2);
+        assert_eq!(info.textures_ready, 2);
+        assert_eq!(info.textures_pending, 0);
+        assert_eq!(info.group_frames_drawn, 1);
+        assert_eq!(info.multi_frames_drawn, 1);
+    }
 }
 
 #[test]

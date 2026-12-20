@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{AssetError, AssetStore, insert_image_from_data_url};
+use crate::assets::{AssetError, AssetStatus, AssetStore, insert_image_from_data_url};
 use crate::model::limits::{DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, DEFAULT_TRAVEL_HOURS};
 use crate::model::parse_duration_hours;
 use crate::model::{Anchor, AnchorId, Group, GroupId, Location, LocationId, Note, NoteAttachment};
@@ -161,6 +161,9 @@ fn now_iso8601() -> String {
 
 impl ProjectFile {
     /// Собирает DTO `.gridmap` v1 из доменных данных; `savedAt` — текущее время UTC.
+    ///
+    /// В `src` попадает `avif_data_url`, только если `asset.status == AssetStatus::Ready`
+    /// и AVIF задан; иначе используется `original_data_url`.
     pub fn from_domain(
         project: &Project,
         assets: &AssetStore,
@@ -174,11 +177,15 @@ impl ProjectFile {
                     location_id: location.id.to_string(),
                     asset_id: location.image.to_string(),
                 })?;
-            let src = asset
-                .avif_data_url
-                .as_deref()
-                .unwrap_or(asset.original_data_url.as_str())
-                .to_owned();
+            let src = if asset.status == AssetStatus::Ready {
+                asset
+                    .avif_data_url
+                    .as_deref()
+                    .unwrap_or(asset.original_data_url.as_str())
+            } else {
+                asset.original_data_url.as_str()
+            }
+            .to_owned();
             let anchors: Vec<AnchorDto> = location
                 .anchors
                 .iter()
@@ -380,8 +387,9 @@ pub fn read_project_file(path: impl AsRef<Path>) -> Result<LoadedProject, LoadEr
 
 /// Записывает проект в `.gridmap` v1 атомарно: временный файл рядом с целевым → rename.
 ///
-/// `savedAt` обновляется; изображения берутся из `avif_data_url`, если он есть,
-/// иначе из `original_data_url`. При ошибке существующий файл не изменяется.
+/// `savedAt` обновляется; AVIF записывается только при `status == AssetStatus::Ready`
+/// и заданном `avif_data_url`, иначе используется `original_data_url`. При ошибке
+/// существующий файл не изменяется.
 pub fn write_project_file(
     path: impl AsRef<Path>,
     project: &Project,
