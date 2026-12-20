@@ -34,6 +34,7 @@
 - **Use Codegraph for every code search in this project — not `grep`/`rg`.** This applies to the lead, all five agents, and QA, in the main checkout and in every worktree.
 - Each checkout has its own local `.codegraph/` index: the main checkout and every agent worktree under `..\GridMapHelper-wt\<agent>`. Query your own checkout via MCP `mcp__codegraph__codegraph_explore` (`projectPath` = your checkout root) or shell `codegraph explore "<symbols or question>" --path <your checkout root>`.
 - Use Codegraph before reading code to find owners, symbols, call chains, and impact. Open files with `read` only to inspect returned locations in context, or files just changed in a worktree that the index has not seen yet.
+- If Codegraph output is large or trimmed, narrow it: `codegraph explore "<literal symbol>" --max-files 1` (or `--max-files 2`), `codegraph query "<symbol>"` to locate definitions, `codegraph node "<symbol>"` for one symbol's source/callers, or `codegraph context "<task>" --no-code` for structure. Then use `read` with the returned path/line range for the full file; do not fall back to `grep`/`rg`.
 - **Do not use `grep`, `rg`, `findstr`, or equivalent text search on source code.** Plain text search is allowed only for non-code files (Markdown, plans, configs) or when Codegraph is unavailable; state the reason when falling back.
 - Read-only Codegraph queries are allowed to all agents. Do not run `codegraph init`, `codegraph index`, or `codegraph uninit` without user approval; index maintenance is the lead's responsibility.
 
