@@ -1,0 +1,281 @@
+//! Валидация DTO `.gridmap` v1: структура, ссылки, лимиты, границы и изображения.
+
+use std::collections::HashSet;
+
+use chrono::DateTime;
+
+use crate::assets::{decode_data_url, decode_image};
+use crate::model::limits::{MAX_ANCHORS_PER_LOCATION, MAX_GROUP_NAME_CHARS, MAX_GROUPS};
+use crate::model::limits::{MAX_ATTACH, MAX_ID_CHARS, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS};
+use crate::model::limits::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS};
+use crate::model::limits::{MAX_WAYPOINT_ACROSS, MAX_WAYPOINT_ALONG, MIN_ATTACH};
+use crate::model::limits::{MIN_WAYPOINT_ACROSS, MIN_WAYPOINT_ALONG};
+
+use super::error::LoadError;
+use super::project_file::{FORMAT_ID, FORMAT_VERSION, ProjectFile, RoadDto};
+
+/// Полностью проверяет DTO `.gridmap`: формат, версию, структуру, ссылки, лимиты,
+/// границы чисел, data URL и декодируемость изображений.
+pub fn validate_project_file(file: &ProjectFile) -> Result<(), LoadError> {
+    validate_structure(file)?;
+    validate_images(file)
+}
+
+/// Проверяет всё, кроме декодирования пикселей (используется и при записи).
+pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
+    if file.format != FORMAT_ID {
+        return Err(LoadError::UnsupportedFormat {
+            found: file.format.clone(),
+            expected: FORMAT_ID,
+        });
+    }
+    if file.version != FORMAT_VERSION {
+        return Err(LoadError::UnsupportedVersion {
+            found: file.version,
+            supported: FORMAT_VERSION,
+        });
+    }
+    if file.saved_at.trim().is_empty() || DateTime::parse_from_rfc3339(&file.saved_at).is_err() {
+        return Err(LoadError::InvalidSavedAt(file.saved_at.clone()));
+    }
+    if let Some(viewport) = &file.viewport {
+        check_finite("viewport.x", viewport.x)?;
+        check_finite("viewport.y", viewport.y)?;
+        check_positive("viewport.zoom", viewport.zoom)?;
+    }
+
+    let project = &file.project;
+    check_text_len("project.title", &project.title, MAX_TITLE_CHARS)?;
+    check_count("project.groups", project.groups.len(), MAX_GROUPS)?;
+    check_count("project.nodes", project.nodes.len(), MAX_LOCATIONS)?;
+    check_count("project.roads", project.roads.len(), MAX_PATHS)?;
+    check_count("project.notes", project.notes.len(), MAX_NOTES)?;
+
+    let mut ids: HashSet<&str> = HashSet::new();
+
+    for group in &project.groups {
+        register_id(&mut ids, "groups", group.id.as_str())?;
+        check_text_len("groups.name", &group.name, MAX_GROUP_NAME_CHARS)?;
+    }
+    let group_ids: HashSet<&str> = project
+        .groups
+        .iter()
+        .map(|group| group.id.as_str())
+        .collect();
+
+    let mut location_ids: HashSet<&str> = HashSet::with_capacity(project.nodes.len());
+    let mut anchor_ids: HashSet<&str> = HashSet::new();
+    for (index, node) in project.nodes.iter().enumerate() {
+        register_id(&mut ids, "nodes", node.id.as_str())?;
+        location_ids.insert(node.id.as_str());
+        check_text_len("nodes.title", &node.title, MAX_TITLE_CHARS)?;
+        check_text_len("nodes.description", &node.description, MAX_TEXT_CHARS)?;
+        check_finite("nodes.x", node.x)?;
+        check_finite("nodes.y", node.y)?;
+        check_positive("nodes.w", node.w)?;
+        check_positive("nodes.aspect", node.aspect)?;
+        if let Some(group_id) = &node.group_id
+            && !group_ids.contains(group_id.as_str())
+        {
+            return Err(LoadError::UnknownReference {
+                field: "nodes.groupId",
+                id: group_id.to_string(),
+            });
+        }
+        decode_data_url(&node.src).map_err(|error| LoadError::InvalidDataUrl {
+            field: format!("nodes[{index}].src"),
+            reason: error.to_string(),
+        })?;
+        check_count(
+            "nodes.anchors",
+            node.anchors.len(),
+            MAX_ANCHORS_PER_LOCATION,
+        )?;
+        for anchor in &node.anchors {
+            register_id(&mut ids, "anchors", anchor.id.as_str())?;
+            anchor_ids.insert(anchor.id.as_str());
+            check_text_len("anchors.name", &anchor.name, MAX_TITLE_CHARS)?;
+            check_range("anchors.u", anchor.u, 0.0, 1.0)?;
+            check_range("anchors.v", anchor.v, 0.0, 1.0)?;
+        }
+    }
+
+    let mut path_pairs: HashSet<(&str, &str)> = HashSet::new();
+    for road in &project.roads {
+        validate_road(road, &mut ids, &anchor_ids, &mut path_pairs)?;
+    }
+
+    for note in &project.notes {
+        register_id(&mut ids, "notes", note.id.as_str())?;
+        check_text_len("notes.title", &note.title, MAX_TITLE_CHARS)?;
+        check_text_len("notes.text", &note.text, MAX_TEXT_CHARS)?;
+        check_finite("notes.x", note.x)?;
+        check_finite("notes.y", note.y)?;
+        if let Some(group_id) = &note.group_id
+            && !group_ids.contains(group_id.as_str())
+        {
+            return Err(LoadError::UnknownReference {
+                field: "notes.groupId",
+                id: group_id.to_string(),
+            });
+        }
+        if let Some(location_id) = &note.attached_to
+            && !location_ids.contains(location_id.as_str())
+        {
+            return Err(LoadError::UnknownReference {
+                field: "notes.attachedTo",
+                id: location_id.to_string(),
+            });
+        }
+        check_range("notes.attachU", note.attach_u, MIN_ATTACH, MAX_ATTACH)?;
+        check_range("notes.attachV", note.attach_v, MIN_ATTACH, MAX_ATTACH)?;
+    }
+
+    Ok(())
+}
+
+fn validate_road<'a>(
+    road: &'a RoadDto,
+    ids: &mut HashSet<&'a str>,
+    anchor_ids: &HashSet<&'a str>,
+    path_pairs: &mut HashSet<(&'a str, &'a str)>,
+) -> Result<(), LoadError> {
+    register_id(ids, "roads", road.id.as_str())?;
+    check_text_len("roads.name", &road.name, MAX_TITLE_CHARS)?;
+    check_text_len("roads.duration", &road.duration, MAX_TITLE_CHARS)?;
+    check_text_len("roads.description", &road.description, MAX_TEXT_CHARS)?;
+    if !anchor_ids.contains(road.from.as_str()) {
+        return Err(LoadError::UnknownReference {
+            field: "roads.from",
+            id: road.from.to_string(),
+        });
+    }
+    if !anchor_ids.contains(road.to.as_str()) {
+        return Err(LoadError::UnknownReference {
+            field: "roads.to",
+            id: road.to.to_string(),
+        });
+    }
+    let pair = if road.from.as_str() <= road.to.as_str() {
+        (road.from.as_str(), road.to.as_str())
+    } else {
+        (road.to.as_str(), road.from.as_str())
+    };
+    if !path_pairs.insert(pair) {
+        return Err(LoadError::DuplicatePath {
+            id: road.id.to_string(),
+            from: road.from.to_string(),
+            to: road.to.to_string(),
+        });
+    }
+    check_positive("roads.travelHours", road.resolved_travel_hours())?;
+    check_finite("roads.bend", road.bend)?;
+    check_count("roads.waypoints", road.waypoints.len(), MAX_WAYPOINTS)?;
+    for waypoint in &road.waypoints {
+        check_range(
+            "roads.waypoints.along",
+            waypoint.along,
+            MIN_WAYPOINT_ALONG,
+            MAX_WAYPOINT_ALONG,
+        )?;
+        check_range(
+            "roads.waypoints.across",
+            waypoint.across,
+            MIN_WAYPOINT_ACROSS,
+            MAX_WAYPOINT_ACROSS,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_images(file: &ProjectFile) -> Result<(), LoadError> {
+    let mut checked: HashSet<&str> = HashSet::new();
+    for (index, node) in file.project.nodes.iter().enumerate() {
+        if !checked.insert(node.src.as_str()) {
+            continue;
+        }
+        let field = format!("nodes[{index}].src");
+        let payload = decode_data_url(&node.src).map_err(|error| LoadError::InvalidDataUrl {
+            field: field.clone(),
+            reason: error.to_string(),
+        })?;
+        decode_image(&payload.bytes).map_err(|source| LoadError::ImageDecode { field, source })?;
+    }
+    Ok(())
+}
+
+fn register_id<'a>(
+    seen: &mut HashSet<&'a str>,
+    entity: &'static str,
+    id: &'a str,
+) -> Result<(), LoadError> {
+    if id.trim().is_empty() {
+        return Err(LoadError::InvalidId {
+            entity,
+            reason: "идентификатор не может быть пустым".to_owned(),
+        });
+    }
+    let length = id.chars().count();
+    if length > MAX_ID_CHARS {
+        return Err(LoadError::InvalidId {
+            entity,
+            reason: format!("длина {length} символов превышает максимум {MAX_ID_CHARS}"),
+        });
+    }
+    if !seen.insert(id) {
+        return Err(LoadError::DuplicateId {
+            entity,
+            id: id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn check_count(field: &'static str, found: usize, max: usize) -> Result<(), LoadError> {
+    if found > max {
+        return Err(LoadError::TooManyItems { field, found, max });
+    }
+    Ok(())
+}
+
+fn check_text_len(field: &'static str, value: &str, max: usize) -> Result<(), LoadError> {
+    let found = value.chars().count();
+    if found > max {
+        return Err(LoadError::TextTooLong { field, found, max });
+    }
+    Ok(())
+}
+
+fn check_finite(field: &'static str, value: f32) -> Result<(), LoadError> {
+    if !value.is_finite() {
+        return Err(LoadError::InvalidNumber {
+            field: field.to_owned(),
+            value,
+        });
+    }
+    Ok(())
+}
+
+fn check_positive(field: &'static str, value: f32) -> Result<(), LoadError> {
+    check_finite(field, value)?;
+    if value <= 0.0 {
+        return Err(LoadError::NotPositive {
+            field: field.to_owned(),
+            value,
+        });
+    }
+    Ok(())
+}
+
+fn check_range(field: &'static str, value: f32, min: f32, max: f32) -> Result<(), LoadError> {
+    check_finite(field, value)?;
+    if value < min || value > max {
+        return Err(LoadError::OutOfRange {
+            field: field.to_owned(),
+            value,
+            min,
+            max,
+        });
+    }
+    Ok(())
+}
