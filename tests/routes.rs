@@ -1,0 +1,542 @@
+//! Интеграционные тесты маршрутов (Task 7): сквозные сценарии на `Project`,
+//! альтернативы, матрица и производительность на 150 локациях / 400 путях.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use gridmap_helper::model::*;
+use gridmap_helper::routes::*;
+
+const EPS: f32 = 1.0e-3;
+
+fn assert_close(actual: f32, expected: f32, eps: f32, context: &str) {
+    assert!(
+        (actual - expected).abs() <= eps,
+        "{context}: expected {expected}, got {actual} (tolerance {eps})"
+    );
+}
+
+fn anchor(id: &str, u: f32, v: f32) -> Anchor {
+    Anchor {
+        id: AnchorId::from(id),
+        name: id.to_owned(),
+        u,
+        v,
+    }
+}
+
+fn location(
+    id: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    aspect: f32,
+    anchors: Vec<Anchor>,
+) -> Location {
+    Location {
+        id: LocationId::from(id),
+        title: id.to_owned(),
+        description: String::new(),
+        image: AssetId::from(format!("asset-{id}")),
+        x,
+        y,
+        width,
+        aspect,
+        anchors,
+        z_index: DEFAULT_BLOCK_Z,
+        group_id: None,
+    }
+}
+
+fn path(id: &str, from: &str, to: &str, travel_hours: f32) -> Path {
+    Path {
+        id: PathId::from(id),
+        from: AnchorId::from(from),
+        to: AnchorId::from(to),
+        name: id.to_owned(),
+        duration: String::new(),
+        travel_hours,
+        kind: PathKind::Road,
+        shape: PathShape::Curved,
+        routing: PathRouting::Over,
+        bend: 0.0,
+        waypoints: Vec::new(),
+        description: String::new(),
+        z_index: DEFAULT_PATH_Z,
+    }
+}
+
+fn project(
+    title: &str,
+    locations: Vec<Location>,
+    paths: Vec<Path>,
+    notes: Vec<Note>,
+) -> Project {
+    Project {
+        title: title.to_owned(),
+        locations,
+        paths,
+        notes,
+        groups: Vec::new(),
+    }
+}
+
+fn loc(id: &str) -> LocationId {
+    LocationId::from(id)
+}
+
+fn way(id: &str) -> PathId {
+    PathId::from(id)
+}
+
+/// Демо-подобный атлас: 3 локации, 3 пути, 6 якорей.
+fn demo_project() -> Project {
+    project(
+        "Земли Семи Ветров",
+        vec![
+            location(
+                "loc-pass",
+                0.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![
+                    anchor("pin-pass-north", 0.8, 0.2),
+                    anchor("pin-pass-south", 0.2, 0.8),
+                ],
+            ),
+            location(
+                "loc-harbor",
+                300.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![
+                    anchor("pin-harbor-market", 0.8, 0.3),
+                    anchor("pin-harbor-dock", 0.2, 0.8),
+                ],
+            ),
+            location(
+                "loc-observatory",
+                150.0,
+                260.0,
+                160.0,
+                1.6,
+                vec![
+                    anchor("pin-observatory-gate", 0.5, 0.1),
+                    anchor("pin-observatory-steps", 0.5, 0.9),
+                ],
+            ),
+        ],
+        vec![
+            path("way-salt", "pin-pass-north", "pin-harbor-market", 72.0),
+            path(
+                "way-contraband",
+                "pin-pass-south",
+                "pin-observatory-gate",
+                48.0,
+            ),
+            path(
+                "way-forgotten",
+                "pin-harbor-dock",
+                "pin-observatory-steps",
+                8.0,
+            ),
+        ],
+        Vec::new(),
+    )
+}
+
+fn chain_weight(index: usize) -> f32 {
+    1.0 + 0.25 * (index % 3) as f32
+}
+
+fn chain_cost(from: usize, to: usize) -> f32 {
+    (from..to).map(chain_weight).sum()
+}
+
+/// 150 локаций и 400 путей: цепочка `loc-000 → … → loc-149` с весами 1.0/1.25/1.5
+/// и 251 более тяжёлый «короткий» путь, не улучшающий матрицу.
+fn large_project() -> Project {
+    let mut locations = Vec::with_capacity(150);
+    for index in 0..150 {
+        locations.push(location(
+            &format!("loc-{index:03}"),
+            index as f32 * 400.0,
+            0.0,
+            160.0,
+            1.6,
+            vec![anchor(&format!("pin-{index:03}"), 0.5, 0.5)],
+        ));
+    }
+    let mut paths = Vec::with_capacity(400);
+    for index in 0..149 {
+        let next = index + 1;
+        paths.push(path(
+            &format!("way-chain-{index:03}"),
+            &format!("pin-{index:03}"),
+            &format!("pin-{next:03}"),
+            chain_weight(index),
+        ));
+    }
+    let mut extras = 0usize;
+    'steps: for step in [2usize, 3, 5, 10, 15, 25, 50, 100] {
+        for from in 0..(150 - step) {
+            if extras == 251 {
+                break 'steps;
+            }
+            let to = from + step;
+            paths.push(path(
+                &format!("way-short-{extras:03}"),
+                &format!("pin-{from:03}"),
+                &format!("pin-{to:03}"),
+                chain_cost(from, to) + 5.0,
+            ));
+            extras += 1;
+        }
+    }
+    assert_eq!(paths.len(), 400);
+    Project {
+        title: "Большой граф".to_owned(),
+        locations,
+        paths,
+        notes: Vec::new(),
+        groups: Vec::new(),
+    }
+}
+
+#[test]
+fn demo_project_alternatives_and_matrix_end_to_end() {
+    let project = demo_project();
+    assert_eq!(project.locations.len(), 3);
+    assert_eq!(project.paths.len(), 3);
+    let anchor_count: usize = project
+        .locations
+        .iter()
+        .map(|location| location.anchors.len())
+        .sum();
+    assert_eq!(anchor_count, 6);
+
+    let graph = RouteGraph::from_project(&project);
+    assert_eq!(
+        graph.locations,
+        vec![loc("loc-pass"), loc("loc-harbor"), loc("loc-observatory")]
+    );
+    assert_eq!(graph.edges.len(), 3);
+
+    let routes = alternative_routes(&graph, &loc("loc-pass"), &loc("loc-observatory"))
+        .expect("demo graph must have routes");
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0].path_ids(), vec![way("way-contraband")]);
+    assert_close(routes[0].total_hours, 48.0, EPS, "direct contraband trail");
+    assert_eq!(routes[0].from, loc("loc-pass"));
+    assert_eq!(routes[0].to, loc("loc-observatory"));
+    assert_eq!(
+        routes[0].legs,
+        vec![RouteLeg {
+            path_id: way("way-contraband"),
+            from_location: loc("loc-pass"),
+            to_location: loc("loc-observatory"),
+            hours: 48.0,
+        }]
+    );
+    assert_eq!(
+        routes[1].path_ids(),
+        vec![way("way-salt"), way("way-forgotten")]
+    );
+    assert_close(
+        routes[1].total_hours,
+        80.0,
+        EPS,
+        "salt road 72 + forgotten trail 8",
+    );
+    assert_eq!(routes[1].legs.len(), 2);
+    assert_eq!(
+        routes[1].legs[0],
+        RouteLeg {
+            path_id: way("way-salt"),
+            from_location: loc("loc-pass"),
+            to_location: loc("loc-harbor"),
+            hours: 72.0,
+        }
+    );
+    assert_eq!(
+        routes[1].legs[1],
+        RouteLeg {
+            path_id: way("way-forgotten"),
+            from_location: loc("loc-harbor"),
+            to_location: loc("loc-observatory"),
+            hours: 8.0,
+        }
+    );
+    assert_close(
+        routes[1].legs.iter().map(|leg| leg.hours).sum::<f32>(),
+        routes[1].total_hours,
+        EPS,
+        "total equals the sum of legs",
+    );
+
+    let shortest = shortest_route(&graph, &loc("loc-pass"), &loc("loc-observatory"))
+        .expect("shortest route exists");
+    assert_eq!(shortest, routes[0]);
+
+    let matrix = CostMatrix::from_project(&project);
+    assert_eq!(matrix.size(), 3);
+    assert_eq!(matrix.costs.len(), 3);
+    assert!(matrix.costs.iter().all(|row| row.len() == 3));
+    assert_eq!(
+        matrix.cost(&loc("loc-pass"), &loc("loc-observatory")),
+        Some(48.0),
+        "direct 48 beats salt+forgotten 80"
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-pass"), &loc("loc-harbor")),
+        Some(72.0)
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-harbor"), &loc("loc-observatory")),
+        Some(8.0),
+        "north harbor → observatory = 8"
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-observatory"), &loc("loc-harbor")),
+        None,
+        "reverse direction has no roads"
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-observatory"), &loc("loc-pass")),
+        None
+    );
+    assert_eq!(matrix.cost(&loc("loc-harbor"), &loc("loc-pass")), None);
+    assert_eq!(matrix.cost(&loc("loc-pass"), &loc("loc-pass")), Some(0.0));
+    assert_eq!(matrix.cost_at(0, 2), Some(48.0));
+    assert_eq!(matrix.cost_at(2, 1), None);
+    assert_eq!(matrix.cost_at(3, 0), None);
+    assert_eq!(matrix.index_of(&loc("loc-observatory")), Some(2));
+    assert_eq!(matrix.index_of(&loc("loc-missing")), None);
+    assert_eq!(matrix.cost(&loc("loc-missing"), &loc("loc-pass")), None);
+    assert_eq!(CostMatrix::from_graph(&graph), matrix);
+    assert_eq!(floyd_warshall(&graph), matrix);
+    assert_eq!(matrix.costs[0][2], Some(48.0));
+}
+
+#[test]
+fn parallel_edges_loops_and_unreachable_locations_end_to_end() {
+    let project = project(
+        "Параллельные и петли",
+        vec![
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-a", 0.5, 0.5), anchor("pin-a-2", 0.2, 0.8)],
+            ),
+            location(
+                "loc-b",
+                200.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-b", 0.5, 0.5)],
+            ),
+            location(
+                "loc-isolated",
+                400.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-isolated", 0.5, 0.5)],
+            ),
+        ],
+        vec![
+            path("way-b-slow", "pin-a", "pin-b", 30.0),
+            path("way-b-fast", "pin-a", "pin-b", 12.0),
+            path("way-loop", "pin-a", "pin-a-2", 1.0),
+            path("way-ghost", "pin-a", "pin-missing", 2.0),
+        ],
+        Vec::new(),
+    );
+    let graph = RouteGraph::from_project(&project);
+    assert_eq!(graph.locations.len(), 3);
+    assert_eq!(graph.edges.len(), 2, "loop and unknown anchor are ignored");
+
+    let routes = alternative_routes(&graph, &loc("loc-a"), &loc("loc-b"))
+        .expect("two parallel routes exist");
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0].path_ids(), vec![way("way-b-fast")]);
+    assert_eq!(routes[1].path_ids(), vec![way("way-b-slow")]);
+    assert_eq!(routes[0].total_hours, 12.0);
+    assert_eq!(routes[1].total_hours, 30.0);
+    assert_eq!(
+        shortest_route(&graph, &loc("loc-a"), &loc("loc-b"))
+            .expect("shortest route exists")
+            .path_ids(),
+        vec![way("way-b-fast")]
+    );
+    let sequences: HashSet<Vec<PathId>> = routes.iter().map(Route::path_ids).collect();
+    assert_eq!(sequences.len(), routes.len(), "route sequences must be unique");
+
+    let matrix = CostMatrix::from_project(&project);
+    assert_eq!(matrix.size(), 3);
+    assert_eq!(
+        matrix.cost(&loc("loc-a"), &loc("loc-b")),
+        Some(12.0),
+        "parallel edges contribute the minimum"
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-b"), &loc("loc-a")),
+        None,
+        "direction is respected"
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-a"), &loc("loc-a")),
+        Some(0.0),
+        "loop does not change the zero diagonal"
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-isolated"), &loc("loc-a")),
+        None
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-a"), &loc("loc-isolated")),
+        None
+    );
+    assert!(
+        alternative_routes(&graph, &loc("loc-a"), &loc("loc-isolated"))
+            .expect("unreachable pair is not an error")
+            .is_empty()
+    );
+    assert!(shortest_route(&graph, &loc("loc-a"), &loc("loc-isolated")).is_none());
+    assert_eq!(matrix.index_of(&loc("loc-isolated")), Some(2));
+}
+
+#[test]
+fn large_graph_routes_and_matrix_are_fast_and_correct() {
+    let project = large_project();
+    assert_eq!(project.locations.len(), 150);
+    assert_eq!(project.paths.len(), 400);
+    assert_close(
+        chain_cost(0, 149),
+        186.0,
+        EPS,
+        "chain cost sanity check",
+    );
+    let expected_short = chain_cost(0, 6);
+
+    let started = Instant::now();
+    let graph = RouteGraph::from_project(&project);
+    assert_eq!(graph.locations.len(), 150);
+    assert_eq!(graph.edges.len(), 400);
+
+    let routes = alternative_routes(&graph, &loc("loc-000"), &loc("loc-006"))
+        .expect("short routes exist");
+    assert_eq!(routes.len(), MAX_ROUTE_ALTERNATIVES);
+    assert_close(
+        routes[0].total_hours,
+        expected_short,
+        EPS,
+        "first route is the six-edge chain",
+    );
+    let expected_first_ids: Vec<PathId> = (0..6)
+        .map(|index| PathId::from(format!("way-chain-{index:03}")))
+        .collect();
+    assert_eq!(routes[0].path_ids(), expected_first_ids);
+    let mut sequences = HashSet::new();
+    let mut previous_total = 0.0f32;
+    for route in &routes {
+        assert!(
+            route.total_hours >= previous_total - EPS,
+            "routes are sorted by non-decreasing cost"
+        );
+        previous_total = route.total_hours;
+        assert!(
+            route.total_hours >= expected_short - EPS,
+            "heavier shortcuts never beat the chain"
+        );
+        assert_eq!(route.from, loc("loc-000"));
+        assert_eq!(route.to, loc("loc-006"));
+        assert_eq!(route.legs.len(), route.path_ids().len());
+        for pair in route.legs.windows(2) {
+            assert_eq!(
+                pair[0].to_location, pair[1].from_location,
+                "legs form a contiguous path"
+            );
+        }
+        assert_eq!(route.legs[0].from_location, loc("loc-000"));
+        assert_eq!(
+            route.legs[route.legs.len() - 1].to_location,
+            loc("loc-006")
+        );
+        assert_close(
+            route.legs.iter().map(|leg| leg.hours).sum::<f32>(),
+            route.total_hours,
+            EPS,
+            "total equals the sum of legs",
+        );
+        assert!(
+            sequences.insert(route.path_ids()),
+            "route sequences must be unique"
+        );
+    }
+    assert_eq!(sequences.len(), routes.len());
+
+    let long = shortest_route(&graph, &loc("loc-000"), &loc("loc-149"))
+        .expect("the full chain is reachable");
+    assert_close(
+        long.total_hours,
+        chain_cost(0, 149),
+        EPS,
+        "shortest 0 → 149 follows the whole chain",
+    );
+    assert_eq!(long.legs.len(), 149);
+    assert_eq!(long.legs[0].path_id, way("way-chain-000"));
+    assert_eq!(long.legs[148].path_id, way("way-chain-148"));
+
+    let matrix = CostMatrix::from_project(&project);
+    assert_eq!(matrix.size(), 150);
+    for (from, to) in [
+        (0usize, 1usize),
+        (0, 149),
+        (1, 4),
+        (10, 20),
+        (75, 149),
+        (149, 149),
+    ] {
+        let actual = matrix
+            .cost(&loc(&format!("loc-{from:03}")), &loc(&format!("loc-{to:03}")))
+            .expect("forward pair is reachable");
+        assert_close(
+            actual,
+            chain_cost(from, to),
+            EPS,
+            "matrix forward cost follows the chain",
+        );
+    }
+    for (from, to) in [(1usize, 0usize), (149, 0), (75, 74), (149, 148)] {
+        assert_eq!(
+            matrix.cost(&loc(&format!("loc-{from:03}")), &loc(&format!("loc-{to:03}"))),
+            None,
+            "no reverse edges exist"
+        );
+    }
+    assert_eq!(
+        matrix.cost(&loc("loc-000"), &loc("loc-000")),
+        Some(0.0)
+    );
+    assert_close(
+        matrix
+            .cost(&loc("loc-000"), &loc("loc-149"))
+            .expect("0 → 149 is reachable"),
+        chain_cost(0, 149),
+        EPS,
+        "matrix agrees with the long route total",
+    );
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "150 locations / 400 paths took {elapsed:?}"
+    );
+}
