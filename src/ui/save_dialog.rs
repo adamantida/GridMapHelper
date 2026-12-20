@@ -317,6 +317,8 @@ pub enum SaveDialogError {
     NoCurrentFile,
     /// В хранилище вкладки ещё идёт фоновое AVIF-кодирование.
     EncodingInProgress,
+    /// Вкладка ещё импортирует изображения: идёт фоновое декодирование.
+    ImportInProgress,
     /// Целевой файл уже открыт в другой вкладке (её `current_path` совпадает с целью).
     PathAlreadyOpen(PathBuf),
 }
@@ -333,6 +335,10 @@ impl SaveDialogError {
             }
             Self::EncodingInProgress => {
                 "Идёт кодирование изображений в AVIF. Дождитесь завершения — сохранение пока недоступно."
+                    .to_owned()
+            }
+            Self::ImportInProgress => {
+                "Идёт импорт изображений: декодирование ещё не завершено. Дождитесь окончания — сохранение пока недоступно."
                     .to_owned()
             }
             Self::PathAlreadyOpen(path) => format!(
@@ -424,9 +430,14 @@ fn resolve_target(state: &SaveDialogState, tab: &AtlasTab) -> Result<SaveTarget,
 
 /// План сохранения по текущему состоянию окна и вкладки.
 ///
-/// Пока идёт AVIF-кодирование, возвращается [`SaveDialogError::EncodingInProgress`]:
-/// завершить запись нельзя, но окно можно закрыть и кодирование продолжится в фоне.
+/// Пока вкладка импортирует изображения (`pending_imports > 0`), возвращается
+/// [`SaveDialogError::ImportInProgress`]; пока идёт AVIF-кодирование —
+/// [`SaveDialogError::EncodingInProgress`]. Завершить запись нельзя, но окно можно
+/// закрыть, а фоновая обработка продолжится.
 pub fn plan_save(state: &SaveDialogState, tab: &AtlasTab) -> Result<SaveTarget, SaveDialogError> {
+    if state.pending_imports > 0 {
+        return Err(SaveDialogError::ImportInProgress);
+    }
     if encoding_in_progress(tab) {
         return Err(SaveDialogError::EncodingInProgress);
     }
@@ -565,6 +576,9 @@ pub struct SaveDialogState {
     pub encoding_completed: usize,
     /// Сколько задач AVIF запущено (для прогресса в окне).
     pub encoding_total: usize,
+    /// Сколько импортов вкладки ещё ждут фонового декодирования (заполняет `App`).
+    /// Пока значение больше нуля, запись блокируется [`SaveDialogError::ImportInProgress`].
+    pub pending_imports: usize,
 }
 
 impl SaveDialogState {
@@ -606,6 +620,7 @@ impl SaveDialogState {
         self.error = None;
         self.encoding_completed = encoding_completed;
         self.encoding_total = encoding_total;
+        self.pending_imports = 0;
     }
 
     /// Закрывает окно, сбрасывая временные флаги; путь и снимок вкладки не трогаются.
@@ -615,6 +630,7 @@ impl SaveDialogState {
         self.overwrite_pending = false;
         self.error = None;
         self.name_edited = false;
+        self.pending_imports = 0;
     }
 }
 
@@ -912,6 +928,16 @@ pub fn show_save_dialog(
                 );
             });
 
+        // Прогресс импорта: пока изображения декодируются в фоне, запись недоступна.
+        if state.pending_imports > 0 {
+            ui.add_space(10.0);
+            let text = format!(
+                "Идёт импорт изображений: осталось декодировать файлов — {}. Сохранение станет доступно после завершения; «Отмена» закроет окно, а импорт продолжится в фоне.",
+                state.pending_imports
+            );
+            info_box(ui, &text, BoxKind::Info);
+        }
+
         // Прогресс AVIF: пока кодирование идёт, запись недоступна.
         if encoding_in_progress(tab) {
             ui.add_space(10.0);
@@ -1064,6 +1090,13 @@ fn error_text(error: &SaveDialogError, state: &SaveDialogState) -> String {
         SaveDialogError::EncodingInProgress if state.encoding_total > 0 => {
             let done = state.encoding_completed.min(state.encoding_total);
             format!("{} ({} из {})", error.message(), done, state.encoding_total)
+        }
+        SaveDialogError::ImportInProgress if state.pending_imports > 0 => {
+            format!(
+                "{} (осталось файлов: {})",
+                error.message(),
+                state.pending_imports
+            )
         }
         _ => error.message(),
     }
