@@ -1,0 +1,2350 @@
+//! Модульные тесты геометрии (Tasks 3–4): камера, якоря, базовая кривая,
+//! формы путей, обход, подписи и hit-test.
+
+use crate::geometry::*;
+use crate::model::*;
+
+const EPS: f32 = 1.0e-3;
+
+fn assert_close(actual: f32, expected: f32, eps: f32, context: &str) {
+    assert!(
+        (actual - expected).abs() <= eps,
+        "{context}: expected {expected}, got {actual} (tolerance {eps})"
+    );
+}
+
+fn assert_point_close(actual: [f32; 2], expected: [f32; 2], eps: f32, context: &str) {
+    assert_close(actual[0], expected[0], eps, &format!("{context} (x)"));
+    assert_close(actual[1], expected[1], eps, &format!("{context} (y)"));
+}
+
+fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn anchor(id: &str, u: f32, v: f32) -> Anchor {
+    Anchor {
+        id: AnchorId::from(id),
+        name: id.to_owned(),
+        u,
+        v,
+    }
+}
+
+fn location(id: &str, x: f32, y: f32, width: f32, aspect: f32, anchors: Vec<Anchor>) -> Location {
+    Location {
+        id: LocationId::from(id),
+        title: id.to_owned(),
+        description: String::new(),
+        image: AssetId::from(format!("asset-{id}")),
+        x,
+        y,
+        width,
+        aspect,
+        anchors,
+        z_index: DEFAULT_BLOCK_Z,
+        group_id: None,
+    }
+}
+
+fn path(id: &str, from: &str, to: &str) -> Path {
+    Path {
+        id: PathId::from(id),
+        from: AnchorId::from(from),
+        to: AnchorId::from(to),
+        name: id.to_owned(),
+        duration: String::new(),
+        travel_hours: DEFAULT_TRAVEL_HOURS,
+        kind: PathKind::Road,
+        shape: PathShape::Curved,
+        routing: PathRouting::Over,
+        bend: 0.0,
+        waypoints: Vec::new(),
+        description: String::new(),
+        z_index: DEFAULT_PATH_Z,
+    }
+}
+
+fn shaped_path(id: &str, from: &str, to: &str, shape: PathShape, routing: PathRouting) -> Path {
+    let mut result = path(id, from, to);
+    result.shape = shape;
+    result.routing = routing;
+    result
+}
+
+fn note(id: &str, x: f32, y: f32, text: &str, z_index: i32) -> Note {
+    Note {
+        id: NoteId::from(id),
+        x,
+        y,
+        tone: NoteTone::Parchment,
+        title: id.to_owned(),
+        text: text.to_owned(),
+        z_index,
+        group_id: None,
+        attachment: None,
+    }
+}
+
+fn project(locations: Vec<Location>, paths: Vec<Path>, notes: Vec<Note>) -> Project {
+    Project {
+        title: "Тестовый атлас".to_owned(),
+        locations,
+        paths,
+        notes,
+        groups: Vec::new(),
+    }
+}
+
+fn strictly_inside(rect: &Rect, point: [f32; 2]) -> bool {
+    let inset = 1.0e-3;
+    point[0] > rect.x + inset
+        && point[0] < rect.right() - inset
+        && point[1] > rect.y + inset
+        && point[1] < rect.bottom() - inset
+}
+
+fn assert_samples_outside(geometry: &PathGeometry, expanded: &[Rect]) {
+    let samples = geometry.sample(2.0);
+    assert!(samples.len() >= 2, "geometry must produce samples");
+    for point in &samples {
+        for rect in expanded {
+            assert!(
+                !strictly_inside(rect, *point),
+                "sample {point:?} enters expanded obstacle {rect:?}"
+            );
+        }
+    }
+    for pair in samples.windows(2) {
+        assert!(
+            dist(pair[0], pair[1]) <= 2.0 + EPS,
+            "sampling step must not exceed 2 px"
+        );
+    }
+}
+
+/// Четыре карточки 160×100 в вершинах прямоугольника, две горизонтальные дороги,
+/// заметка в стороне и путь с несуществующим якорем.
+fn label_project() -> Project {
+    let mut upper = path("way-ab", "pin-a-out", "pin-b-in");
+    upper.bend = DEFAULT_BEND;
+    let broken = path("way-broken", "pin-a-out", "pin-ghost");
+    let lower = path("way-cd", "pin-c-out", "pin-d-in");
+    project(
+        vec![
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-a-out", 1.0, 0.5)],
+            ),
+            location(
+                "loc-b",
+                420.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-b-in", 0.0, 0.5)],
+            ),
+            location(
+                "loc-c",
+                0.0,
+                300.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-c-out", 1.0, 0.5)],
+            ),
+            location(
+                "loc-d",
+                420.0,
+                300.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-d-in", 0.0, 0.5)],
+            ),
+        ],
+        vec![upper, broken, lower],
+        vec![note("note-a", 280.0, 140.0, "Заметка на полпути", 0)],
+    )
+}
+
+/// Две локации и Flex-путь по умолчанию: якорь `pin-wp` совпадает с первым
+/// waypoint, `pin-corner` — с ручкой ресайза `loc-base`.
+fn hit_project() -> Project {
+    project(
+        vec![
+            location(
+                "loc-base",
+                100.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![
+                    anchor("pin-base", 0.5, 0.5),
+                    anchor("pin-corner", 1.0, 1.0),
+                    anchor("pin-wp", 5.0 / 6.0, 0.74),
+                ],
+            ),
+            location(
+                "loc-other",
+                400.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![
+                    anchor("pin-other-a", 0.0, 0.5),
+                    anchor("pin-other-b", 0.5, 0.5),
+                ],
+            ),
+        ],
+        vec![shaped_path(
+            "way-flex",
+            "pin-base",
+            "pin-other-a",
+            PathShape::Flex,
+            PathRouting::Over,
+        )],
+        Vec::new(),
+    )
+}
+
+/// Две локации с прямой Angular-дорогой и заметкой, перекрывающей путь в точке [240, 150].
+fn z_project() -> Project {
+    project(
+        vec![
+            location(
+                "loc-a",
+                100.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-a", 0.5, 0.5)],
+            ),
+            location(
+                "loc-b",
+                500.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-b", 0.5, 0.5)],
+            ),
+        ],
+        vec![shaped_path(
+            "way-line",
+            "pin-a",
+            "pin-b",
+            PathShape::Angular,
+            PathRouting::Over,
+        )],
+        vec![note(
+            "note-a",
+            220.0,
+            130.0,
+            "Заметка в точке пересечения",
+            0,
+        )],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Константы и камера
+// ---------------------------------------------------------------------------
+
+#[test]
+fn geometry_constants_match_the_contract() {
+    assert_eq!(FRAME_PAD, 7.0);
+    assert_eq!(ARROW_GAP, 14.0);
+    assert_eq!(ROUTE_CLEARANCE, 18.0);
+    assert_eq!(CURVE_CORNER_RADIUS, 32.0);
+    assert_eq!(FLEX_CORNER_RADIUS, 22.0);
+    assert_eq!(PATH_HIT_TOLERANCE, 10.0);
+    assert_eq!(DEFAULT_BEND, 0.16);
+    assert_eq!(ROAD_BEND_SCALE, 210.0);
+    assert_eq!(MIN_BEND, -0.6);
+    assert_eq!(MAX_BEND, 0.6);
+    assert_eq!(MIN_ZOOM, 0.35);
+    assert_eq!(MAX_ZOOM, 2.2);
+    assert_eq!(DEFAULT_ZOOM, 1.0);
+    assert_eq!(FIT_MAX_ZOOM, 1.04);
+}
+
+#[test]
+fn camera_world_screen_roundtrip_at_zoom_levels() {
+    let worlds = [
+        [-600.0, -250.0],
+        [0.0, 0.0],
+        [372.0, 517.25],
+        [1440.0, -900.0],
+    ];
+    for zoom in [MIN_ZOOM, 1.0, MAX_ZOOM] {
+        let camera = Camera::new(123.5, -42.25, zoom);
+        for world in worlds {
+            let screen = camera.world_to_screen(world);
+            assert_point_close(
+                screen,
+                [world[0] * zoom + 123.5, world[1] * zoom - 42.25],
+                1.0e-3,
+                "world_to_screen formula",
+            );
+            let restored = camera.screen_to_world(screen);
+            assert_point_close(
+                restored,
+                world,
+                1.0e-2,
+                "screen_to_world must invert world_to_screen",
+            );
+        }
+    }
+}
+
+#[test]
+fn camera_zoom_at_keeps_world_point_under_cursor() {
+    let mut camera = Camera::new(100.0, 50.0, 1.0);
+    let cursor = [400.0, 300.0];
+    let before = camera.screen_to_world(cursor);
+    let actual = camera.zoom_at(cursor, 1.25);
+    assert_close(actual, 1.25, 1.0e-6, "zoom_at returns the actual zoom");
+    assert_close(camera.zoom, 1.25, 1.0e-6, "zoom is updated");
+    let after = camera.screen_to_world(cursor);
+    assert_point_close(
+        after,
+        before,
+        1.0e-3,
+        "world point under cursor stays fixed",
+    );
+    assert_point_close(
+        camera.world_to_screen(before),
+        cursor,
+        1.0e-3,
+        "cursor maps to the same world point",
+    );
+}
+
+#[test]
+fn camera_zoom_clamps_to_limits_and_keeps_anchor() {
+    let cursor = [250.0, 180.0];
+    let mut camera = Camera::new(-30.0, 75.0, 1.0);
+    let anchor_world = camera.screen_to_world(cursor);
+
+    assert_close(
+        camera.zoom_at(cursor, 100.0),
+        MAX_ZOOM,
+        1.0e-6,
+        "upper clamp",
+    );
+    assert_close(camera.zoom, MAX_ZOOM, 1.0e-6, "zoom equals MAX_ZOOM");
+    assert_point_close(
+        camera.screen_to_world(cursor),
+        anchor_world,
+        1.0e-2,
+        "anchor preserved at max zoom",
+    );
+    assert_close(
+        camera.zoom_at(cursor, 0.0001),
+        MIN_ZOOM,
+        1.0e-6,
+        "lower clamp",
+    );
+    assert_point_close(
+        camera.screen_to_world(cursor),
+        anchor_world,
+        1.0e-2,
+        "anchor preserved at min zoom",
+    );
+    assert_close(
+        camera.zoom_to(cursor, 9.0),
+        MAX_ZOOM,
+        1.0e-6,
+        "zoom_to upper clamp",
+    );
+    assert_point_close(
+        camera.screen_to_world(cursor),
+        anchor_world,
+        1.0e-2,
+        "zoom_to keeps anchor at max zoom",
+    );
+    assert_close(
+        camera.zoom_to(cursor, 0.01),
+        MIN_ZOOM,
+        1.0e-6,
+        "zoom_to lower clamp",
+    );
+    assert_point_close(
+        camera.screen_to_world(cursor),
+        anchor_world,
+        1.0e-2,
+        "zoom_to keeps anchor at min zoom",
+    );
+    assert_close(
+        camera.zoom_to(cursor, f32::NAN),
+        DEFAULT_ZOOM,
+        1.0e-6,
+        "NaN zoom falls back to DEFAULT_ZOOM",
+    );
+    assert_point_close(
+        camera.screen_to_world(cursor),
+        anchor_world,
+        1.0e-2,
+        "fallback zoom keeps anchor",
+    );
+}
+
+#[test]
+fn camera_zoom_at_ignores_invalid_factors() {
+    let original = Camera::new(10.0, 20.0, 1.4);
+    let mut camera = original;
+    for factor in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+        assert_close(
+            camera.zoom_at([50.0, 60.0], factor),
+            1.4,
+            1.0e-6,
+            "invalid factor is ignored",
+        );
+        assert_eq!(camera, original);
+    }
+}
+
+#[test]
+fn clamp_zoom_and_wheel_factor_handle_bounds_and_non_finite_values() {
+    assert_close(clamp_zoom(0.1), MIN_ZOOM, 1.0e-6, "low clamps to MIN_ZOOM");
+    assert_close(
+        clamp_zoom(10.0),
+        MAX_ZOOM,
+        1.0e-6,
+        "high clamps to MAX_ZOOM",
+    );
+    assert_close(clamp_zoom(1.3), 1.3, 1.0e-6, "in-range zoom is unchanged");
+    assert_close(clamp_zoom(f32::NAN), DEFAULT_ZOOM, 1.0e-6, "NaN falls back");
+    assert_close(
+        clamp_zoom(f32::INFINITY),
+        DEFAULT_ZOOM,
+        1.0e-6,
+        "+inf falls back",
+    );
+    assert_close(
+        wheel_zoom_factor(0.0),
+        1.0,
+        1.0e-6,
+        "zero scroll does not zoom",
+    );
+    assert!(wheel_zoom_factor(100.0) < 1.0, "positive scroll zooms out");
+    assert!(wheel_zoom_factor(-100.0) > 1.0, "negative scroll zooms in");
+    assert_close(
+        wheel_zoom_factor(f32::NAN),
+        1.0,
+        1.0e-6,
+        "NaN scroll is ignored",
+    );
+}
+
+#[test]
+fn camera_pan_by_shifts_world_on_screen() {
+    let mut camera = Camera::new(10.0, 20.0, 1.5);
+    let world = [40.0, -30.0];
+    let before = camera.world_to_screen(world);
+    camera.pan_by([30.0, -15.0]);
+    assert_eq!(camera.zoom, 1.5);
+    assert_point_close(
+        camera.world_to_screen(world),
+        [before[0] + 30.0, before[1] - 15.0],
+        1.0e-4,
+        "pan shifts the screen position by the delta",
+    );
+    assert_point_close(
+        camera.screen_to_world([before[0] + 30.0, before[1] - 15.0]),
+        world,
+        1.0e-3,
+        "pan keeps the world point under the shifted screen point",
+    );
+}
+
+#[test]
+fn fit_view_centers_bounds_for_wide_and_narrow_viewports() {
+    // Широкая область 1200×800 (> FIT_WIDE_VIEWPORT_MIN_WIDTH = 700).
+    let bounds = Rect::new(-600.0, -250.0, 1200.0, 700.0);
+    let viewport = [1200.0, 800.0];
+    let mut camera = Camera::new(999.0, -999.0, 2.0);
+    camera.fit_view(bounds, viewport);
+    let avail_w = viewport[0] - FIT_INSET_LEFT_WIDE - FIT_INSET_RIGHT_WIDE;
+    let avail_h = viewport[1] - FIT_INSET_TOP - FIT_INSET_BOTTOM;
+    let expected_zoom = (avail_w / bounds.width)
+        .min(avail_h / bounds.height)
+        .min(FIT_MAX_ZOOM)
+        .clamp(MIN_ZOOM, MAX_ZOOM);
+    assert_close(camera.zoom, expected_zoom, 1.0e-5, "wide fit zoom");
+    assert_point_close(
+        camera.world_to_screen(bounds.center()),
+        [
+            FIT_INSET_LEFT_WIDE + avail_w * 0.5,
+            FIT_INSET_TOP + avail_h * 0.5,
+        ],
+        1.0e-2,
+        "bounds center lands in the available center (wide)",
+    );
+    let top_left = camera.world_to_screen(bounds.min());
+    let bottom_right = camera.world_to_screen(bounds.max());
+    assert!(top_left[0] >= FIT_INSET_LEFT_WIDE - 1.0e-2);
+    assert!(top_left[1] >= FIT_INSET_TOP - 1.0e-2);
+    assert!(bottom_right[0] <= viewport[0] - FIT_INSET_RIGHT_WIDE + 1.0e-2);
+    assert!(bottom_right[1] <= viewport[1] - FIT_INSET_BOTTOM + 1.0e-2);
+
+    // Узкая область 600×500 (<= 700) использует узкие отступы.
+    let narrow_bounds = Rect::new(0.0, 0.0, 1000.0, 800.0);
+    let narrow_viewport = [600.0, 500.0];
+    let mut narrow = Camera::new(-50.0, 70.0, 0.5);
+    narrow.fit_view(narrow_bounds, narrow_viewport);
+    let narrow_avail_w = narrow_viewport[0] - FIT_INSET_LEFT_NARROW - FIT_INSET_RIGHT_NARROW;
+    let narrow_avail_h = narrow_viewport[1] - FIT_INSET_TOP - FIT_INSET_BOTTOM;
+    let narrow_zoom = (narrow_avail_w / narrow_bounds.width)
+        .min(narrow_avail_h / narrow_bounds.height)
+        .min(FIT_MAX_ZOOM)
+        .clamp(MIN_ZOOM, MAX_ZOOM);
+    assert_close(narrow.zoom, narrow_zoom, 1.0e-5, "narrow fit zoom");
+    assert_point_close(
+        narrow.world_to_screen(narrow_bounds.center()),
+        [
+            FIT_INSET_LEFT_NARROW + narrow_avail_w * 0.5,
+            FIT_INSET_TOP + narrow_avail_h * 0.5,
+        ],
+        1.0e-2,
+        "bounds center lands in the available center (narrow)",
+    );
+}
+
+#[test]
+fn fit_view_clamps_zoom_and_respects_min_available_area() {
+    let mut camera = Camera::new(0.0, 0.0, 1.0);
+    camera.fit_view(
+        Rect::new(0.0, 0.0, 1_000_000.0, 1_000_000.0),
+        [1200.0, 800.0],
+    );
+    assert_close(
+        camera.zoom,
+        MIN_ZOOM,
+        1.0e-6,
+        "huge bounds clamp to MIN_ZOOM",
+    );
+    camera.fit_view(Rect::new(0.0, 0.0, 10.0, 10.0), [1200.0, 800.0]);
+    assert_close(
+        camera.zoom,
+        FIT_MAX_ZOOM,
+        1.0e-6,
+        "tiny bounds cap at FIT_MAX_ZOOM",
+    );
+    // Область 100×100: доступная площадь упирается в минимумы 180×140.
+    camera.fit_view(Rect::new(0.0, 0.0, 360.0, 280.0), [100.0, 100.0]);
+    assert_close(
+        camera.zoom,
+        0.5,
+        1.0e-6,
+        "minimum available area 180×140 drives zoom",
+    );
+    assert_eq!(FIT_MIN_AVAIL_WIDTH, 180.0);
+    assert_eq!(FIT_MIN_AVAIL_HEIGHT, 140.0);
+}
+
+#[test]
+fn fit_view_centers_empty_atlas() {
+    let mut camera = Camera::new(50.0, 60.0, 2.0);
+    camera.fit_view(Rect::default(), [1200.0, 800.0]);
+    assert_eq!(camera, Camera::new(600.0, 400.0, DEFAULT_ZOOM));
+
+    let mut zero_viewport = Camera::new(50.0, 60.0, 2.0);
+    zero_viewport.fit_view(Rect::new(0.0, 0.0, 400.0, 300.0), [0.0, 0.0]);
+    assert_eq!(zero_viewport, Camera::new(0.0, 0.0, DEFAULT_ZOOM));
+
+    let mut zero_width = Camera::new(50.0, 60.0, 2.0);
+    zero_width.fit_view(Rect::new(10.0, 20.0, 0.0, 50.0), [800.0, 600.0]);
+    assert_eq!(zero_width, Camera::new(400.0, 300.0, DEFAULT_ZOOM));
+}
+
+#[test]
+fn camera_viewport_roundtrip_and_zoom_clamp() {
+    let viewport = Viewport {
+        x: 644.97,
+        y: 290.48,
+        zoom: 0.8159,
+    };
+    let camera = Camera::from_viewport(&viewport);
+    assert_eq!(camera, Camera::new(644.97, 290.48, 0.8159));
+    assert_eq!(camera.to_viewport(), viewport);
+    assert_eq!(Viewport::from(camera), viewport);
+    assert_eq!(Camera::from(&viewport), camera);
+
+    let high = Camera::from_viewport(&Viewport {
+        x: 1.0,
+        y: 2.0,
+        zoom: 99.0,
+    });
+    assert_eq!(high.zoom, MAX_ZOOM);
+    let low = Camera::from_viewport(&Viewport {
+        x: 1.0,
+        y: 2.0,
+        zoom: 0.001,
+    });
+    assert_eq!(low.zoom, MIN_ZOOM);
+}
+
+// ---------------------------------------------------------------------------
+// Rect, изгиб, кривая, наконечник, якоря и заметки
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rect_helpers_cover_geometry_contract() {
+    let rect = Rect::new(10.0, 20.0, 100.0, 50.0);
+    assert_eq!(rect.min(), [10.0, 20.0]);
+    assert_eq!(rect.max(), [110.0, 70.0]);
+    assert_eq!(rect.center(), [60.0, 45.0]);
+    assert_eq!(rect.right(), 110.0);
+    assert_eq!(rect.bottom(), 70.0);
+    assert_eq!(Rect::from_min_max([10.0, 20.0], [110.0, 70.0]), rect);
+    assert_eq!(Rect::from_center([60.0, 45.0], [100.0, 50.0]), rect);
+    assert_eq!(rect.inflate(7.0), Rect::new(3.0, 13.0, 114.0, 64.0));
+    let union = Rect::new(0.0, 0.0, 20.0, 20.0).union(&Rect::new(50.0, -10.0, 10.0, 10.0));
+    assert_eq!(union, Rect::new(0.0, -10.0, 60.0, 30.0));
+    assert!(rect.contains([10.0, 20.0]), "top-left corner is inclusive");
+    assert!(
+        rect.contains([110.0, 70.0]),
+        "bottom-right corner is inclusive"
+    );
+    assert!(rect.contains([60.0, 45.0]));
+    assert!(!rect.contains([9.99, 20.0]));
+    assert!(!rect.contains([110.01, 70.0]));
+}
+
+#[test]
+fn rect_overlap_area_respects_margin() {
+    let a = Rect::new(0.0, 0.0, 100.0, 50.0);
+    let b = Rect::new(90.0, 40.0, 100.0, 50.0);
+    assert_close(a.overlap_area(&b, 0.0), 100.0, 1.0e-4, "raw overlap 10×10");
+    assert_close(
+        a.overlap_area(&b, 6.0),
+        484.0,
+        1.0e-4,
+        "margin 6 grows overlap on both axes: 22×22",
+    );
+    let far = Rect::new(200.0, 0.0, 10.0, 10.0);
+    assert_eq!(a.overlap_area(&far, 0.0), 0.0);
+    assert_eq!(a.overlap_area(&far, 6.0), 0.0);
+    let small = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let gap = Rect::new(20.0, 0.0, 10.0, 10.0);
+    assert_eq!(
+        small.overlap_area(&gap, 5.0),
+        0.0,
+        "gap equal to margin is free"
+    );
+    assert!(
+        small.overlap_area(&gap, 6.0) > 0.0,
+        "margin larger than the gap overlaps"
+    );
+}
+
+#[test]
+fn rect_from_points_bounds_a_set_or_returns_none() {
+    assert_eq!(Rect::from_points(Vec::<[f32; 2]>::new()), None);
+    let bounds = Rect::from_points([[1.0, 2.0], [5.0, -1.0], [-3.0, 4.0]]);
+    assert_eq!(bounds, Some(Rect::new(-3.0, -1.0, 8.0, 5.0)));
+    assert_eq!(
+        Rect::from_points([[7.0, 8.0]]),
+        Some(Rect::new(7.0, 8.0, 0.0, 0.0))
+    );
+}
+
+#[test]
+fn clamp_bend_limits_and_falls_back_for_non_finite() {
+    assert_eq!(clamp_bend(-1.0), MIN_BEND);
+    assert_eq!(clamp_bend(1.0), MAX_BEND);
+    assert_eq!(clamp_bend(0.3), 0.3);
+    assert_eq!(clamp_bend(f32::NAN), DEFAULT_BEND);
+    assert_eq!(clamp_bend(f32::INFINITY), DEFAULT_BEND);
+    assert_eq!(clamp_bend(f32::NEG_INFINITY), DEFAULT_BEND);
+}
+
+#[test]
+fn cubic_curve_matches_cubic_geo_formula() {
+    let a = [0.0, 0.0];
+    let b = [200.0, 100.0];
+    let curve = cubic_curve(a, b, 0.2);
+    assert_eq!(curve.start, a);
+    assert_eq!(curve.end, b);
+    // d = (200, 100), dist/2 ≈ 111.8 < 210, n*k = (-dy, dx) * bend / 2 = (-10, 20).
+    assert_point_close(curve.c1, [46.0, 48.0], EPS, "c1 = a + 0.28*d + n*k");
+    assert_point_close(curve.c2, [134.0, 92.0], EPS, "c2 = b - 0.28*d + n*k");
+    assert_point_close(curve.point_at(0.0), a, EPS, "point_at(0) = start");
+    assert_point_close(curve.point_at(1.0), b, EPS, "point_at(1) = end");
+    assert_point_close(curve.point_at(-1.0), a, EPS, "t below 0 clamps to start");
+    assert_point_close(curve.point_at(2.0), b, EPS, "t above 1 clamps to end");
+    assert_point_close(
+        curve.point_at(0.5),
+        [92.5, 65.0],
+        EPS,
+        "midpoint of the cubic Bezier",
+    );
+    assert_point_close(
+        curve.point_at(f32::NAN),
+        [92.5, 65.0],
+        EPS,
+        "NaN t falls back to 0.5",
+    );
+    assert_point_close(
+        curve.tangent_at(0.0),
+        [138.0, 144.0],
+        1.0e-2,
+        "tangent at start = 3*(c1-start)",
+    );
+    assert_point_close(
+        curve.tangent_at(1.0),
+        [198.0, 24.0],
+        1.0e-2,
+        "tangent at end = 3*(end-c2)",
+    );
+}
+
+#[test]
+fn cubic_curve_caps_bend_and_handles_straight_and_non_finite_bend() {
+    let long = cubic_curve([0.0, 0.0], [1000.0, 0.0], 0.16);
+    // dist/2 = 500 > ROAD_BEND_SCALE = 210 → k = 0.16 * 210 = 33.6.
+    assert_point_close(long.c1, [280.0, 33.6], 1.0e-3, "c1 bend is capped");
+    assert_point_close(long.c2, [720.0, 33.6], 1.0e-3, "c2 bend is capped");
+
+    let nan_bend = cubic_curve([10.0, 20.0], [210.0, 80.0], f32::NAN);
+    assert_eq!(
+        nan_bend,
+        cubic_curve([10.0, 20.0], [210.0, 80.0], DEFAULT_BEND)
+    );
+
+    let straight = cubic_curve([0.0, 0.0], [100.0, 0.0], 0.0);
+    assert_point_close(straight.c1, [28.0, 0.0], EPS, "straight c1");
+    assert_point_close(straight.c2, [72.0, 0.0], EPS, "straight c2");
+    assert_eq!(straight.end_tangent_dir(), [1.0, 0.0]);
+    assert_eq!(straight.tangent_at(0.5), [108.0, 0.0]);
+}
+
+#[test]
+fn curved_arrow_puts_tip_fourteen_pixels_before_target() {
+    let a = [0.0, 0.0];
+    let b = [200.0, 0.0];
+    let straight = curved_arrow(a, b, 0.0);
+    assert_point_close(
+        straight.tip,
+        [186.0, 0.0],
+        EPS,
+        "straight tip = b - ARROW_GAP along x",
+    );
+    assert_eq!(straight.target, b);
+    assert_eq!(straight.dir, [1.0, 0.0]);
+    assert_close(
+        dist(straight.tip, b),
+        ARROW_GAP,
+        EPS,
+        "tip stays ARROW_GAP away from target",
+    );
+    assert_eq!(straight.curve.end, straight.tip);
+
+    let curved = curved_arrow([10.0, 20.0], [250.0, 140.0], 0.3);
+    let full = cubic_curve([10.0, 20.0], [250.0, 140.0], 0.3);
+    let end_dir = full.end_tangent_dir();
+    let expected_tip = [
+        250.0 - end_dir[0] * ARROW_GAP,
+        140.0 - end_dir[1] * ARROW_GAP,
+    ];
+    assert_point_close(
+        curved.tip,
+        expected_tip,
+        EPS,
+        "tip comes from the full curve end tangent",
+    );
+    assert_close(
+        dist(curved.tip, [250.0, 140.0]),
+        ARROW_GAP,
+        EPS,
+        "curved tip distance",
+    );
+    assert_eq!(curved.curve, cubic_curve([10.0, 20.0], expected_tip, 0.3));
+    assert_eq!(curved.dir, curved.curve.end_tangent_dir());
+    assert_eq!(curved.target, [250.0, 140.0]);
+}
+
+#[test]
+fn arrow_points_follow_tip_left_notch_right_order() {
+    let tip = [100.0, 50.0];
+    let dir = [1.0, 0.0];
+    let core = arrow_core(tip, dir);
+    assert_eq!(core[0], tip);
+    assert_point_close(
+        core[1],
+        [88.8, 55.1],
+        EPS,
+        "left wing = base + perp * half_width",
+    );
+    assert_point_close(
+        core[2],
+        [92.16, 50.0],
+        EPS,
+        "notch = tip - dir * len * notch",
+    );
+    assert_point_close(
+        core[3],
+        [88.8, 44.9],
+        EPS,
+        "right wing = base - perp * half_width",
+    );
+    let casing = arrow_casing(tip, dir);
+    assert_eq!(casing[0], tip);
+    assert_point_close(casing[1], [84.5, 57.4], EPS, "casing left wing");
+    assert_point_close(casing[2], [88.84, 50.0], EPS, "casing notch");
+    assert_point_close(casing[3], [84.5, 42.6], EPS, "casing right wing");
+
+    let explicit = arrow_points(tip, [0.0, 2.0], 10.0, 4.0, 0.5);
+    assert_eq!(explicit[0], tip);
+    assert_point_close(
+        explicit[1],
+        [96.0, 40.0],
+        EPS,
+        "normalized dir [0,1] → perp [-1,0]",
+    );
+    assert_point_close(explicit[2], [100.0, 45.0], EPS, "explicit notch");
+    assert_point_close(explicit[3], [104.0, 40.0], EPS, "explicit right wing");
+
+    let zero_dir = arrow_points([10.0, 20.0], [0.0, 0.0], 10.0, 4.0, 0.5);
+    assert_eq!(zero_dir[0], [10.0, 20.0]);
+    assert_point_close(
+        zero_dir[1],
+        [0.0, 24.0],
+        EPS,
+        "zero dir falls back to [1,0]",
+    );
+    assert_point_close(zero_dir[2], [5.0, 20.0], EPS, "zero dir notch");
+    assert_point_close(zero_dir[3], [0.0, 16.0], EPS, "zero dir right wing");
+}
+
+#[test]
+fn anchor_world_pos_uses_normalized_image_coordinates() {
+    let loc = location(
+        "loc-a",
+        100.0,
+        50.0,
+        400.0,
+        2.0,
+        vec![
+            anchor("pin-a", 0.25, 0.5),
+            anchor("pin-b", 0.0, 0.0),
+            anchor("pin-c", 1.0, 1.0),
+        ],
+    );
+    let pins = &loc.anchors;
+    assert_point_close(
+        anchor_world_pos(&loc, &pins[0]),
+        [200.0, 150.0],
+        EPS,
+        "x + u*width, y + v*(width/aspect)",
+    );
+    assert_point_close(
+        anchor_world_pos(&loc, &pins[1]),
+        [100.0, 50.0],
+        EPS,
+        "u=v=0 is the image top-left corner",
+    );
+    assert_point_close(
+        anchor_world_pos(&loc, &pins[2]),
+        [500.0, 250.0],
+        EPS,
+        "u=v=1 is the image bottom-right corner",
+    );
+    assert_eq!(
+        location_image_rect(&loc),
+        Rect::new(100.0, 50.0, 400.0, 200.0)
+    );
+    assert_eq!(
+        location_frame_rect(&loc),
+        Rect::new(93.0, 43.0, 414.0, 214.0)
+    );
+    assert_eq!(
+        location_card_rect(&loc),
+        Rect::new(
+            93.0,
+            43.0,
+            414.0,
+            200.0 + FRAME_PAD + LOCATION_PLAQUE_HEIGHT
+        )
+    );
+    assert_eq!(resize_handle_center(&loc), [500.0, 250.0]);
+}
+
+#[test]
+fn move_and_resize_keep_normalized_anchor_and_move_world_point() {
+    let mut loc = location(
+        "loc-a",
+        100.0,
+        50.0,
+        400.0,
+        2.0,
+        vec![anchor("pin-a", 0.25, 0.5)],
+    );
+    let before = anchor_world_pos(&loc, &loc.anchors[0]);
+    assert_point_close(before, [200.0, 150.0], EPS, "initial world position");
+
+    loc.x += 30.0;
+    loc.y -= 20.0;
+    let moved = anchor_world_pos(&loc, &loc.anchors[0]);
+    assert_point_close(moved, [230.0, 130.0], EPS, "move shifts the world point");
+    assert_eq!(
+        (loc.anchors[0].u, loc.anchors[0].v),
+        (0.25, 0.5),
+        "move does not change u,v"
+    );
+
+    loc.width = 600.0;
+    let resized = anchor_world_pos(&loc, &loc.anchors[0]);
+    // height = 600 / 2 = 300; x = 130 + 0.25*600 = 280; y = 30 + 0.5*300 = 180.
+    assert_point_close(
+        resized,
+        [280.0, 180.0],
+        EPS,
+        "resize recomputes the world point from the same u,v",
+    );
+    assert_ne!(resized, moved, "resize changes the world point");
+    assert_eq!(
+        (loc.anchors[0].u, loc.anchors[0].v),
+        (0.25, 0.5),
+        "resize does not change u,v"
+    );
+    let relative = [
+        (resized[0] - loc.x) / loc.width,
+        (resized[1] - loc.y) / (loc.width / loc.aspect),
+    ];
+    assert_point_close(
+        relative,
+        [0.25, 0.5],
+        1.0e-5,
+        "normalized coordinates survive move and resize",
+    );
+}
+
+#[test]
+fn find_anchor_and_world_pos_by_id_locate_anchor() {
+    let atlas = project(
+        vec![
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-a", 0.2, 0.4)],
+            ),
+            location(
+                "loc-b",
+                300.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-b", 0.5, 0.5)],
+            ),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let pin_b = AnchorId::from("pin-b");
+    let (found_location, found_anchor) = find_anchor(&atlas, &pin_b).expect("pin-b must exist");
+    assert_eq!(found_location.id, LocationId::from("loc-b"));
+    assert_eq!(found_anchor.id, pin_b);
+    let pos = anchor_world_pos_by_id(&atlas, &pin_b).expect("pin-b world position");
+    // loc-b: height = 200 / 2 = 100; center anchor → [300 + 100, 100 + 50].
+    assert_point_close(pos, [400.0, 150.0], EPS, "world position by id");
+    let missing = AnchorId::from("pin-missing");
+    assert!(find_anchor(&atlas, &missing).is_none());
+    assert!(anchor_world_pos_by_id(&atlas, &missing).is_none());
+}
+
+#[test]
+fn note_rect_and_height_estimate_grow_with_text_lines() {
+    let short = note("note-a", 10.0, 20.0, "коротко", 0);
+    assert_eq!(note_height(&short), NOTE_BASE_HEIGHT + NOTE_MIN_TEXT_HEIGHT);
+    assert_eq!(
+        note_rect(&short),
+        Rect::new(
+            10.0,
+            20.0,
+            NOTE_WIDTH,
+            NOTE_BASE_HEIGHT + NOTE_MIN_TEXT_HEIGHT
+        )
+    );
+    let long_text = "а".repeat(NOTE_TEXT_CHARS_PER_LINE * 2 + 1);
+    let long = note("note-b", 0.0, 0.0, &long_text, 0);
+    let expected_height = NOTE_BASE_HEIGHT
+        + (3.0 * NOTE_TEXT_LINE_HEIGHT + NOTE_TEXT_LINE_PADDING).max(NOTE_MIN_TEXT_HEIGHT);
+    assert_close(
+        note_height(&long),
+        expected_height,
+        1.0e-3,
+        "height grows with the estimated line count",
+    );
+    assert!(note_height(&long) > note_height(&short));
+}
+
+// ---------------------------------------------------------------------------
+// Waypoints и формы путей (Over)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn default_flex_waypoints_are_one_third_two_thirds_with_opposite_bend() {
+    let defaults = default_flex_waypoints();
+    assert_eq!(defaults.len(), 2);
+    assert_close(defaults[0].along, 1.0 / 3.0, 1.0e-6, "first along = 1/3");
+    assert_close(defaults[0].across, 0.12, 1.0e-6, "first across = +0.12");
+    assert_close(defaults[1].along, 2.0 / 3.0, 1.0e-6, "second along = 2/3");
+    assert_close(defaults[1].across, -0.12, 1.0e-6, "second across = -0.12");
+    assert_eq!(DEFAULT_FLEX_ALONG, [1.0 / 3.0, 2.0 / 3.0]);
+    assert_eq!(DEFAULT_FLEX_ACROSS, 0.12);
+    assert_eq!(defaults, DEFAULT_FLEX_WAYPOINTS.to_vec());
+}
+
+#[test]
+fn default_angular_waypoints_build_z_or_l_knee_and_skip_axis_chords() {
+    let a = [0.0, 0.0];
+    let b = [100.0, 100.0];
+    let wide = default_angular_waypoints(a, b);
+    assert_eq!(wide.len(), 2);
+    // |dx| >= |dy| → колено по mid.x: [50, 0] и [50, 100].
+    assert_point_close(
+        wide[0].to_world(a, b),
+        [50.0, 0.0],
+        EPS,
+        "first knee of the Z-shaped default",
+    );
+    assert_point_close(
+        wide[1].to_world(a, b),
+        [50.0, 100.0],
+        EPS,
+        "second knee of the Z-shaped default",
+    );
+
+    let c = [0.0, 0.0];
+    let d = [40.0, 200.0];
+    let tall = default_angular_waypoints(c, d);
+    assert_eq!(tall.len(), 2);
+    // |dy| > |dx| → колено по mid.y: [0, 100] и [40, 100].
+    assert_point_close(
+        tall[0].to_world(c, d),
+        [0.0, 100.0],
+        EPS,
+        "first knee of the L-shaped default",
+    );
+    assert_point_close(
+        tall[1].to_world(c, d),
+        [40.0, 100.0],
+        EPS,
+        "second knee of the L-shaped default",
+    );
+
+    assert!(
+        default_angular_waypoints([0.0, 0.0], [100.0, 0.0]).is_empty(),
+        "horizontal chord needs no extra knee"
+    );
+    assert!(
+        default_angular_waypoints([0.0, 0.0], [0.0, 100.0]).is_empty(),
+        "vertical chord needs no extra knee"
+    );
+    assert!(
+        default_angular_waypoints([5.0, 5.0], [5.0, 5.0]).is_empty(),
+        "degenerate chord needs no extra knee"
+    );
+    assert!(
+        default_angular_waypoints([0.0, 0.0], [f32::NAN, 50.0]).is_empty(),
+        "non-finite chord needs no extra knee"
+    );
+    assert!(default_waypoints(a, b, PathShape::Curved).is_empty());
+    assert_eq!(
+        default_waypoints(a, b, PathShape::Flex),
+        default_flex_waypoints()
+    );
+    assert_eq!(default_waypoints(a, b, PathShape::Angular), wide);
+}
+
+#[test]
+fn resolved_waypoints_use_defaults_without_mutating_and_cap_at_max_waypoints() {
+    let a = [0.0, 0.0];
+    let b = [300.0, 0.0];
+    let stored: Vec<PathWaypoint> = Vec::new();
+    let flex = resolved_waypoints(a, b, PathShape::Flex, &stored);
+    assert_eq!(flex, default_flex_waypoints());
+    assert!(
+        stored.is_empty(),
+        "defaults are not written into stored waypoints"
+    );
+    let flex_positions = resolved_waypoint_positions(a, b, PathShape::Flex, &stored);
+    assert_eq!(flex_positions.len(), 2);
+    assert_point_close(
+        flex_positions[0],
+        [100.0, 36.0],
+        EPS,
+        "first default Flex position",
+    );
+    assert_point_close(
+        flex_positions[1],
+        [200.0, -36.0],
+        EPS,
+        "second default Flex position",
+    );
+
+    let stored_custom = [PathWaypoint {
+        along: 0.2,
+        across: 0.1,
+    }];
+    assert_eq!(
+        resolved_waypoints(a, b, PathShape::Curved, &stored_custom),
+        Vec::<PathWaypoint>::new(),
+        "Curved ignores stored waypoints"
+    );
+    assert_eq!(
+        resolved_waypoints(a, b, PathShape::Flex, &stored_custom),
+        stored_custom.to_vec()
+    );
+
+    let many: Vec<PathWaypoint> = (0..MAX_WAYPOINTS + 3)
+        .map(|index| PathWaypoint {
+            along: index as f32 / 12.0,
+            across: 0.05,
+        })
+        .collect();
+    let capped = resolved_waypoints(a, b, PathShape::Angular, &many);
+    assert_eq!(capped.len(), MAX_WAYPOINTS);
+    assert_eq!(capped, many[..MAX_WAYPOINTS].to_vec());
+    let positions = resolved_waypoint_positions(a, b, PathShape::Angular, &many);
+    assert_eq!(positions.len(), MAX_WAYPOINTS);
+    assert_point_close(
+        positions[0],
+        many[0].to_world(a, b),
+        EPS,
+        "positions map stored waypoints through to_world",
+    );
+    assert_eq!(MAX_WAYPOINTS, 8);
+}
+
+#[test]
+fn curved_over_geometry_matches_cubic_arrow() {
+    let a = [10.0, 20.0];
+    let b = [250.0, 140.0];
+    let geometry = build_path_geometry(a, b, PathShape::Curved, PathRouting::Over, 0.3, &[], &[]);
+    let arrow = curved_arrow(a, b, 0.3);
+    assert_eq!(geometry.start, a);
+    assert_eq!(geometry.target, b);
+    assert_eq!(geometry.shape, PathShape::Curved);
+    assert_eq!(geometry.routing, PathRouting::Over);
+    assert_eq!(geometry.tip, arrow.tip);
+    assert_eq!(geometry.dir, arrow.dir);
+    assert_eq!(
+        geometry.segments,
+        vec![PathSegment::Cubic {
+            c1: arrow.curve.c1,
+            c2: arrow.curve.c2,
+            to: arrow.tip,
+        }]
+    );
+    assert_eq!(geometry.end(), arrow.tip);
+    assert_close(
+        dist(geometry.tip, b),
+        ARROW_GAP,
+        EPS,
+        "tip is ARROW_GAP before B",
+    );
+}
+
+#[test]
+fn flex_over_geometry_passes_through_stored_and_default_waypoints() {
+    let a = [0.0, 0.0];
+    let b = [300.0, 0.0];
+    let geometry = build_path_geometry(a, b, PathShape::Flex, PathRouting::Over, 0.0, &[], &[]);
+    assert_eq!(
+        geometry.segments.len(),
+        3,
+        "two default waypoints split the curve into three cubics"
+    );
+    assert!(
+        geometry
+            .segments
+            .iter()
+            .all(|segment| matches!(segment, PathSegment::Cubic { .. }))
+    );
+    assert_eq!(geometry.tip, geometry.end());
+    let flattened = geometry.flatten(0.1);
+    for expected in [[100.0, 36.0], [200.0, -36.0]] {
+        assert!(
+            flattened.iter().any(|point| dist(*point, expected) <= 0.05),
+            "default waypoint {expected:?} must lie on the curve"
+        );
+    }
+
+    let stored = [
+        PathWaypoint {
+            along: 0.25,
+            across: 0.1,
+        },
+        PathWaypoint {
+            along: 0.5,
+            across: -0.2,
+        },
+        PathWaypoint {
+            along: 0.8,
+            across: 0.05,
+        },
+    ];
+    let custom = build_path_geometry(a, b, PathShape::Flex, PathRouting::Over, 0.0, &stored, &[]);
+    assert_eq!(custom.segments.len(), 4);
+    let custom_flat = custom.flatten(0.1);
+    for waypoint in stored {
+        let expected = waypoint.to_world(a, b);
+        assert!(
+            custom_flat
+                .iter()
+                .any(|point| dist(*point, expected) <= 0.05),
+            "stored waypoint {expected:?} must be a knot of the curve"
+        );
+    }
+    assert_close(
+        dist(custom.tip, b),
+        ARROW_GAP,
+        EPS,
+        "flex tip stays ARROW_GAP before target",
+    );
+    assert_eq!(geometry.routing, PathRouting::Over);
+}
+
+#[test]
+fn angular_over_geometry_is_a_polyline_through_waypoints_with_miter_vertices() {
+    let a = [0.0, 0.0];
+    let b = [300.0, 0.0];
+    let stored = [
+        PathWaypoint {
+            along: 0.25,
+            across: 0.1,
+        },
+        PathWaypoint {
+            along: 0.75,
+            across: 0.0,
+        },
+    ];
+    let geometry = build_path_geometry(
+        a,
+        b,
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &stored,
+        &[],
+    );
+    assert_eq!(geometry.segments.len(), 3);
+    assert!(
+        geometry
+            .segments
+            .iter()
+            .all(|segment| matches!(segment, PathSegment::Line { .. }))
+    );
+    let vertices = geometry.flatten(0.5);
+    assert_eq!(vertices.len(), 4);
+    assert_point_close(vertices[0], a, EPS, "polyline starts at A");
+    assert_point_close(
+        vertices[1],
+        [75.0, 30.0],
+        EPS,
+        "first stored waypoint is a vertex",
+    );
+    assert_point_close(
+        vertices[2],
+        [225.0, 0.0],
+        EPS,
+        "second stored waypoint is a vertex",
+    );
+    assert_point_close(
+        vertices[3],
+        [286.0, 0.0],
+        EPS,
+        "tip is a vertex ARROW_GAP before B",
+    );
+    assert_eq!(geometry.tip, [286.0, 0.0]);
+    assert_eq!(geometry.dir, [1.0, 0.0]);
+    assert_eq!(geometry.target, b);
+
+    let defaults = build_path_geometry(
+        a,
+        [100.0, 100.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    let default_vertices = defaults.flatten(0.5);
+    assert_eq!(default_vertices.len(), 4);
+    assert_point_close(default_vertices[1], [50.0, 0.0], EPS, "default knee 1");
+    assert_point_close(default_vertices[2], [50.0, 100.0], EPS, "default knee 2");
+    assert_point_close(default_vertices[3], [86.0, 100.0], EPS, "default tip");
+
+    let straight = build_path_geometry(
+        a,
+        [100.0, 0.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        straight.segments,
+        vec![PathSegment::Line { to: [86.0, 0.0] }]
+    );
+    assert_eq!(straight.flatten(0.5), vec![a, [86.0, 0.0]]);
+}
+
+#[test]
+fn straight_geometry_arc_length_point_tangent_and_sampling() {
+    let geometry = build_path_geometry(
+        [0.0, 0.0],
+        [100.0, 0.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    assert_eq!(geometry.tip, [86.0, 0.0]);
+    assert_close(
+        geometry.length(),
+        86.0,
+        1.0e-3,
+        "length of the straight line to tip",
+    );
+    assert_eq!(geometry.midpoint(), [43.0, 0.0]);
+    assert_eq!(geometry.point_at(0.0), [0.0, 0.0]);
+    assert_eq!(geometry.point_at(0.25), [21.5, 0.0]);
+    assert_eq!(geometry.point_at(0.5), [43.0, 0.0]);
+    assert_eq!(geometry.point_at(1.0), [86.0, 0.0]);
+    assert_eq!(geometry.point_at(-1.0), [0.0, 0.0]);
+    assert_eq!(geometry.point_at(2.0), [86.0, 0.0]);
+    assert_eq!(geometry.point_at(f32::NAN), [43.0, 0.0]);
+    assert_eq!(geometry.tangent_at(0.0), [1.0, 0.0]);
+    assert_eq!(geometry.tangent_at(0.5), [1.0, 0.0]);
+    assert_eq!(geometry.tangent_at(1.0), [1.0, 0.0]);
+
+    let samples = geometry.sample(10.0);
+    assert_eq!(samples.len(), 10, "ceil(86 / 10) + 1 samples");
+    assert_point_close(samples[0], [0.0, 0.0], EPS, "sampling starts at A");
+    assert_point_close(
+        samples[samples.len() - 1],
+        [86.0, 0.0],
+        EPS,
+        "sampling ends at the tip",
+    );
+    for pair in samples.windows(2) {
+        let step = dist(pair[0], pair[1]);
+        assert!(
+            step <= 10.0 + EPS,
+            "sample spacing {step} must not exceed the requested step"
+        );
+        assert!(pair[1][0] > pair[0][0], "samples progress toward the tip");
+    }
+    let coarse = geometry.sample(1000.0);
+    assert_eq!(coarse.len(), 2);
+    assert_eq!(geometry.flatten(0.25), vec![[0.0, 0.0], [86.0, 0.0]]);
+}
+
+#[test]
+fn curved_geometry_length_midpoint_and_samples_lie_on_curve() {
+    let a = [0.0, 0.0];
+    let b = [200.0, 100.0];
+    let geometry = build_path_geometry(a, b, PathShape::Curved, PathRouting::Over, 0.2, &[], &[]);
+    let arrow = curved_arrow(a, b, 0.2);
+    let flat_length: f32 = geometry
+        .flatten(0.05)
+        .windows(2)
+        .map(|pair| dist(pair[0], pair[1]))
+        .sum();
+    assert_close(
+        geometry.length(),
+        flat_length,
+        1.0e-2,
+        "length equals the flattened arc length",
+    );
+    assert!(
+        geometry.length() > dist(a, arrow.tip),
+        "curved arc is longer than the straight chord"
+    );
+    let mid = geometry.midpoint();
+    assert!(geometry.hit(mid, 1.0), "midpoint lies on the curve");
+    assert_eq!(mid, geometry.point_at(0.5));
+
+    let samples = geometry.sample(2.0);
+    assert!(
+        samples.len() > 20,
+        "2 px sampling produces a dense polyline"
+    );
+    assert_point_close(samples[0], a, EPS, "samples start at A");
+    assert_point_close(
+        *samples.last().expect("samples are not empty"),
+        geometry.tip,
+        EPS,
+        "samples end at the tip",
+    );
+    for pair in samples.windows(2) {
+        assert!(
+            dist(pair[0], pair[1]) <= 2.0 + EPS,
+            "sample spacing must not exceed 2 px"
+        );
+    }
+    let flat = geometry.flatten(0.25);
+    assert_point_close(flat[0], a, EPS, "flatten starts at A");
+    assert_point_close(
+        *flat.last().expect("flatten is not empty"),
+        geometry.tip,
+        EPS,
+        "flatten ends at the tip",
+    );
+    assert!(flat.len() > 2, "the cubic is flattened into a polyline");
+    let tangent = geometry.tangent_at(0.5);
+    assert_close(
+        tangent[0].hypot(tangent[1]),
+        1.0,
+        1.0e-3,
+        "tangent is a unit vector",
+    );
+    assert_eq!(geometry.arrow_core()[0], geometry.tip);
+    assert_eq!(geometry.arrow_casing()[0], geometry.tip);
+}
+
+#[test]
+fn geometry_distance_and_hit_respect_tolerance() {
+    let geometry = build_path_geometry(
+        [0.0, 0.0],
+        [100.0, 0.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    assert_close(
+        geometry.distance_to_point([43.0, 5.0]),
+        5.0,
+        EPS,
+        "perpendicular distance to the segment",
+    );
+    assert!(
+        geometry.hit([43.0, 8.0], PATH_HIT_TOLERANCE),
+        "8 px is inside tolerance"
+    );
+    assert!(
+        geometry.hit([43.0, 9.5], PATH_HIT_TOLERANCE),
+        "9.5 px is inside tolerance"
+    );
+    assert!(
+        !geometry.hit([43.0, 10.5], PATH_HIT_TOLERANCE),
+        "10.5 px is outside tolerance"
+    );
+    assert_close(
+        geometry.distance_to_point([-10.0, 0.0]),
+        10.0,
+        EPS,
+        "distance to the start endpoint",
+    );
+    assert_close(
+        geometry.distance_to_point([96.0, 0.0]),
+        10.0,
+        EPS,
+        "distance to the tip endpoint",
+    );
+    assert_eq!(geometry.distance_to_point([43.0, 0.0]), 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Around
+// ---------------------------------------------------------------------------
+
+#[test]
+fn around_curves_around_single_obstacle_for_every_shape() {
+    let a = [0.0, 0.0];
+    let b = [400.0, 0.0];
+    let frame = Rect::new(160.0, -60.0, 80.0, 120.0);
+    let obstacles = [frame];
+    let expanded = [frame.inflate(ROUTE_CLEARANCE)];
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let geometry = build_path_geometry(a, b, shape, PathRouting::Around, 0.4, &[], &obstacles);
+        assert_eq!(
+            geometry.routing,
+            PathRouting::Around,
+            "{shape:?} must route around an obstacle on the chord"
+        );
+        assert_eq!(geometry.shape, shape);
+        assert_samples_outside(&geometry, &expanded);
+        assert_close(
+            dist(geometry.tip, b),
+            ARROW_GAP,
+            EPS,
+            "tip stays ARROW_GAP before B",
+        );
+        assert_eq!(geometry.end(), geometry.tip);
+        let deviation = geometry
+            .flatten(0.25)
+            .iter()
+            .map(|point| (point[1] - a[1]).abs())
+            .reduce(f32::max)
+            .unwrap_or(0.0);
+        assert!(
+            deviation > 60.0,
+            "{shape:?} must leave the straight chord to clear the obstacle"
+        );
+        match shape {
+            PathShape::Angular => assert!(
+                geometry
+                    .segments
+                    .iter()
+                    .all(|segment| matches!(segment, PathSegment::Line { .. }))
+            ),
+            PathShape::Curved | PathShape::Flex => assert!(
+                geometry
+                    .segments
+                    .iter()
+                    .any(|segment| matches!(segment, PathSegment::Cubic { .. }))
+            ),
+        }
+    }
+}
+
+#[test]
+fn around_handles_multiple_obstacles_independent_of_order() {
+    let a = [0.0, 0.0];
+    let b = [640.0, 0.0];
+    let first = Rect::new(100.0, -50.0, 80.0, 110.0);
+    let second = Rect::new(300.0, -20.0, 80.0, 110.0);
+    let third = Rect::new(500.0, -80.0, 80.0, 130.0);
+    let expanded = [
+        first.inflate(ROUTE_CLEARANCE),
+        second.inflate(ROUTE_CLEARANCE),
+        third.inflate(ROUTE_CLEARANCE),
+    ];
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let ordered = build_path_geometry(
+            a,
+            b,
+            shape,
+            PathRouting::Around,
+            0.3,
+            &[],
+            &[first, second, third],
+        );
+        let reversed = build_path_geometry(
+            a,
+            b,
+            shape,
+            PathRouting::Around,
+            0.3,
+            &[],
+            &[third, second, first],
+        );
+        let shuffled = build_path_geometry(
+            a,
+            b,
+            shape,
+            PathRouting::Around,
+            0.3,
+            &[],
+            &[second, third, first],
+        );
+        let repeated = build_path_geometry(
+            a,
+            b,
+            shape,
+            PathRouting::Around,
+            0.3,
+            &[],
+            &[first, second, third],
+        );
+        assert_eq!(ordered.routing, PathRouting::Around);
+        assert_eq!(
+            ordered, reversed,
+            "obstacle order must not change the route ({shape:?})"
+        );
+        assert_eq!(
+            ordered, shuffled,
+            "obstacle order must not change the route ({shape:?})"
+        );
+        assert_eq!(ordered, repeated, "route must be deterministic ({shape:?})");
+        assert_samples_outside(&ordered, &expanded);
+        assert_close(
+            dist(ordered.tip, b),
+            ARROW_GAP,
+            EPS,
+            "tip stays ARROW_GAP before B",
+        );
+    }
+}
+
+#[test]
+fn around_ignores_bend_and_waypoints_but_fallback_uses_them() {
+    let a = [0.0, 0.0];
+    let b = [400.0, 0.0];
+    let obstacle = [Rect::new(160.0, -60.0, 80.0, 120.0)];
+    let waypoints = [
+        PathWaypoint {
+            along: 0.5,
+            across: 1.5,
+        },
+        PathWaypoint {
+            along: 0.2,
+            across: -1.0,
+        },
+    ];
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let plain = build_path_geometry(a, b, shape, PathRouting::Around, 0.0, &[], &obstacle);
+        let with_extras = build_path_geometry(
+            a,
+            b,
+            shape,
+            PathRouting::Around,
+            0.55,
+            &waypoints,
+            &obstacle,
+        );
+        assert_eq!(plain.routing, PathRouting::Around);
+        assert_eq!(with_extras.routing, PathRouting::Around);
+        assert_eq!(
+            plain, with_extras,
+            "Around must ignore bend and waypoints ({shape:?})"
+        );
+
+        let fallback_plain = build_path_geometry(a, b, shape, PathRouting::Around, 0.0, &[], &[]);
+        let fallback_extras =
+            build_path_geometry(a, b, shape, PathRouting::Around, 0.55, &waypoints, &[]);
+        assert_eq!(fallback_plain.routing, PathRouting::Over);
+        assert_eq!(fallback_extras.routing, PathRouting::Over);
+        assert_ne!(
+            fallback_plain, fallback_extras,
+            "Over fallback uses bend/waypoints ({shape:?})"
+        );
+    }
+}
+
+#[test]
+fn around_falls_back_to_over_when_anchor_is_inside_clearance() {
+    let a = [0.0, 0.0];
+    let b = [400.0, 0.0];
+    let blocker = [Rect::new(-20.0, -20.0, 40.0, 40.0)];
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let around = build_path_geometry(a, b, shape, PathRouting::Around, 0.2, &[], &blocker);
+        let over = build_path_geometry(a, b, shape, PathRouting::Over, 0.2, &[], &blocker);
+        assert_eq!(
+            around.routing,
+            PathRouting::Over,
+            "blocked anchor falls back to Over ({shape:?})"
+        );
+        assert_eq!(
+            around, over,
+            "fallback equals the Over geometry of the same shape ({shape:?})"
+        );
+    }
+}
+
+#[test]
+fn around_without_obstacles_equals_over_geometry() {
+    let a = [10.0, 20.0];
+    let b = [310.0, 140.0];
+    let waypoints = [PathWaypoint {
+        along: 0.4,
+        across: 0.15,
+    }];
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let around = build_path_geometry(a, b, shape, PathRouting::Around, 0.25, &waypoints, &[]);
+        let over = build_path_geometry(a, b, shape, PathRouting::Over, 0.25, &waypoints, &[]);
+        assert_eq!(around.routing, PathRouting::Over);
+        assert_eq!(
+            around, over,
+            "no obstacles → deterministic Over geometry ({shape:?})"
+        );
+    }
+}
+
+#[test]
+fn path_geometry_returns_none_when_anchor_is_missing() {
+    let atlas = project(
+        vec![location(
+            "loc-a",
+            0.0,
+            0.0,
+            100.0,
+            1.0,
+            vec![anchor("pin-a", 0.5, 0.5)],
+        )],
+        Vec::new(),
+        Vec::new(),
+    );
+    let missing_to = shaped_path(
+        "way-x",
+        "pin-a",
+        "pin-missing",
+        PathShape::Curved,
+        PathRouting::Around,
+    );
+    assert!(path_geometry(&atlas, &missing_to).is_none());
+    let missing_from = shaped_path(
+        "way-y",
+        "pin-missing",
+        "pin-a",
+        PathShape::Curved,
+        PathRouting::Over,
+    );
+    assert!(path_geometry(&atlas, &missing_from).is_none());
+    let valid = path("way-z", "pin-a", "pin-a");
+    assert!(path_geometry(&atlas, &valid).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Подписи
+// ---------------------------------------------------------------------------
+
+#[test]
+fn label_size_estimates_match_mock_heuristics() {
+    assert_eq!(LABEL_HEIGHT, 28.0);
+    assert_eq!(LABEL_MARGIN, 6.0);
+    // "Соляной тракт" = 13 символов → 84 + 14 = 98; "3 дня" = 5 → 32 + 14 = 46; + 46.
+    assert_eq!(estimate_label_width("Соляной тракт", "3 дня"), 190.0);
+    assert_eq!(
+        estimate_label_size("Соляной тракт", "3 дня"),
+        [190.0, LABEL_HEIGHT]
+    );
+    // Пустые тексты используют плейсхолдеры: "Название пути…" (14) → 104, "время" (5) → 46.
+    assert_eq!(estimate_label_width("", ""), 196.0);
+    // Короткие тексты упираются в минимумы 48 и 38.
+    assert_eq!(estimate_label_width("A", "1"), 132.0);
+    let long_name = "Н".repeat(100);
+    let long_duration = "ч".repeat(100);
+    assert_eq!(
+        estimate_label_width(&long_name, &long_duration),
+        446.0,
+        "long texts clamp to 250 + 150 + 46"
+    );
+}
+
+#[test]
+fn choose_label_pos_uses_midpoint_when_free() {
+    let geometry = build_path_geometry(
+        [0.0, 0.0],
+        [100.0, 0.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    let placement = choose_label_pos(&geometry, [80.0, 28.0], &[], &[]);
+    assert_point_close(
+        placement.center,
+        [43.0, 0.0],
+        EPS,
+        "first candidate is the arc midpoint",
+    );
+    assert_eq!(placement.rect, Rect::from_center([43.0, 0.0], [80.0, 28.0]));
+    assert_eq!(placement.t, 0.5);
+    assert_eq!(placement.offset, 0.0);
+    assert_eq!(placement.overlap_area, 0.0);
+    assert!(placement.is_free());
+}
+
+#[test]
+fn choose_label_pos_avoids_obstacle_and_reports_zero_overlap() {
+    let geometry = build_path_geometry(
+        [0.0, 0.0],
+        [100.0, 0.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    let obstacle = Rect::new(30.0, -20.0, 60.0, 40.0);
+    let placement = choose_label_pos(&geometry, [80.0, 28.0], &[obstacle], &[]);
+    assert!(placement.is_free(), "a free candidate must be found");
+    assert_eq!(placement.overlap_area, 0.0);
+    assert_eq!(placement.offset, 64.0);
+    assert_eq!(placement.t, 0.5);
+    assert_point_close(
+        placement.center,
+        [43.0, 64.0],
+        EPS,
+        "first free candidate is 64 px along the normal",
+    );
+    assert_eq!(placement.rect.overlap_area(&obstacle, LABEL_MARGIN), 0.0);
+}
+
+#[test]
+fn choose_label_pos_avoids_already_placed_labels() {
+    let geometry = build_path_geometry(
+        [0.0, 0.0],
+        [100.0, 0.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    let placed = [Rect::from_center([43.0, 0.0], [80.0, 28.0])];
+    let placement = choose_label_pos(&geometry, [80.0, 28.0], &[], &placed);
+    assert!(placement.is_free());
+    assert_eq!(placement.offset, 44.0);
+    assert_eq!(placement.t, 0.5);
+    assert_point_close(
+        placement.center,
+        [43.0, 44.0],
+        EPS,
+        "next free candidate after the occupied midpoint",
+    );
+    assert_eq!(placement.rect.overlap_area(&placed[0], LABEL_MARGIN), 0.0);
+}
+
+#[test]
+fn choose_label_pos_falls_back_to_minimum_overlap_candidate() {
+    let geometry = build_path_geometry(
+        [0.0, 0.0],
+        [100.0, 0.0],
+        PathShape::Angular,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    let huge = Rect::new(-1000.0, -1000.0, 3000.0, 3000.0);
+    let placement = choose_label_pos(&geometry, [80.0, 28.0], &[huge], &[]);
+    assert!(
+        !placement.is_free(),
+        "fully occupied area yields a fallback"
+    );
+    assert!(placement.overlap_area > 0.0);
+    assert_close(
+        placement.overlap_area,
+        placement.rect.overlap_area(&huge, LABEL_MARGIN),
+        EPS,
+        "overlap equals the candidate rectangle overlap",
+    );
+    assert_close(placement.overlap_area, 92.0 * 40.0, EPS, "80+2*6 by 28+2*6");
+    assert_eq!(placement.offset, 0.0);
+    assert_eq!(placement.t, 0.5);
+    assert_point_close(
+        placement.center,
+        [43.0, 0.0],
+        EPS,
+        "ties keep the first candidate found",
+    );
+}
+
+#[test]
+fn layout_path_labels_places_free_non_overlapping_labels() {
+    let atlas = label_project();
+    let labels = layout_path_labels(&atlas);
+    assert_eq!(labels.len(), 2, "the path with a missing anchor is skipped");
+    assert_eq!(labels[0].path_id, PathId::from("way-ab"));
+    assert_eq!(labels[1].path_id, PathId::from("way-cd"));
+    let obstacles = label_obstacles(&atlas);
+    assert_eq!(obstacles.len(), 5, "four location cards and one note");
+    for label in &labels {
+        assert!(
+            label.is_free(),
+            "label {} must find a free position",
+            label.path_id
+        );
+        assert_eq!(label.overlap_area, 0.0);
+        assert_point_close(
+            label.center,
+            label.rect.center(),
+            EPS,
+            "center matches rect",
+        );
+        assert_eq!(label.rect.width, label.size[0]);
+        assert_eq!(label.rect.height, label.size[1]);
+        for obstacle in &obstacles {
+            assert_eq!(
+                label.rect.overlap_area(obstacle, LABEL_MARGIN),
+                0.0,
+                "label {} must not overlap cards/notes",
+                label.path_id
+            );
+        }
+    }
+    assert_eq!(
+        labels[0].rect.overlap_area(&labels[1].rect, LABEL_MARGIN),
+        0.0,
+        "placed labels must not overlap each other"
+    );
+    let expected_size = estimate_label_size(&atlas.paths[0].name, &atlas.paths[0].duration);
+    assert_eq!(labels[0].size, expected_size);
+    assert_eq!(labels[0].rect.width, expected_size[0]);
+    assert_eq!(labels[0].rect.height, LABEL_HEIGHT);
+}
+
+#[test]
+fn choose_path_label_pos_and_custom_sizes_follow_the_project() {
+    let atlas = label_project();
+    let placement = choose_path_label_pos(&atlas, &atlas.paths[0], [145.0, LABEL_HEIGHT], &[])
+        .expect("valid path yields a placement");
+    assert!(placement.is_free());
+    assert_eq!(placement.overlap_area, 0.0);
+    let labels = layout_path_labels(&atlas);
+    assert_point_close(
+        placement.center,
+        labels[0].center,
+        EPS,
+        "choose_path_label_pos agrees with layout_path_labels",
+    );
+    assert!(
+        choose_path_label_pos(&atlas, &atlas.paths[1], [145.0, LABEL_HEIGHT], &[]).is_none(),
+        "path with a missing anchor yields no label"
+    );
+
+    let custom = layout_path_labels_with(&atlas, |_| [120.0, 30.0]);
+    assert_eq!(custom.len(), 2);
+    for label in &custom {
+        assert_eq!(label.size, [120.0, 30.0]);
+        assert_eq!(label.rect.width, 120.0);
+        assert_eq!(label.rect.height, 30.0);
+        assert!(label.is_free());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hit-test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hit_test_anchor_location_note_path_and_labels_find_objects() {
+    let hit = hit_project();
+    assert_eq!(
+        hit_test_anchor(&hit, [200.0, 150.0]),
+        Some((AnchorId::from("pin-base"), LocationId::from("loc-base")))
+    );
+    assert_eq!(hit_test_anchor(&hit, [10.0, 10.0]), None);
+    assert_eq!(
+        hit_test_location(&hit, [150.0, 120.0]),
+        Some(LocationId::from("loc-base"))
+    );
+    assert_eq!(
+        hit_test_location(&hit, [450.0, 150.0]),
+        Some(LocationId::from("loc-other"))
+    );
+    assert_eq!(hit_test_location(&hit, [50.0, 50.0]), None);
+    assert_eq!(
+        hit_test_location(&hit, [95.0, 95.0]),
+        Some(LocationId::from("loc-base")),
+        "frame padding belongs to the card"
+    );
+
+    let z = z_project();
+    assert_eq!(
+        hit_test_note(&z, [240.0, 150.0]),
+        Some(NoteId::from("note-a"))
+    );
+    assert_eq!(hit_test_note(&z, [10.0, 10.0]), None);
+
+    let flex = &hit.paths[0];
+    let geometry = path_geometry(&hit, flex).expect("flex geometry");
+    assert_eq!(
+        hit_test_path(&hit, geometry.midpoint(), PATH_HIT_TOLERANCE),
+        Some(PathId::from("way-flex"))
+    );
+    assert_eq!(hit_test_path(&hit, [0.0, 0.0], PATH_HIT_TOLERANCE), None);
+
+    let labels = layout_path_labels(&z);
+    assert_eq!(labels.len(), 1);
+    assert_eq!(
+        hit_test_path_labels(&labels, labels[0].center),
+        Some(PathId::from("way-line"))
+    );
+    assert_eq!(hit_test_path_labels(&labels, [0.0, 0.0]), None);
+}
+
+#[test]
+fn hit_test_path_labels_prefers_later_label() {
+    let labels = [
+        PathLabel {
+            path_id: PathId::from("way-first"),
+            center: [50.0, 50.0],
+            rect: Rect::from_center([50.0, 50.0], [80.0, 28.0]),
+            size: [80.0, 28.0],
+            overlap_area: 0.0,
+        },
+        PathLabel {
+            path_id: PathId::from("way-second"),
+            center: [60.0, 50.0],
+            rect: Rect::from_center([60.0, 50.0], [80.0, 28.0]),
+            size: [80.0, 28.0],
+            overlap_area: 0.0,
+        },
+    ];
+    assert_eq!(
+        hit_test_path_labels(&labels, [55.0, 50.0]),
+        Some(PathId::from("way-second"))
+    );
+    assert_eq!(hit_test_path_labels(&labels, [0.0, 0.0]), None);
+}
+
+#[test]
+fn hit_test_resize_handle_requires_selected_location() {
+    let atlas = hit_project();
+    let base = LocationId::from("loc-base");
+    let other = LocationId::from("loc-other");
+    assert_eq!(
+        hit_test_resize_handle(&atlas, Some(&base), [300.0, 200.0]),
+        Some(base.clone())
+    );
+    assert_eq!(
+        hit_test_resize_handle(&atlas, Some(&base), [308.0, 200.0]),
+        Some(base.clone()),
+        "8 px away is within RESIZE_HANDLE_RADIUS"
+    );
+    assert_eq!(
+        hit_test_resize_handle(&atlas, Some(&base), [312.0, 200.0]),
+        Some(base.clone()),
+        "exactly 12 px is inside"
+    );
+    assert_eq!(
+        hit_test_resize_handle(&atlas, Some(&base), [313.0, 200.0]),
+        None,
+        "13 px is outside"
+    );
+    assert_eq!(
+        hit_test_resize_handle(&atlas, Some(&other), [300.0, 200.0]),
+        None,
+        "only the selected location exposes its handle"
+    );
+    assert_eq!(hit_test_resize_handle(&atlas, None, [300.0, 200.0]), None);
+}
+
+#[test]
+fn hit_test_waypoint_markers_respect_selection_and_shape() {
+    let mut atlas = hit_project();
+    let flex_id = PathId::from("way-flex");
+    let a = [200.0, 150.0];
+    let b = [400.0, 150.0];
+    let defaults = resolved_waypoint_positions(a, b, PathShape::Flex, &atlas.paths[0].waypoints);
+    assert_eq!(defaults.len(), 2);
+    assert_eq!(
+        hit_test_waypoint(&atlas, Some(&flex_id), defaults[0]),
+        Some((flex_id.clone(), 0))
+    );
+    assert_eq!(
+        hit_test_waypoint(&atlas, Some(&flex_id), defaults[1]),
+        Some((flex_id.clone(), 1))
+    );
+    assert_eq!(
+        hit_test_waypoint(&atlas, None, defaults[0]),
+        None,
+        "markers are hit only for the selected path"
+    );
+    assert_eq!(
+        hit_test_waypoint(&atlas, Some(&PathId::from("way-missing")), defaults[0]),
+        None
+    );
+
+    atlas.paths[0].shape = PathShape::Curved;
+    atlas.paths[0].waypoints = default_flex_waypoints();
+    assert_eq!(
+        hit_test_waypoint(&atlas, Some(&flex_id), defaults[0]),
+        None,
+        "Curved hides waypoint markers"
+    );
+    atlas.paths[0].shape = PathShape::Flex;
+    atlas.paths[0].routing = PathRouting::Around;
+    assert_eq!(
+        hit_test_waypoint(&atlas, Some(&flex_id), defaults[0]),
+        None,
+        "Around routing hides waypoint markers"
+    );
+
+    atlas.paths[0].routing = PathRouting::Over;
+    atlas.paths[0].shape = PathShape::Angular;
+    atlas.paths[0].waypoints = vec![
+        PathWaypoint {
+            along: 0.25,
+            across: 0.1,
+        },
+        PathWaypoint {
+            along: 0.75,
+            across: -0.1,
+        },
+    ];
+    let stored = resolved_waypoint_positions(a, b, PathShape::Angular, &atlas.paths[0].waypoints);
+    assert_eq!(stored.len(), 2);
+    assert_eq!(
+        hit_test_waypoint(&atlas, Some(&flex_id), stored[1]),
+        Some((flex_id.clone(), 1))
+    );
+    assert_eq!(hit_test_waypoint(&atlas, Some(&flex_id), [0.0, 0.0]), None);
+}
+
+#[test]
+fn hit_test_priority_handle_over_waypoint_over_anchor_over_label() {
+    let atlas = hit_project();
+    let loc_base = LocationId::from("loc-base");
+    let flex_id = PathId::from("way-flex");
+    let flex = &atlas.paths[0];
+    let a = anchor_world_pos_by_id(&atlas, &flex.from).expect("source anchor");
+    let b = anchor_world_pos_by_id(&atlas, &flex.to).expect("target anchor");
+    let waypoints = resolved_waypoint_positions(a, b, PathShape::Flex, &flex.waypoints);
+    assert_eq!(waypoints.len(), 2, "Flex uses two default waypoints");
+    let handle = [300.0, 200.0];
+
+    assert_eq!(
+        hit_test(&atlas, handle, Some(&loc_base), Some(&flex_id)),
+        Some(HitTarget::ResizeHandle {
+            location_id: loc_base.clone(),
+        }),
+        "resize handle of the selected location has the highest priority"
+    );
+    assert_eq!(
+        hit_test(&atlas, handle, None, Some(&flex_id)),
+        Some(HitTarget::Anchor {
+            anchor_id: AnchorId::from("pin-corner"),
+            location_id: loc_base.clone(),
+        }),
+        "without a selected location the coincident anchor wins"
+    );
+    assert_eq!(
+        hit_test(&atlas, waypoints[0], None, Some(&flex_id)),
+        Some(HitTarget::Waypoint {
+            path_id: flex_id.clone(),
+            index: 0,
+        }),
+        "waypoint marker of the selected path beats the coincident anchor"
+    );
+    assert_eq!(
+        hit_test(&atlas, waypoints[0], None, None),
+        Some(HitTarget::Anchor {
+            anchor_id: AnchorId::from("pin-wp"),
+            location_id: loc_base.clone(),
+        }),
+        "without a selected path the anchor wins at the waypoint position"
+    );
+
+    let z = z_project();
+    let labels = layout_path_labels(&z);
+    assert_eq!(labels.len(), 1);
+    assert!(labels[0].is_free());
+    assert_eq!(
+        hit_test(&z, labels[0].center, None, None),
+        Some(HitTarget::PathLabel {
+            path_id: PathId::from("way-line"),
+        }),
+        "label wins over the path line and card underneath"
+    );
+    assert_eq!(
+        hit_test(&z, [200.0, 150.0], None, None),
+        Some(HitTarget::Anchor {
+            anchor_id: AnchorId::from("pin-a"),
+            location_id: LocationId::from("loc-a"),
+        }),
+        "anchor at the path start wins over the path line"
+    );
+}
+
+#[test]
+fn hit_test_blocks_follow_z_index_and_tie_break() {
+    let atlas = z_project();
+    let point = [240.0, 150.0];
+    let path_id = PathId::from("way-line");
+    let note_id = NoteId::from("note-a");
+    let loc_a = LocationId::from("loc-a");
+
+    assert_eq!(
+        hit_test(&atlas, point, None, None),
+        Some(HitTarget::Path {
+            path_id: path_id.clone(),
+        }),
+        "default path z=5 is above blocks"
+    );
+
+    let mut note_on_top = atlas.clone();
+    note_on_top.notes[0].z_index = 10;
+    assert_eq!(
+        hit_test(&note_on_top, point, None, None),
+        Some(HitTarget::Note {
+            note_id: note_id.clone(),
+        }),
+        "note with higher z wins over the path"
+    );
+
+    let mut path_ties_note = note_on_top.clone();
+    path_ties_note.paths[0].z_index = 10;
+    assert_eq!(
+        hit_test(&path_ties_note, point, None, None),
+        Some(HitTarget::Path {
+            path_id: path_id.clone(),
+        }),
+        "equal z: path wins over note"
+    );
+
+    let mut location_on_top = path_ties_note.clone();
+    location_on_top.locations[0].z_index = 20;
+    assert_eq!(
+        hit_test(&location_on_top, point, None, None),
+        Some(HitTarget::Location {
+            location_id: loc_a.clone(),
+        }),
+        "location with the highest z wins"
+    );
+
+    let mut all_zero = atlas.clone();
+    all_zero.paths[0].z_index = 0;
+    all_zero.notes[0].z_index = 0;
+    all_zero.locations[0].z_index = 0;
+    assert_eq!(
+        hit_test(&all_zero, point, None, None),
+        Some(HitTarget::Path {
+            path_id: path_id.clone(),
+        }),
+        "equal z: path > note > location"
+    );
+
+    let mut path_below = all_zero.clone();
+    path_below.paths[0].z_index = -1;
+    assert_eq!(
+        hit_test(&path_below, point, None, None),
+        Some(HitTarget::Note {
+            note_id: note_id.clone(),
+        }),
+        "equal z: note > location"
+    );
+
+    let mut location_above_note = path_below.clone();
+    location_above_note.locations[0].z_index = 1;
+    assert_eq!(
+        hit_test(&location_above_note, point, None, None),
+        Some(HitTarget::Location {
+            location_id: loc_a.clone(),
+        }),
+        "location with higher z wins over note"
+    );
+}
+
+#[test]
+fn hit_test_equal_z_same_type_prefers_later_array_item() {
+    let locations = vec![
+        location("loc-first", 0.0, 0.0, 200.0, 2.0, Vec::new()),
+        location("loc-second", 50.0, 0.0, 200.0, 2.0, Vec::new()),
+    ];
+    let locations_project = project(locations, Vec::new(), Vec::new());
+    // Карточки first [-7..207]×[-7..191] и second [43..257]×[-7..191]: [100, 50] внутри обеих.
+    assert_eq!(
+        hit_test_location(&locations_project, [100.0, 50.0]),
+        Some(LocationId::from("loc-second"))
+    );
+    assert_eq!(
+        hit_test(&locations_project, [100.0, 50.0], None, None),
+        Some(HitTarget::Location {
+            location_id: LocationId::from("loc-second"),
+        })
+    );
+
+    let notes_project = project(
+        Vec::new(),
+        Vec::new(),
+        vec![
+            note("note-first", 0.0, 0.0, "a", 0),
+            note("note-second", 100.0, 0.0, "b", 0),
+        ],
+    );
+    assert_eq!(
+        hit_test_note(&notes_project, [120.0, 60.0]),
+        Some(NoteId::from("note-second"))
+    );
+    assert_eq!(
+        hit_test(&notes_project, [120.0, 60.0], None, None),
+        Some(HitTarget::Note {
+            note_id: NoteId::from("note-second"),
+        })
+    );
+
+    let paths_project = project(
+        vec![
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-a", 0.5, 0.5)],
+            ),
+            location(
+                "loc-b",
+                400.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-b", 0.5, 0.5)],
+            ),
+        ],
+        vec![
+            shaped_path(
+                "way-first",
+                "pin-a",
+                "pin-b",
+                PathShape::Angular,
+                PathRouting::Over,
+            ),
+            shaped_path(
+                "way-second",
+                "pin-a",
+                "pin-b",
+                PathShape::Angular,
+                PathRouting::Over,
+            ),
+        ],
+        Vec::new(),
+    );
+    // Оба пути идут по y = 50 из [50, 50] в кончик [436, 50]; [350, 50] вне подписей и якорей.
+    assert_eq!(
+        hit_test_path(&paths_project, [350.0, 50.0], PATH_HIT_TOLERANCE),
+        Some(PathId::from("way-second"))
+    );
+    assert_eq!(
+        hit_test(&paths_project, [350.0, 50.0], None, None),
+        Some(HitTarget::Path {
+            path_id: PathId::from("way-second"),
+        })
+    );
+}
+
+#[test]
+fn hit_test_path_handles_all_shapes_and_tolerance() {
+    let mut atlas = hit_project();
+    let flex_id = PathId::from("way-flex");
+    let flex_geometry = path_geometry(&atlas, &atlas.paths[0]).expect("flex geometry");
+    assert_eq!(
+        hit_test_path(&atlas, flex_geometry.midpoint(), PATH_HIT_TOLERANCE),
+        Some(flex_id.clone())
+    );
+    atlas.paths[0].shape = PathShape::Curved;
+    let curved_geometry = path_geometry(&atlas, &atlas.paths[0]).expect("curved geometry");
+    assert_eq!(
+        hit_test_path(&atlas, curved_geometry.midpoint(), PATH_HIT_TOLERANCE),
+        Some(flex_id.clone())
+    );
+    atlas.paths[0].shape = PathShape::Angular;
+    let angular_geometry = path_geometry(&atlas, &atlas.paths[0]).expect("angular geometry");
+    assert_eq!(
+        hit_test_path(&atlas, angular_geometry.midpoint(), PATH_HIT_TOLERANCE),
+        Some(flex_id.clone())
+    );
+    assert_eq!(hit_test_path(&atlas, [0.0, 0.0], PATH_HIT_TOLERANCE), None);
+
+    let straight = z_project();
+    let line_id = PathId::from("way-line");
+    assert_eq!(
+        hit_test_path(&straight, [300.0, 159.5], PATH_HIT_TOLERANCE),
+        Some(line_id.clone()),
+        "9.5 px off the line is a hit"
+    );
+    assert_eq!(
+        hit_test_path(&straight, [300.0, 160.5], PATH_HIT_TOLERANCE),
+        None,
+        "10.5 px off the line is outside the 10 px tolerance"
+    );
+}
