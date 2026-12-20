@@ -151,6 +151,60 @@ pub fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Лёгкое определение размеров поддерживаемого изображения без декодирования пикселей.
+///
+/// PNG/JPEG/WebP/GIF/BMP читаются только по заголовку
+/// (`image::ImageReader::into_dimensions`); SVG разбирается `usvg` без растеризации,
+/// возвращая целевые размеры будущего растра; AVIF читает размеры из заголовка
+/// контейнера. Возвращает `None` для пустых, слишком больших, неподдерживаемых или
+/// повреждённых заголовков.
+#[must_use]
+pub fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    match sniff_image_media_type(bytes)? {
+        "image/avif" => avif::probe_avif_dimensions(bytes),
+        "image/svg+xml" => probe_svg_dimensions(bytes),
+        _ => {
+            let reader = image::ImageReader::new(Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?;
+            let (width, height) = reader.into_dimensions().ok()?;
+            (width > 0 && height > 0).then_some((width, height))
+        }
+    }
+}
+
+fn probe_svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let tree = resvg::usvg::Tree::from_data(
+        bytes,
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .ok()?;
+    let size = tree.size();
+    svg_raster_size(size.width(), size.height())
+}
+
+/// Целевые размеры растра SVG: `clamp(2 × ширина, 1024, 2048)` с сохранением пропорций.
+fn svg_raster_size(source_width: f32, source_height: f32) -> Option<(u32, u32)> {
+    if !source_width.is_finite()
+        || !source_height.is_finite()
+        || source_width <= 0.0
+        || source_height <= 0.0
+    {
+        return None;
+    }
+    let target_width_f = (source_width * 2.0)
+        .clamp(SVG_MIN_RASTER_WIDTH, SVG_MAX_RASTER_WIDTH)
+        .round();
+    let scale = target_width_f / source_width;
+    let target_width = target_width_f as u32;
+    let target_height = (source_height * scale).round().max(1.0) as u32;
+    (target_width > 0 && target_height > 0).then_some((target_width, target_height))
+}
+
 fn decoded_from_dynamic(image: image::DynamicImage) -> DecodedImage {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
@@ -196,20 +250,10 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
     let size = tree.size();
     let source_width = size.width();
     let source_height = size.height();
-    if !source_width.is_finite()
-        || !source_height.is_finite()
-        || source_width <= 0.0
-        || source_height <= 0.0
-    {
+    let Some((target_width, target_height)) = svg_raster_size(source_width, source_height) else {
         return Err(DecodeError::InvalidSvgSize);
-    }
-
-    let target_width_f = (source_width * 2.0)
-        .clamp(SVG_MIN_RASTER_WIDTH, SVG_MAX_RASTER_WIDTH)
-        .round();
-    let scale = target_width_f / source_width;
-    let target_width = target_width_f as u32;
-    let target_height = (source_height * scale).round().max(1.0) as u32;
+    };
+    let scale = target_width as f32 / source_width;
 
     let mut pixmap = resvg::tiny_skia::Pixmap::new(target_width, target_height)
         .ok_or(DecodeError::Rasterization)?;

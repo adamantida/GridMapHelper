@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{AssetError, AssetStatus, AssetStore, insert_image_from_data_url};
+use crate::assets::{AssetError, AssetStatus, AssetStore, register_loaded_image_from_data_url};
 use crate::model::limits::{DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, DEFAULT_TRAVEL_HOURS};
 use crate::model::parse_duration_hours;
 use crate::model::{Anchor, AnchorId, Group, GroupId, Location, LocationId, Note, NoteAttachment};
@@ -274,7 +274,9 @@ impl ProjectFile {
         })
     }
 
-    /// Преобразует DTO в доменные данные, проверяя структуру и декодируя изображения.
+    /// Преобразует DTO в доменные данные, проверяя структуру и регистрируя ассеты
+    /// без декодирования пикселей: data URL разбирается, размеры определяются лёгким
+    /// probe по заголовку/метаданным (при повреждённом заголовке — `0×0`).
     pub fn to_domain(&self) -> Result<LoadedProject, LoadError> {
         validate_structure(self)?;
 
@@ -283,15 +285,15 @@ impl ProjectFile {
         for (index, node) in self.project.nodes.iter().enumerate() {
             let field = format!("nodes[{index}].src");
             let image =
-                insert_image_from_data_url(&mut assets, &node.src).map_err(
-                    |error| match error {
+                register_loaded_image_from_data_url(&mut assets, &node.src).map_err(|error| {
+                    match error {
                         AssetError::DataUrl(error) => LoadError::InvalidDataUrl {
                             field,
                             reason: error.to_string(),
                         },
                         AssetError::Decode(source) => LoadError::ImageDecode { field, source },
-                    },
-                )?;
+                    }
+                })?;
             let anchors: Vec<Anchor> = node
                 .anchors
                 .iter()
@@ -374,7 +376,8 @@ impl ProjectFile {
     }
 }
 
-/// Читает и валидирует файл `.gridmap`, декодируя изображения в `AssetStore`.
+/// Читает и валидирует файл `.gridmap`, регистрируя ассеты в `AssetStore` с лёгким
+/// probe размеров без декодирования пикселей.
 pub fn read_project_file(path: impl AsRef<Path>) -> Result<LoadedProject, LoadError> {
     let path = path.as_ref();
     let text = fs::read_to_string(path).map_err(|source| LoadError::IoRead {

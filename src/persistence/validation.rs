@@ -4,7 +4,9 @@ use std::collections::HashSet;
 
 use chrono::DateTime;
 
-use crate::assets::{decode_data_url, decode_image};
+use crate::assets::{DecodeError, decode_data_url, sniff_image_media_type};
+use crate::model::limits::LOCATION_WIDTH_MIN;
+use crate::model::limits::{LOCATION_ASPECT_MAX, LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX};
 use crate::model::limits::{MAX_ANCHORS_PER_LOCATION, MAX_GROUP_NAME_CHARS, MAX_GROUPS};
 use crate::model::limits::{MAX_ATTACH, MAX_ID_CHARS, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS};
 use crate::model::limits::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS};
@@ -15,13 +17,17 @@ use super::error::LoadError;
 use super::project_file::{FORMAT_ID, FORMAT_VERSION, ProjectFile, RoadDto};
 
 /// Полностью проверяет DTO `.gridmap`: формат, версию, структуру, ссылки, лимиты,
-/// границы чисел, data URL и декодируемость изображений.
+/// границы чисел, data URL, лимит, медиатип и сигнатуру изображений.
+///
+/// Пиксели не декодируются: недекодируемость проявится лениво при декодировании
+/// в `WorkerPool`/`TextureCache`.
 pub fn validate_project_file(file: &ProjectFile) -> Result<(), LoadError> {
     validate_structure(file)?;
     validate_images(file)
 }
 
-/// Проверяет всё, кроме декодирования пикселей (используется и при записи).
+/// Проверяет формат, версию, структуру, ссылки, лимиты и границы чисел;
+/// изображения проверяются отдельно в `validate_images`.
 pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
     if file.format != FORMAT_ID {
         return Err(LoadError::UnsupportedFormat {
@@ -65,7 +71,7 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
 
     let mut location_ids: HashSet<&str> = HashSet::with_capacity(project.nodes.len());
     let mut anchor_ids: HashSet<&str> = HashSet::new();
-    for (index, node) in project.nodes.iter().enumerate() {
+    for node in &project.nodes {
         register_id(&mut ids, "nodes", node.id.as_str())?;
         location_ids.insert(node.id.as_str());
         check_text_len("nodes.title", &node.title, MAX_TITLE_CHARS)?;
@@ -73,7 +79,14 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
         check_finite("nodes.x", node.x)?;
         check_finite("nodes.y", node.y)?;
         check_positive("nodes.w", node.w)?;
+        check_range("nodes.w", node.w, LOCATION_WIDTH_MIN, LOCATION_WIDTH_MAX)?;
         check_positive("nodes.aspect", node.aspect)?;
+        check_range(
+            "nodes.aspect",
+            node.aspect,
+            LOCATION_ASPECT_MIN,
+            LOCATION_ASPECT_MAX,
+        )?;
         if let Some(group_id) = &node.group_id
             && !group_ids.contains(group_id.as_str())
         {
@@ -82,10 +95,6 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
                 id: group_id.to_string(),
             });
         }
-        decode_data_url(&node.src).map_err(|error| LoadError::InvalidDataUrl {
-            field: format!("nodes[{index}].src"),
-            reason: error.to_string(),
-        })?;
         check_count(
             "nodes.anchors",
             node.anchors.len(),
@@ -188,6 +197,8 @@ fn validate_road<'a>(
     Ok(())
 }
 
+/// Лёгкая проверка изображений: разбор data URL (base64/лимит/медиатип) и
+/// сигнатура содержимого; пиксели не декодируются.
 fn validate_images(file: &ProjectFile) -> Result<(), LoadError> {
     let mut checked: HashSet<&str> = HashSet::new();
     for (index, node) in file.project.nodes.iter().enumerate() {
@@ -199,7 +210,14 @@ fn validate_images(file: &ProjectFile) -> Result<(), LoadError> {
             field: field.clone(),
             reason: error.to_string(),
         })?;
-        decode_image(&payload.bytes).map_err(|source| LoadError::ImageDecode { field, source })?;
+        if sniff_image_media_type(&payload.bytes).is_none() {
+            return Err(LoadError::ImageDecode {
+                field,
+                source: DecodeError::UnsupportedFormat(
+                    "не удалось определить формат по содержимому".to_owned(),
+                ),
+            });
+        }
     }
     Ok(())
 }

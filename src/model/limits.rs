@@ -62,3 +62,15 @@ pub const MAX_TITLE_CHARS: usize = 200;
 
 /// Максимальная длина описания или текста заметки в символах.
 pub const MAX_TEXT_CHARS: usize = 20_000;
+
+/// Минимальная ширина локации в мире (формат `.gridmap`).
+pub const LOCATION_WIDTH_MIN: f32 = 1.0;
+
+/// Максимальная ширина локации в мире (формат `.gridmap`).
+pub const LOCATION_WIDTH_MAX: f32 = 100_000.0;
+
+/// Минимальное соотношение сторон локации `width / height` (формат `.gridmap`).
+pub const LOCATION_ASPECT_MIN: f32 = 0.01;
+
+/// Максимальное соотношение сторон локации `width / height` (формат `.gridmap`).
+pub const LOCATION_ASPECT_MAX: f32 = 100.0;
