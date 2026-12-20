@@ -16,8 +16,7 @@ use egui::{Frame, Margin, Pos2, Rect, vec2};
 
 use crate::assets::{
     AssetStatus, DecodedImage, JobToken, PipelineEvent, WorkerPool, asset_id_for_bytes,
-    encode_data_url, insert_image_from_bytes, register_pending_image_from_bytes,
-    sniff_image_media_type,
+    encode_data_url, register_pending_image_from_bytes, sniff_image_media_type,
 };
 use crate::canvas::{
     CanvasOverlay, CanvasRenderState, CanvasState, InputOutcome, TextureCache, ZOOM_BUTTON_FACTOR,
@@ -26,15 +25,15 @@ use crate::canvas::{
 };
 use crate::demo;
 use crate::geometry::Camera;
+use crate::model::AssetId;
 use crate::model::limits::{MAX_IMAGE_BYTES, MAX_LOCATIONS};
-use crate::model::{AssetId, LocationId};
 use crate::persistence::read_project_file;
 use crate::theme::palette;
 use crate::ui::{
     CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
-    InspectorState, RouteDialogState, SaveDialogAction, SaveDialogState, SaveError, SaveMode,
-    TOP_BAR_HEIGHT, add_recent_folder, check_target_not_open_elsewhere, save_tab_to,
-    show_about_dialog, show_confirm_dialog, show_empty_state, show_error_dialog,
+    InspectorState, RouteDialogState, SaveDialogAction, SaveDialogError, SaveDialogState,
+    SaveError, SaveMode, TOP_BAR_HEIGHT, add_recent_folder, check_target_not_open_elsewhere,
+    save_tab_to, show_about_dialog, show_confirm_dialog, show_empty_state, show_error_dialog,
     show_inspector_panel, show_resize_borders, show_route_calculator, show_save_dialog,
     show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome, window_title,
 };
@@ -622,6 +621,21 @@ impl GridMapApp {
 
     /// Открывает модальное окно «Сохранить атлас» для активной вкладки.
     pub fn open_save_dialog(&mut self) {
+        let Some(active_id) = self.tabs.active_id() else {
+            return;
+        };
+        let pending_count = self
+            .pending_imports
+            .values()
+            .filter(|pending| pending.tab_id == active_id)
+            .count();
+        let other_open_paths: Vec<PathBuf> = self
+            .tabs
+            .tabs()
+            .iter()
+            .filter(|other| other.tab_id != active_id)
+            .filter_map(|other| other.current_path.clone())
+            .collect();
         let Self {
             tabs,
             inspector,
@@ -630,15 +644,6 @@ impl GridMapApp {
             encoding,
             ..
         } = self;
-        let Some(active_id) = tabs.active_id() else {
-            return;
-        };
-        let other_open_paths: Vec<PathBuf> = tabs
-            .tabs()
-            .iter()
-            .filter(|other| other.tab_id != active_id)
-            .filter_map(|other| other.current_path.clone())
-            .collect();
         let Some(tab) = tabs.active_mut() else {
             return;
         };
@@ -646,6 +651,7 @@ impl GridMapApp {
         let progress = encoding_status_for(tab, encoding);
         save_dialog.open_for(tab, recent_folders.as_slice(), progress);
         save_dialog.other_open_paths = other_open_paths;
+        save_dialog.pending_imports = pending_count;
     }
 
     /// Применяет результат окна сохранения: отмена, успешная запись или inline-ошибка.
@@ -662,6 +668,18 @@ impl GridMapApp {
                 target,
                 title,
             } => {
+                // Пока вкладка ещё декодирует импортированные изображения, запись
+                // невозможна: новые локации появились бы уже после сохранения.
+                if self
+                    .pending_imports
+                    .values()
+                    .any(|pending| pending.tab_id == tab_id)
+                {
+                    self.save_dialog.error = Some(SaveDialogError::ImportInProgress.message());
+                    self.save_dialog.overwrite_pending = false;
+                    ctx.request_repaint();
+                    return;
+                }
                 // Файл, уже открытый в другой вкладке, перезаписывать нельзя.
                 if let Err(error) = check_target_not_open_elsewhere(&target, tab_id, &self.tabs) {
                     self.save_dialog.error = Some(error.message());
@@ -986,6 +1004,11 @@ impl GridMapApp {
         };
         let import = self.pending_imports.remove(&job);
         let had_import = import.is_some();
+        // Другие отложенные импорты тех же байтов (например, два одинаковых файла в пачке).
+        let other_pending_same_asset = self
+            .pending_imports
+            .values()
+            .any(|pending| pending.tab_id == job.tab_id && pending.asset_id == *asset_id);
         let mut added = false;
         let mut error_toast: Option<Toast> = None;
         {
@@ -995,60 +1018,69 @@ impl GridMapApp {
                 encoding,
                 ..
             } = self;
-            let Some(tab) = tabs.get_mut(job.tab_id) else {
-                return;
-            };
-            let present = if let Some(asset) = tab.assets.get_mut(asset_id) {
-                asset.width = image.width;
-                asset.height = image.height;
-                asset.thumbnail = Some(Arc::clone(thumbnail));
-                let already_avif = asset.original_data_url.starts_with("data:image/avif")
-                    || asset.avif_data_url.is_some();
-                if already_avif && asset.status != AssetStatus::Ready {
-                    asset.avif_data_url = Some(asset.original_data_url.clone());
-                    asset.status = AssetStatus::Ready;
-                }
-                true
-            } else {
-                false
-            };
-            if !present {
-                return;
-            }
-            if let Some(import) = import {
-                match add_location(
-                    tab,
-                    import.title.as_str(),
-                    asset_id.clone(),
-                    import.x,
-                    import.y,
-                    import.width,
-                    aspect,
-                ) {
-                    Some(_) => added = true,
-                    None => {
-                        let referenced = tab
-                            .project
-                            .locations
-                            .iter()
-                            .any(|location| &location.image == asset_id);
-                        if import.created_asset && !referenced {
-                            let _ = tab.assets.remove(asset_id);
-                        }
-                        error_toast = Some(Toast::alert(format!(
-                            "Не удалось добавить локацию «{}»: достигнут лимит локаций ({MAX_LOCATIONS})",
-                            import.title
-                        )));
+            if let Some(tab) = tabs.get_mut(job.tab_id) {
+                let present = if let Some(asset) = tab.assets.get_mut(asset_id) {
+                    asset.width = image.width;
+                    asset.height = image.height;
+                    asset.thumbnail = Some(Arc::clone(thumbnail));
+                    let already_avif = asset.original_data_url.starts_with("data:image/avif")
+                        || asset.avif_data_url.is_some();
+                    if already_avif && asset.status != AssetStatus::Ready {
+                        asset.avif_data_url = Some(asset.original_data_url.clone());
+                        asset.status = AssetStatus::Ready;
                     }
-                }
-            }
-            if (!had_import || added) && tab.assets.contains_key(asset_id) {
-                let tab_id = tab.tab_id;
-                if worker_pool
-                    .enqueue_encode_asset(tab_id, asset_id, &mut tab.assets)
-                    .is_some()
-                {
-                    let _ = encoding.entry(tab_id).or_default();
+                    true
+                } else {
+                    false
+                };
+                if present {
+                    if let Some(import) = import {
+                        match add_location(
+                            tab,
+                            import.title.as_str(),
+                            asset_id.clone(),
+                            import.x,
+                            import.y,
+                            import.width,
+                            aspect,
+                        ) {
+                            Some(_) => added = true,
+                            None => {
+                                let referenced = tab
+                                    .project
+                                    .locations
+                                    .iter()
+                                    .any(|location| &location.image == asset_id);
+                                // Созданный этим импортом ассет удаляем, только если на него
+                                // никто не ссылается и нет других pending-импортов тех же байтов.
+                                if import.created_asset && !referenced && !other_pending_same_asset
+                                {
+                                    let _ = tab.assets.remove(asset_id);
+                                }
+                                error_toast = Some(Toast::alert(format!(
+                                    "Не удалось добавить локацию «{}»: достигнут лимит локаций ({MAX_LOCATIONS})",
+                                    import.title
+                                )));
+                            }
+                        }
+                    }
+                    if (!had_import || added) && tab.assets.contains_key(asset_id) {
+                        let tab_id = tab.tab_id;
+                        if worker_pool
+                            .enqueue_encode_asset(tab_id, asset_id, &mut tab.assets)
+                            .is_some()
+                        {
+                            // Прогресс AVIF считаем только по фактически поставленным EncodeAvif.
+                            encoding.entry(tab_id).or_default().total += 1;
+                        }
+                    }
+                } else if let Some(import) = import {
+                    // Ассет уже удалён предыдущим откатом по лимиту локаций: не выходим
+                    // молча, а сообщаем пользователю, что локация не добавлена.
+                    error_toast = Some(Toast::alert(format!(
+                        "Не удалось добавить локацию «{}»: изображение недоступно",
+                        import.title
+                    )));
                 }
             }
         }
@@ -1060,13 +1092,18 @@ impl GridMapApp {
         }
     }
 
-    /// Импортирует изображение из байтов в активную вкладку как новую локацию.
+    /// Синхронный blocking-хелпер импорта изображения из байтов (только для тестов).
     ///
-    /// Формат определяется по содержимому; байты сохраняются как data URL,
-    /// локация добавляется командой `add_location` в центр видимой области с
-    /// каскадным смещением, после чего для не-AVIF исходника ставится фоновая
-    /// задача AVIF-кодирования (`WorkerPool::enqueue_encode_asset`).
-    pub fn import_image_bytes(&mut self, bytes: &[u8], title: &str) -> Result<LocationId, String> {
+    /// Production-путь импорта — [`GridMapApp::import_image_files`] /
+    /// [`GridMapApp::import_image_bytes_async`] через фоновый `WorkerPool`; этот
+    /// метод декодирует изображение в вызывающем потоке и оставлен под `#[cfg(test)]`
+    /// для программных сценариев одиночного импорта в тестах.
+    #[cfg(test)]
+    pub fn import_image_bytes(
+        &mut self,
+        bytes: &[u8],
+        title: &str,
+    ) -> Result<crate::model::LocationId, String> {
         if bytes.is_empty() {
             return Err("файл пуст".to_owned());
         }
@@ -1094,7 +1131,7 @@ impl GridMapApp {
             .active_mut()
             .ok_or_else(|| "нет открытой вкладки".to_owned())?;
         let preexisting = tab.assets.contains_key(&asset_id_for_bytes(bytes));
-        let asset_id = insert_image_from_bytes(&mut tab.assets, &data_url, bytes)
+        let asset_id = crate::assets::insert_image_from_bytes(&mut tab.assets, &data_url, bytes)
             .map_err(|error| format!("не удалось декодировать изображение: {error}"))?;
         let (width, height) = match tab.assets.get(&asset_id) {
             Some(asset) => (asset.width, asset.height),
@@ -1143,7 +1180,7 @@ impl GridMapApp {
             .enqueue_encode_asset(tab_id, &asset_id, &mut tab.assets)
             .is_some()
         {
-            encoding.entry(tab_id).or_default();
+            encoding.entry(tab_id).or_default().total += 1;
         }
         canvas.clear_tool_transients();
         Ok(location_id)
@@ -1296,23 +1333,6 @@ impl GridMapApp {
         let mut changed = !events.is_empty();
         for event in events {
             match &event {
-                PipelineEvent::Progress {
-                    tab_id,
-                    generation,
-                    completed,
-                    total,
-                } => {
-                    if self.worker_pool.is_current(*tab_id, *generation) {
-                        let _ = self.encoding.insert(
-                            *tab_id,
-                            EncodingProgress {
-                                completed: *completed,
-                                total: *total,
-                            },
-                        );
-                        changed = true;
-                    }
-                }
                 PipelineEvent::Decoded {
                     job,
                     asset_id,
@@ -1371,11 +1391,21 @@ impl GridMapApp {
                         let _ = self.pending_imports.remove(job);
                     }
                 }
+                PipelineEvent::AvifEncoded { job, .. } => {
+                    if self.worker_pool.is_current(job.tab_id, job.generation) {
+                        if let Some(tab) = self.tabs.get_mut(job.tab_id) {
+                            let _ = self.worker_pool.apply_event(&mut tab.assets, &event);
+                        }
+                        finish_encoding_job(&mut self.encoding, job.tab_id);
+                        changed = true;
+                    }
+                }
                 PipelineEvent::AvifFailed { job, error, .. } => {
                     if self.worker_pool.is_current(job.tab_id, job.generation) {
                         if let Some(tab) = self.tabs.get_mut(job.tab_id) {
                             let _ = self.worker_pool.apply_event(&mut tab.assets, &event);
                         }
+                        finish_encoding_job(&mut self.encoding, job.tab_id);
                         self.push_toast(Toast::alert(format!(
                             "Не удалось преобразовать изображение в AVIF: {error}. При сохранении будет использован исходный формат."
                         )));
@@ -1469,9 +1499,18 @@ impl GridMapApp {
                     save_dialog,
                     tabs,
                     encoding,
+                    pending_imports,
                     ..
                 } = self;
                 let target_id = save_dialog.tab_id;
+                save_dialog.pending_imports = target_id
+                    .map(|id| {
+                        pending_imports
+                            .values()
+                            .filter(|pending| pending.tab_id == id)
+                            .count()
+                    })
+                    .unwrap_or(0);
                 save_dialog.other_open_paths = tabs
                     .tabs()
                     .iter()
@@ -1751,28 +1790,39 @@ pub fn request_inspector_delete(
     outcome
 }
 
+/// Учитывает завершение задачи AVIF-кодирования (`AvifEncoded`/`AvifFailed`):
+/// увеличивает `completed` и удаляет запись вкладки, когда все поставленные
+/// кодирования завершены (`completed == total`).
+fn finish_encoding_job(encoding: &mut HashMap<TabId, EncodingProgress>, tab_id: TabId) {
+    let finished = match encoding.get_mut(&tab_id) {
+        Some(entry) => {
+            entry.completed += 1;
+            entry.completed >= entry.total
+        }
+        None => false,
+    };
+    if finished {
+        let _ = encoding.remove(&tab_id);
+    }
+}
+
 /// Прогресс AVIF-кодирования вкладки для показа в тулбаре и окне сохранения.
 ///
-/// Возвращает `Some((завершено, всего))`, пока в хранилище есть ассеты в статусе
-/// `Encoding`. Счётчики пула накапливаются по поколению вкладки, поэтому
-/// незавершённые ассеты добавляются к уже известному `total`.
+/// Учитывает только задачи `EncodeAvif`: `App` увеличивает `total` при успешной
+/// постановке кодирования (`enqueue_encode_asset`) и `completed` по событиям
+/// `AvifEncoded`/`AvifFailed`; запись удаляется, когда `completed == total`.
+/// Декодирование импорта в счётчик «AVIF N из M» не входит. Возвращает
+/// `Some((завершено, всего))`, пока есть незавершённые задачи кодирования.
 #[must_use]
 pub fn encoding_status_for(
     tab: &AtlasTab,
     progress: &HashMap<TabId, EncodingProgress>,
 ) -> Option<(usize, usize)> {
-    let encoding_now = tab
-        .assets
-        .values()
-        .filter(|asset| asset.status == AssetStatus::Encoding)
-        .count();
-    if encoding_now == 0 {
+    let stored = progress.get(&tab.tab_id).copied()?;
+    if stored.total == 0 || stored.completed >= stored.total {
         return None;
     }
-    let stored = progress.get(&tab.tab_id).copied().unwrap_or_default();
-    let done = stored.completed.min(stored.total);
-    let total = stored.total.max(done + encoding_now);
-    Some((done, total))
+    Some((stored.completed.min(stored.total), stored.total))
 }
 
 #[cfg(test)]
