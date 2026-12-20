@@ -38,7 +38,10 @@ where
             "enum variant must serialize as a lowercase wire string"
         );
         let decoded: T = serde_json::from_str(&json).expect("enum variant must deserialize");
-        assert_eq!(&decoded, variant, "serde roundtrip must preserve the enum variant");
+        assert_eq!(
+            &decoded, variant,
+            "serde roundtrip must preserve the enum variant"
+        );
     }
     assert!(
         serde_json::from_str::<T>("\"unknown\"").is_err(),
@@ -52,8 +55,15 @@ macro_rules! id_contract_tests {
         fn $test_name() {
             let from_str: $id_type = <$id_type>::from($sample);
             let from_string: $id_type = <$id_type>::from(String::from($sample));
-            assert_eq!(from_str, from_string, "From<&str> and From<String> must agree");
-            assert_eq!(from_str.to_string(), $sample, "Display must print the raw ID");
+            assert_eq!(
+                from_str, from_string,
+                "From<&str> and From<String> must agree"
+            );
+            assert_eq!(
+                from_str.to_string(),
+                $sample,
+                "Display must print the raw ID"
+            );
             let as_ref: &str = from_str.as_ref();
             assert_eq!(as_ref, $sample, "AsRef<str> must expose the raw ID");
 
@@ -72,9 +82,16 @@ macro_rules! id_contract_tests {
 
             let mut hashed = HashSet::new();
             assert!(hashed.insert(from_str.clone()));
-            assert!(!hashed.insert(from_string.clone()), "equal IDs must hash identically");
+            assert!(
+                !hashed.insert(from_string.clone()),
+                "equal IDs must hash identically"
+            );
             assert!(hashed.insert(other.clone()));
-            assert_eq!(hashed.len(), 2, "distinct IDs must stay distinct in a HashSet");
+            assert_eq!(
+                hashed.len(),
+                2,
+                "distinct IDs must stay distinct in a HashSet"
+            );
 
             let mut ordered = BTreeSet::new();
             ordered.insert(other.clone());
@@ -150,8 +167,14 @@ fn sample_path() -> Path {
         routing: PathRouting::Around,
         bend: -0.2,
         waypoints: vec![
-            PathWaypoint { along: 0.25, across: -0.125 },
-            PathWaypoint { along: 0.75, across: 0.375 },
+            PathWaypoint {
+                along: 0.25,
+                across: -0.125,
+            },
+            PathWaypoint {
+                along: 0.75,
+                across: 0.375,
+            },
         ],
         description: "Тайный обход соляных лагун".to_owned(),
         z_index: 9,
@@ -243,7 +266,13 @@ fn default_impls_match_the_contract() {
     assert_eq!(PathRouting::default(), PathRouting::Over);
     assert_eq!(NoteTone::default(), NoteTone::Parchment);
     assert_eq!(GroupColor::default(), GroupColor::Gold);
-    assert_eq!(PathWaypoint::default(), PathWaypoint { along: 0.0, across: 0.0 });
+    assert_eq!(
+        PathWaypoint::default(),
+        PathWaypoint {
+            along: 0.0,
+            across: 0.0
+        }
+    );
 
     let project = Project::default();
     assert!(project.title.is_empty());
@@ -337,7 +366,11 @@ fn parse_duration_hours_rejects_empty_garbage_and_non_positive() {
         "inf часа",
         "NaN дня",
     ] {
-        assert_eq!(parse_duration_hours(input), None, "input {input:?} must be rejected");
+        assert_eq!(
+            parse_duration_hours(input),
+            None,
+            "input {input:?} must be rejected"
+        );
     }
 
     for input in [
@@ -456,9 +489,18 @@ fn location_roundtrip_uses_camel_case_and_nested_anchors() {
     assert_eq!(value["anchors"][0]["id"], json!("pin-pass-north"));
     assert_eq!(value["anchors"][0]["name"], json!("Северные ворота"));
     assert_eq!(value["anchors"][1]["id"], json!("pin-pass-south"));
-    assert!(value.get("z_index").is_none(), "Rust field name z_index must not leak");
-    assert!(value.get("group_id").is_none(), "Rust field name group_id must not leak");
-    assert!(value.get("src").is_none(), "domain field must be `image`, not DTO `src`");
+    assert!(
+        value.get("z_index").is_none(),
+        "Rust field name z_index must not leak"
+    );
+    assert!(
+        value.get("group_id").is_none(),
+        "Rust field name group_id must not leak"
+    );
+    assert!(
+        value.get("src").is_none(),
+        "domain field must be `image`, not DTO `src`"
+    );
 
     let decoded: Location =
         serde_json::from_value(value).expect("serialized Location must deserialize");
@@ -479,19 +521,30 @@ fn path_roundtrip_uses_camel_case_and_waypoints() {
     assert_eq!(value["kind"], json!("secret"));
     assert_eq!(value["shape"], json!("flex"));
     assert_eq!(value["routing"], json!("around"));
-    let bend = value["bend"].as_f64().expect("bend must serialize as a number");
+    let bend = value["bend"]
+        .as_f64()
+        .expect("bend must serialize as a number");
     assert!(
         (bend - (-0.2)).abs() < 1e-6,
         "bend must serialize under its camelCase name with the original value"
     );
     assert_eq!(value["waypoints"].as_array().map(Vec::len), Some(2));
-    assert_eq!(value["waypoints"][0], json!({"along": 0.25, "across": -0.125}));
+    assert_eq!(
+        value["waypoints"][0],
+        json!({"along": 0.25, "across": -0.125})
+    );
     assert_eq!(value["waypoints"][1]["along"], json!(0.75));
     assert_eq!(value["waypoints"][1]["across"], json!(0.375));
     assert_eq!(value["description"], json!("Тайный обход соляных лагун"));
     assert_eq!(value["zIndex"], json!(9));
-    assert!(value.get("travel_hours").is_none(), "Rust field name travel_hours must not leak");
-    assert!(value.get("z_index").is_none(), "Rust field name z_index must not leak");
+    assert!(
+        value.get("travel_hours").is_none(),
+        "Rust field name travel_hours must not leak"
+    );
+    assert!(
+        value.get("z_index").is_none(),
+        "Rust field name z_index must not leak"
+    );
 
     let decoded: Path = serde_json::from_value(value).expect("serialized Path must deserialize");
     assert_eq!(decoded, path);
@@ -507,10 +560,19 @@ fn note_roundtrip_uses_nested_attachment_and_camel_case() {
     assert_eq!(value["title"], json!("Слух из таверны"));
     assert_eq!(value["zIndex"], json!(12));
     assert_eq!(value["groupId"], json!("grp-north"));
-    assert_eq!(value["attachment"], json!({"locationId": "loc-pass", "u": 0.25, "v": 0.5}));
+    assert_eq!(
+        value["attachment"],
+        json!({"locationId": "loc-pass", "u": 0.25, "v": 0.5})
+    );
     assert!(value["attachment"].get("location_id").is_none());
-    assert!(value.get("z_index").is_none(), "Rust field name z_index must not leak");
-    assert!(value.get("group_id").is_none(), "Rust field name group_id must not leak");
+    assert!(
+        value.get("z_index").is_none(),
+        "Rust field name z_index must not leak"
+    );
+    assert!(
+        value.get("group_id").is_none(),
+        "Rust field name group_id must not leak"
+    );
     assert!(
         value.get("attachedTo").is_none(),
         "flat attachedTo is a persistence DTO field, not a domain field"
@@ -556,7 +618,11 @@ fn group_roundtrip_uses_lowercase_color() {
 
 #[test]
 fn viewport_roundtrip_keeps_x_y_zoom() {
-    let viewport = Viewport { x: 644.97, y: 290.48, zoom: 0.8159 };
+    let viewport = Viewport {
+        x: 644.97,
+        y: 290.48,
+        zoom: 0.8159,
+    };
     let value = serde_json::to_value(viewport).expect("Viewport must serialize");
     assert!(value.get("x").is_some(), "Viewport must serialize x");
     assert!(value.get("y").is_some(), "Viewport must serialize y");
@@ -584,11 +650,20 @@ fn project_roundtrip_keeps_all_collections() {
     assert_eq!(value["paths"][0]["id"], json!("way-salt"));
     assert_eq!(value["paths"][0]["travelHours"], json!(72.0));
     assert_eq!(value["notes"][0]["id"], json!("note-rumor"));
-    assert_eq!(value["notes"][0]["attachment"]["locationId"], json!("loc-pass"));
+    assert_eq!(
+        value["notes"][0]["attachment"]["locationId"],
+        json!("loc-pass")
+    );
     assert_eq!(value["groups"][0]["id"], json!("grp-north"));
     assert_eq!(value["groups"][0]["color"], json!("gold"));
-    assert!(value.get("nodes").is_none(), "domain uses `locations`, not DTO `nodes`");
-    assert!(value.get("roads").is_none(), "domain uses `paths`, not DTO `roads`");
+    assert!(
+        value.get("nodes").is_none(),
+        "domain uses `locations`, not DTO `nodes`"
+    );
+    assert!(
+        value.get("roads").is_none(),
+        "domain uses `paths`, not DTO `roads`"
+    );
 
     let decoded: Project = serde_json::from_str(&json).expect("Project must deserialize");
     assert_eq!(decoded, project);
@@ -596,12 +671,14 @@ fn project_roundtrip_keeps_all_collections() {
 
 #[test]
 fn path_waypoint_roundtrips_through_json() {
-    let waypoint = PathWaypoint { along: 0.25, across: -0.5 };
+    let waypoint = PathWaypoint {
+        along: 0.25,
+        across: -0.5,
+    };
     let json = serde_json::to_string(&waypoint).expect("PathWaypoint must serialize");
     assert_eq!(json, r#"{"along":0.25,"across":-0.5}"#);
 
-    let decoded: PathWaypoint =
-        serde_json::from_str(&json).expect("PathWaypoint must deserialize");
+    let decoded: PathWaypoint = serde_json::from_str(&json).expect("PathWaypoint must deserialize");
     assert_eq!(decoded, waypoint);
     assert_eq!(decoded.along, 0.25);
     assert_eq!(decoded.across, -0.5);
@@ -613,32 +690,56 @@ fn waypoint_to_world_matches_the_chord_formula() {
     let b = [110.0, 70.0];
     // d = (100, 50), perp(d) = (-50, 100).
     assert_point_close(
-        PathWaypoint { along: 0.0, across: 0.0 }.to_world(a, b),
+        PathWaypoint {
+            along: 0.0,
+            across: 0.0,
+        }
+        .to_world(a, b),
         [10.0, 20.0],
         "along=0, across=0 must return A",
     );
     assert_point_close(
-        PathWaypoint { along: 1.0, across: 0.0 }.to_world(a, b),
+        PathWaypoint {
+            along: 1.0,
+            across: 0.0,
+        }
+        .to_world(a, b),
         [110.0, 70.0],
         "along=1, across=0 must return B",
     );
     assert_point_close(
-        PathWaypoint { along: 0.5, across: 0.0 }.to_world(a, b),
+        PathWaypoint {
+            along: 0.5,
+            across: 0.0,
+        }
+        .to_world(a, b),
         [60.0, 45.0],
         "along=0.5, across=0 must return the chord midpoint",
     );
     assert_point_close(
-        PathWaypoint { along: 0.25, across: 0.5 }.to_world(a, b),
+        PathWaypoint {
+            along: 0.25,
+            across: 0.5,
+        }
+        .to_world(a, b),
         [10.0, 82.5],
         "along=0.25, across=0.5 must follow A + along*d + across*perp(d)",
     );
     assert_point_close(
-        PathWaypoint { along: 0.5, across: -1.0 }.to_world(a, b),
+        PathWaypoint {
+            along: 0.5,
+            across: -1.0,
+        }
+        .to_world(a, b),
         [110.0, -55.0],
         "negative across must move to the opposite side of the chord",
     );
     assert_point_close(
-        PathWaypoint { along: 0.5, across: 0.25 }.to_world([0.0, 0.0], [0.0, 100.0]),
+        PathWaypoint {
+            along: 0.5,
+            across: 0.25,
+        }
+        .to_world([0.0, 0.0], [0.0, 100.0]),
         [-25.0, 50.0],
         "perp(dx, dy) must be (-dy, dx)",
     );
@@ -649,12 +750,27 @@ fn waypoint_from_world_matches_the_exact_formula() {
     let a = [10.0, 20.0];
     let b = [110.0, 70.0];
     let waypoint = PathWaypoint::from_world(a, b, [10.0, 82.5]);
-    assert_close(waypoint.along, 0.25, PARAM_EPS, "along for the exact formula point");
-    assert_close(waypoint.across, 0.5, PARAM_EPS, "across for the exact formula point");
+    assert_close(
+        waypoint.along,
+        0.25,
+        PARAM_EPS,
+        "along for the exact formula point",
+    );
+    assert_close(
+        waypoint.across,
+        0.5,
+        PARAM_EPS,
+        "across for the exact formula point",
+    );
 
     let vertical = PathWaypoint::from_world([0.0, 0.0], [0.0, 100.0], [-25.0, 50.0]);
     assert_close(vertical.along, 0.5, PARAM_EPS, "along on a vertical chord");
-    assert_close(vertical.across, 0.25, PARAM_EPS, "across on a vertical chord");
+    assert_close(
+        vertical.across,
+        0.25,
+        PARAM_EPS,
+        "across on a vertical chord",
+    );
 }
 
 #[test]
@@ -675,8 +791,18 @@ fn waypoint_world_and_relative_coordinates_are_inverse() {
         let waypoint = PathWaypoint { along, across };
         let world = waypoint.to_world(a, b);
         let restored = PathWaypoint::from_world(a, b, world);
-        assert_close(restored.along, along, PARAM_EPS, "along must survive the roundtrip");
-        assert_close(restored.across, across, PARAM_EPS, "across must survive the roundtrip");
+        assert_close(
+            restored.along,
+            along,
+            PARAM_EPS,
+            "along must survive the roundtrip",
+        );
+        assert_close(
+            restored.across,
+            across,
+            PARAM_EPS,
+            "across must survive the roundtrip",
+        );
     }
 }
 
@@ -684,7 +810,10 @@ fn waypoint_world_and_relative_coordinates_are_inverse() {
 fn waypoint_world_position_follows_chord_endpoints() {
     let start = [0.0, 0.0];
     let end = [100.0, 0.0];
-    let waypoint = PathWaypoint { along: 0.5, across: 0.25 };
+    let waypoint = PathWaypoint {
+        along: 0.5,
+        across: 0.25,
+    };
 
     let original = waypoint.to_world(start, end);
     assert_point_close(original, [50.0, 25.0], "reference world point");
@@ -696,7 +825,10 @@ fn waypoint_world_position_follows_chord_endpoints() {
         [55.0, 35.0],
         "moving A must move the waypoint with the new chord",
     );
-    assert_ne!(after_start_move, original, "moving A must change the world point");
+    assert_ne!(
+        after_start_move, original,
+        "moving A must change the world point"
+    );
     let restored_after_start_move = PathWaypoint::from_world(moved_start, end, after_start_move);
     assert_close(
         restored_after_start_move.along,
@@ -718,7 +850,10 @@ fn waypoint_world_position_follows_chord_endpoints() {
         [50.0, 50.0],
         "moving B must move the waypoint with the new chord",
     );
-    assert_ne!(after_end_move, original, "moving B must change the world point");
+    assert_ne!(
+        after_end_move, original,
+        "moving B must change the world point"
+    );
     let restored_after_end_move = PathWaypoint::from_world(start, moved_end, after_end_move);
     assert_close(
         restored_after_end_move.along,
@@ -738,7 +873,13 @@ fn waypoint_world_position_follows_chord_endpoints() {
 fn waypoint_from_world_handles_degenerate_chord_without_nan() {
     let a = [5.0, 7.0];
     let degenerate = PathWaypoint::from_world(a, a, [123.0, -45.0]);
-    assert_eq!(degenerate, PathWaypoint { along: 0.0, across: 0.0 });
+    assert_eq!(
+        degenerate,
+        PathWaypoint {
+            along: 0.0,
+            across: 0.0
+        }
+    );
     assert_eq!(degenerate.along, 0.0);
     assert_eq!(degenerate.across, 0.0);
     assert!(degenerate.along.is_finite() && degenerate.across.is_finite());
