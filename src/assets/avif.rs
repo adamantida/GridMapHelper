@@ -1,5 +1,8 @@
 //! Синхронное AVIF-кодирование (`ravif`) и декодирование (`av1oxide-image`).
 
+use std::io::Cursor;
+
+use image::ImageDecoder as _;
 use thiserror::Error;
 
 use crate::assets::DecodedImage;
@@ -71,6 +74,19 @@ pub fn encode_avif_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>,
         ))
         .map_err(|error| AvifError::Encode(error.to_string()))?;
     Ok(encoded.avif_file)
+}
+
+/// Лёгкое определение размеров AVIF по заголовку контейнера без декодирования пикселей.
+///
+/// Разбирает контейнер и метаданные через `av1oxide_image::AvifDecoder::new`,
+/// не запуская декодирование AV1-кадров. При повреждённом заголовке возвращает `None`.
+pub(crate) fn probe_avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let decoder = av1oxide_image::AvifDecoder::new(Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 /// Декодирует AVIF-байты в `DecodedImage` (RGBA8).

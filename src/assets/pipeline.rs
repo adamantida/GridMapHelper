@@ -19,6 +19,9 @@ pub const THUMBNAIL_MAX_SIDE: u32 = 160;
 /// Максимальное число потоков пула по умолчанию.
 pub const WORKER_THREAD_LIMIT: usize = 4;
 
+/// Сколько `WorkerPool::drop` ждёт завершения потоков, прежде чем детачить оставшиеся.
+const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
+
 /// Токен задачи: номер задачи, вкладка и поколение её очереди.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct JobToken {
@@ -125,6 +128,7 @@ struct PoolState {
     generations: HashMap<TabId, u64>,
     progress: HashMap<(TabId, u64), ProgressCounters>,
     active_jobs: usize,
+    living_workers: usize,
 }
 
 impl PoolState {
@@ -140,6 +144,7 @@ impl PoolState {
 struct Shared {
     state: Mutex<PoolState>,
     idle: Condvar,
+    workers_done: Condvar,
     event_tx: Sender<PipelineEvent>,
     job_rx: Mutex<Receiver<Job>>,
     shutdown: AtomicBool,
@@ -148,8 +153,10 @@ struct Shared {
 /// Пул фоновых потоков: задачи `Decode` и `EncodeAvif`, события прогресса и отмена по поколению.
 ///
 /// По умолчанию создаёт `min(available_parallelism, 4)` потоков. При уничтожении пул
-/// закрывает очередь, дожидается завершения уже выполняемых задач и не запускает
-/// оставшиеся в очереди; результаты устаревших поколений отбрасываются.
+/// закрывает очередь и ждёт завершения потоков не дольше 250 мс: быстрые задачи
+/// успевают завершиться, а потоки, занятые длинным `EncodeAvif`, детачатся и выходят
+/// после текущей задачи, увидев shutdown. Оставшиеся в очереди задачи не запускаются;
+/// результаты устаревших поколений отбрасываются.
 pub struct WorkerPool {
     job_tx: Option<Sender<Job>>,
     event_rx: Receiver<PipelineEvent>,
@@ -169,8 +176,12 @@ impl WorkerPool {
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         let (event_tx, event_rx) = mpsc::channel::<PipelineEvent>();
         let shared = Arc::new(Shared {
-            state: Mutex::new(PoolState::default()),
+            state: Mutex::new(PoolState {
+                living_workers: worker_count,
+                ..PoolState::default()
+            }),
             idle: Condvar::new(),
+            workers_done: Condvar::new(),
             event_tx,
             job_rx: Mutex::new(job_rx),
             shutdown: AtomicBool::new(false),
@@ -493,9 +504,25 @@ impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
         drop(self.job_tx.take());
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+
+        let started = Instant::now();
+        let mut state = lock(&self.shared.state);
+        while state.living_workers > 0 {
+            let remaining = WORKER_SHUTDOWN_GRACE.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_state, _) = self
+                .shared
+                .workers_done
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
         }
+        drop(state);
+
+        // Оставшиеся потоки детачим: они завершат текущую задачу и выйдут по shutdown.
+        self.workers.clear();
     }
 }
 
@@ -528,6 +555,14 @@ fn worker_loop(shared: &Shared) {
             break;
         }
         process_job(shared, job);
+    }
+
+    let mut state = lock(&shared.state);
+    state.living_workers = state.living_workers.saturating_sub(1);
+    let all_done = state.living_workers == 0;
+    drop(state);
+    if all_done {
+        shared.workers_done.notify_all();
     }
 }
 

@@ -1470,6 +1470,7 @@ fn is_valid_location_geometry(location: &Location) -> bool {
         && location.width > 0.0
         && location.aspect.is_finite()
         && location.aspect > 0.0
+        && (location.width / location.aspect).is_finite()
 }
 
 fn attached_note_pos(location: &Location, u: f32, v: f32) -> (f32, f32) {
