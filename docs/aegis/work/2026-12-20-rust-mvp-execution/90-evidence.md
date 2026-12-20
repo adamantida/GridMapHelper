@@ -30,3 +30,53 @@
 - Summary: Task 2 checks exit 0: fmt clean; clippy all-targets clean; cargo test model 35 passed, 0 failed; model files committed on feat/core-data 856e5e5.
 - Verifier: lead
 - Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: task5-persistence
+
+- Artifact key: task5-persistence-checks
+- Slice ID: task5-persistence
+- Type: command
+- Source: lead in core-data worktree and master: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo test; QA review
+- Summary: Task 5 checks passed on core-data and merged master: fmt/clippy clean; 70 lib tests (35 model+20 assets+17 persistence minus filters) + 1 avif_smoke + 7 persistence_roundtrip passed; QA sign-off 0 findings; merged c6ab878.
+- Verifier: lead + qa-acceptance
+- Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: task3-4-7-geometry
+
+- Artifact key: task3-4-7-geometry-checks
+- Slice ID: task3-4-7-geometry
+- Type: command
+- Source: lead in geometry-routes worktree: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo test
+- Summary: Geometry/routes checks on feat/geometry-routes 20df78a: fmt/clippy clean; 133 lib + 6 path_geometry + 7 persistence_roundtrip + 3 routes passed; Around tip gap fixed to 14 px; QA code review pending.
+- Verifier: lead
+- Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: task6-avif
+
+- Artifact key: task6-avif-pipeline-checks
+- Slice ID: task6-avif
+- Type: command
+- Source: lead in core-data and master: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo nextest run
+- Summary: Task 6 sign-off 0 findings after F-01..F-05 closed; 231 tests on branch passed, 3.809s; batch optimized 21.763s->2.671s; merged master 91f04a0.
+- Verifier: lead + qa-task6-review
+- Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: task8-app
+
+- Artifact key: task8-app-checks
+- Slice ID: task8-app
+- Type: command
+- Source: lead in shell-ui: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo nextest run
+- Summary: Task 8 sign-off 0 findings after F-01..F-07 closed; 205 tests passed on branch, 3.911s; merged master 8daa9e4.
+- Verifier: lead + qa-app-review
+- Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: task9-canvas
+
+- Artifact key: task9-canvas-checks
+- Slice ID: task9-canvas
+- Type: command
+- Source: lead in canvas-ui: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; CARGO_PROFILE_TEST_DEBUG=0 cargo nextest run
+- Summary: Task 9 sign-off after F-01..F-07 closed incl. WorkerPool integration; 262 tests passed, 6.931s; merged master bf1aa75.
+- Verifier: lead + qa-canvas-review
+- Evidence status: evidence-finalized

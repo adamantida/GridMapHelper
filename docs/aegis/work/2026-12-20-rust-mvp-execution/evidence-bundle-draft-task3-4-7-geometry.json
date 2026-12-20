@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "artifactKey": "task3-4-7-geometry-checks",
+  "type": "command",
+  "source": "lead in geometry-routes worktree: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo test",
+  "summary": "Geometry/routes checks on feat/geometry-routes 20df78a: fmt/clippy clean; 133 lib + 6 path_geometry + 7 persistence_roundtrip + 3 routes passed; Around tip gap fixed to 14 px; QA code review pending.",
+  "verifier": "lead",
+  "sliceId": "task3-4-7-geometry",
+  "evidenceStatus": "evidence-finalized",
+  "updatedAt": "2026-12-20"
+}
