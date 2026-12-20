@@ -374,8 +374,7 @@ fn render_overview(
         };
         path_rows.push((path.id.clone(), path_label(path), route, path.kind));
     }
-    let mut location_rows: Vec<(LocationId, String, String, String, Color32, AssetId)> =
-        Vec::new();
+    let mut location_rows: Vec<(LocationId, String, String, String, Color32, AssetId)> = Vec::new();
     for location in &project.locations {
         let mut sub = count_label(location.anchors.len(), "точка", "точки", "точек");
         let description = location.description.trim();
