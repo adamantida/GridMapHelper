@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use egui::{Color32, Context, FontFamily, RawInput, Rect, Pos2, vec2};
+use egui::{Color32, Context, FontFamily, Pos2, RawInput, Rect, vec2};
 
 use super::*;
 use crate::model::{GroupColor, NoteTone, PathKind};
@@ -27,6 +27,21 @@ fn screen_input() -> RawInput {
     }
 }
 
+/// Runs one headless pass and marks its texture delta as handled: egui 0.38
+/// panics in `TexturesDelta::drop` when a `FullOutput` is dropped unrendered.
+fn run_ui_cleared<R>(
+    ctx: &Context,
+    input: RawInput,
+    mut run: impl FnMut(&mut egui::Ui) -> R,
+) -> R {
+    let mut result = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        result = Some(run(ui));
+    });
+    output.textures_delta.clear();
+    result.expect("run_ui must invoke the closure exactly once")
+}
+
 #[test]
 fn inspector_density_tokens_match_the_contract() {
     assert_eq!(INSPECTOR_WIDTH, 316.0);
@@ -45,7 +60,8 @@ fn inspector_density_tokens_match_the_contract() {
     assert_eq!(HEADING_SIZE, 21.0);
     assert_eq!(BODY_SIZE_MIN, 11.0);
     assert_eq!(BODY_SIZE_MAX, 12.0);
-    assert!(BODY_SIZE_MIN >= 11.0 && BODY_SIZE_MAX <= 12.0);
+    let (body_min, body_max) = (BODY_SIZE_MIN, BODY_SIZE_MAX);
+    assert!(body_min >= 11.0 && body_max <= 12.0);
 
     let wide = InspectorDensity::WIDE;
     assert_eq!(wide.width, 316.0);
@@ -131,7 +147,7 @@ fn dark_visuals_and_apply_use_the_atlas_palette() {
     apply(&ctx);
     let mut panel_fill = None;
     let mut text_color = None;
-    let _ = ctx.run_ui(screen_input(), |ui| {
+    run_ui_cleared(&ctx, screen_input(), |ui| {
         panel_fill = Some(ui.visuals().panel_fill);
         text_color = ui.visuals().override_text_color;
     });
@@ -192,7 +208,10 @@ fn path_colors_differ_for_each_path_kind() {
     assert_eq!(path_colors(PathKind::Trail).base, ATLAS_MASTER.trail);
     assert_eq!(path_colors(PathKind::Secret).base, ATLAS_MASTER.secret);
     assert_eq!(path_colors(PathKind::Road).bright, ATLAS_MASTER.road_bright);
-    assert_eq!(path_colors(PathKind::Secret).bright, ATLAS_MASTER.secret_bright);
+    assert_eq!(
+        path_colors(PathKind::Secret).bright,
+        ATLAS_MASTER.secret_bright
+    );
 }
 
 #[test]
@@ -213,7 +232,10 @@ fn note_tones_have_distinct_colors_and_labels() {
         assert!(!meta.label.is_empty(), "{tone:?} label must not be empty");
         assert!(!meta.kicker.is_empty(), "{tone:?} kicker must not be empty");
     }
-    assert_eq!(note_colors(NoteTone::Parchment), ATLAS_MASTER.note_parchment);
+    assert_eq!(
+        note_colors(NoteTone::Parchment),
+        ATLAS_MASTER.note_parchment
+    );
     assert_eq!(note_colors(NoteTone::Ink), ATLAS_MASTER.note_ink);
     assert_eq!(note_colors(NoteTone::Wine), ATLAS_MASTER.note_wine);
     assert_eq!(note_meta(NoteTone::Parchment).label, "Пергамент");
@@ -253,7 +275,10 @@ fn embedded_font_bytes_are_non_empty_ttf_or_otf() {
             || &tag == b"OTTO"
             || &tag == b"true"
             || &tag == b"ttcf";
-        assert!(valid, "{name} must be a TTF/OTF font, got signature {tag:?}");
+        assert!(
+            valid,
+            "{name} must be a TTF/OTF font, got signature {tag:?}"
+        );
     }
 }
 
@@ -339,7 +364,7 @@ fn installed_fonts_layout_cyrillic_in_every_embedded_face() {
     install_fonts(&ctx);
 
     let mut measured = Vec::new();
-    let _ = ctx.run_ui(screen_input(), |ui| {
+    run_ui_cleared(&ctx, screen_input(), |ui| {
         for role in [
             FontRole::Sans,
             FontRole::SansBold,
