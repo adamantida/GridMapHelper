@@ -24,14 +24,7 @@ fn anchor(id: &str, u: f32, v: f32) -> Anchor {
     }
 }
 
-fn location(
-    id: &str,
-    x: f32,
-    y: f32,
-    width: f32,
-    aspect: f32,
-    anchors: Vec<Anchor>,
-) -> Location {
+fn location(id: &str, x: f32, y: f32, width: f32, aspect: f32, anchors: Vec<Anchor>) -> Location {
     Location {
         id: LocationId::from(id),
         title: id.to_owned(),
@@ -65,12 +58,7 @@ fn path(id: &str, from: &str, to: &str, travel_hours: f32) -> Path {
     }
 }
 
-fn project(
-    title: &str,
-    locations: Vec<Location>,
-    paths: Vec<Path>,
-    notes: Vec<Note>,
-) -> Project {
+fn project(title: &str, locations: Vec<Location>, paths: Vec<Path>, notes: Vec<Note>) -> Project {
     Project {
         title: title.to_owned(),
         locations,
@@ -598,8 +586,7 @@ fn geometry_on_sixty_locations_completes_quickly_and_stays_consistent() {
             around_routes += 1;
             let source =
                 location_index_for_anchor(&project, &way.from).expect("source owner exists");
-            let target =
-                location_index_for_anchor(&project, &way.to).expect("target owner exists");
+            let target = location_index_for_anchor(&project, &way.to).expect("target owner exists");
             let obstacles: Vec<&Location> = project
                 .locations
                 .iter()
