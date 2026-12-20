@@ -429,8 +429,14 @@ fn clamp_zoom_and_wheel_factor_handle_bounds_and_non_finite_values() {
         1.0e-6,
         "zero scroll does not zoom",
     );
-    assert!(wheel_zoom_factor(100.0) < 1.0, "positive scroll zooms out");
-    assert!(wheel_zoom_factor(-100.0) > 1.0, "negative scroll zooms in");
+    assert!(
+        wheel_zoom_factor(100.0) > 1.0,
+        "positive scroll (wheel up) zooms in"
+    );
+    assert!(
+        wheel_zoom_factor(-100.0) < 1.0,
+        "negative scroll (wheel down) zooms out"
+    );
     assert_close(
         wheel_zoom_factor(f32::NAN),
         1.0,

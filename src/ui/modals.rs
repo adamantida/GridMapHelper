@@ -299,6 +299,60 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &[Toast]) {
         });
 }
 
+/// Подсказка поверх окна, пока пользователь перетаскивает файлы в приложение.
+///
+/// Рисуется слоем Tooltip без интерактивной области, поэтому не перехватывает
+/// drop и не мешает работе с окном. Возвращает `true`, пока файлы над окном.
+pub fn show_drop_overlay(ctx: &egui::Context) -> bool {
+    let hovered = ctx.input(|input| input.raw.hovered_files.len());
+    if hovered == 0 {
+        return false;
+    }
+    let p = palette();
+    let rect = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        Id::unique("gridmap_drop_overlay"),
+    ));
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(8, 12, 9, 204),
+    );
+    let panel = Rect::from_center_size(
+        rect.center(),
+        vec2((rect.width() - 96.0).clamp(360.0, 620.0), 196.0),
+    );
+    painter.rect_filled(panel, CornerRadius::same(18), p.panel_2);
+    painter.rect_stroke(
+        panel,
+        CornerRadius::same(18),
+        Stroke::new(1.5, p.accent_bright),
+        StrokeKind::Inside,
+    );
+    let title = painter.layout_no_wrap(
+        "Отпустите, чтобы добавить изображения".to_owned(),
+        FontRole::SerifBold.font_id(24.0),
+        p.text,
+    );
+    let hint = painter.layout_no_wrap(
+        "PNG, JPEG, WebP, GIF, BMP, SVG, AVIF · до 40 МБ на файл".to_owned(),
+        FontRole::Sans.font_id(12.5),
+        p.text_2,
+    );
+    let title_pos = pos2(
+        panel.center().x - title.size().x * 0.5,
+        panel.center().y - 38.0,
+    );
+    let hint_pos = pos2(
+        panel.center().x - hint.size().x * 0.5,
+        panel.center().y + 16.0,
+    );
+    painter.galley(title_pos, title, p.text);
+    painter.galley(hint_pos, hint, p.text_2);
+    true
+}
+
 /// Справочное окно «Горячие клавиши»; возвращает `true`, пока окно открыто.
 pub fn show_shortcuts_dialog(ctx: &egui::Context, open: &mut bool) -> bool {
     let _ = egui::Window::new("Горячие клавиши")

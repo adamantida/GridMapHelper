@@ -3593,10 +3593,10 @@ fn input_pan_hand_middle_space_and_wheel_zoom() {
         &mut tab,
         &mut state,
         viewport,
-        &CanvasInput::wheel(cursor, -120.0),
+        &CanvasInput::wheel(cursor, 120.0),
     );
     assert!(outcome.repaint);
-    let expected_zoom = wheel_zoom_factor(-120.0);
+    let expected_zoom = wheel_zoom_factor(120.0);
     assert_close(tab.camera.zoom, expected_zoom, 1e-5);
     assert!(tab.camera.zoom > 1.0);
     let world_after = tab.camera.screen_to_world([cursor.x, cursor.y]);
@@ -3607,7 +3607,7 @@ fn input_pan_hand_middle_space_and_wheel_zoom() {
         &mut tab,
         &mut state,
         viewport,
-        &CanvasInput::wheel(cursor, 240.0),
+        &CanvasInput::wheel(cursor, -240.0),
     );
     assert!(outcome.repaint);
     assert!(tab.camera.zoom < zoomed_in);
@@ -5005,7 +5005,7 @@ fn input_read_canvas_input_normalises_events_and_captures_keyboard_in_inline_edi
             },
             Event::MouseWheel {
                 unit: MouseWheelUnit::Point,
-                delta: vec2(0.0, -24.0),
+                delta: vec2(0.0, 24.0),
                 phase: TouchPhase::Move,
                 source: MouseWheelSource::Unknown,
                 modifiers: Modifiers::NONE,
@@ -5036,7 +5036,7 @@ fn input_read_canvas_input_normalises_events_and_captures_keyboard_in_inline_edi
             original: "Старый перевал".to_owned(),
             text: "Черновик".to_owned(),
         });
-        let captured = read_canvas_input(ui.ctx(), &tab, &CanvasState::new());
+        let captured = read_canvas_input(ui.ctx(), input_viewport(), &tab, &CanvasState::new());
         (allowed, blocked, captured)
     });
     assert_eq!(allowed.pointer, Some(pointer));
@@ -5044,8 +5044,8 @@ fn input_read_canvas_input_normalises_events_and_captures_keyboard_in_inline_edi
     assert!(allowed.primary_down);
     assert!(!allowed.primary_released);
     assert!(
-        allowed.scroll_delta_y < 0.0,
-        "wheel up must arrive as a negative delta, got {}",
+        allowed.scroll_delta_y > 0.0,
+        "wheel up must arrive as a positive delta, got {}",
         allowed.scroll_delta_y
     );
     assert_eq!(

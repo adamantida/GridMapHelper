@@ -33,9 +33,10 @@ use crate::ui::{
     CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
     InspectorState, RouteDialogState, SaveDialogAction, SaveDialogError, SaveDialogState,
     SaveError, SaveMode, TOP_BAR_HEIGHT, add_recent_folder, check_target_not_open_elsewhere,
-    save_tab_to, show_about_dialog, show_confirm_dialog, show_empty_state, show_error_dialog,
-    show_inspector_panel, show_resize_borders, show_route_calculator, show_save_dialog,
-    show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome, window_title,
+    save_tab_to, show_about_dialog, show_confirm_dialog, show_drop_overlay, show_empty_state,
+    show_error_dialog, show_inspector_panel, show_resize_borders, show_route_calculator,
+    show_save_dialog, show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome,
+    window_title,
 };
 
 pub mod actions;
@@ -875,6 +876,12 @@ impl GridMapApp {
             return;
         };
         let report = self.import_image_files(&paths);
+        self.report_import_result(ctx, report);
+    }
+
+    /// Показывает итог регистрации файлов для фонового импорта: ошибки — модальным
+    /// окном, успешную постановку в очередь — тостом.
+    fn report_import_result(&mut self, ctx: &egui::Context, report: ImportReport) {
         if report.has_errors() {
             self.error = Some(
                 ErrorDialog::new(
@@ -891,6 +898,38 @@ impl GridMapApp {
             self.push_toast(Toast::success(format!("Импорт запущен: {}", report.queued)));
         }
         ctx.request_repaint();
+    }
+
+    /// Обрабатывает файлы, перетащенные в окно (egui `dropped_files`).
+    ///
+    /// Изображения ставятся в тот же фоновый импорт, что и через «Загрузить» /
+    /// «Добавить изображение»; поддерживаются PNG, JPEG, WebP, GIF, BMP, SVG, AVIF.
+    /// Во время модального диалога или подтверждения удаления drop отклоняется,
+    /// чтобы файл не попал в атлас под модалкой.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        if paths.is_empty() {
+            return;
+        }
+        if self.any_modal_open() || self.canvas.pending_delete.is_some() {
+            self.push_toast(Toast::alert(
+                "Сначала закройте открытый диалог, затем перетащите изображения ещё раз",
+            ));
+            ctx.request_repaint();
+            return;
+        }
+        if self.tabs.active().is_none() {
+            self.new_tab();
+        }
+        let report = self.import_image_files(&paths);
+        self.report_import_result(ctx, report);
     }
 
     /// Регистрирует файлы изображений для фонового импорта в активную вкладку.
@@ -1480,6 +1519,7 @@ impl GridMapApp {
             self.request_exit(ctx);
         }
         self.poll_worker_events(ctx);
+        self.handle_dropped_files(ctx);
         self.ui.encoding = self.active_encoding();
         let now = Instant::now();
         let toasts = std::mem::take(&mut self.toasts);
@@ -1733,6 +1773,7 @@ impl eframe::App for GridMapApp {
         }
 
         show_toasts(&ctx, &self.toasts);
+        show_drop_overlay(&ctx);
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -1747,7 +1788,8 @@ pub fn run() -> eframe::Result {
             .with_title("GridMapHelper")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1100.0, 700.0])
-            .with_decorations(false),
+            .with_decorations(false)
+            .with_drag_and_drop(true),
         ..Default::default()
     };
 

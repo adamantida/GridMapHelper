@@ -148,7 +148,7 @@ pub struct CanvasInput {
     pub middle_down: bool,
     /// Двойной клик левой кнопкой в этом кадре (egui сообщает его на отпускании).
     pub primary_double_clicked: bool,
-    /// Прокрутка колеса по вертикали за кадр (положительная — вниз, к уменьшению масштаба).
+    /// Прокрутка колеса по вертикали за кадр (положительная — вверх, к увеличению масштаба).
     pub scroll_delta_y: f32,
     /// Модификаторы клика (`Shift`/`Ctrl`/`Alt`).
     pub modifiers: SelectModifiers,
@@ -558,14 +558,36 @@ impl CanvasState {
 
 /// Читает нормализованный ввод кадра из `egui::Context`.
 ///
-/// Указатель, кнопки и колесо отбрасываются, пока указатель над плавающим
-/// egui-UI (панель инструментов, контекстное меню, inline-редактор, инспектор),
-/// кроме случая активного захвата канваса. Клавиши отбрасываются, если фокус в
-/// текстовом поле/виджете (`egui_wants_keyboard_input`) или открыт inline-редактор.
+/// Указатель, кнопки и колесо отбрасываются вне прямоугольника полотна
+/// `viewport`, а также над плавающим egui-UI (панель инструментов, контекстное
+/// меню, inline-редактор, инспектор, модалки, окно калькулятора), кроме случая
+/// активного захвата канваса. Принадлежность указателя полотну определяется по
+/// его положению и слою egui: полотно живёт на фоновом слое, а плавающие
+/// элементы — на Foreground/Middle/Tooltip. `is_pointer_over_egui` для этого не
+/// подходит: внутри `App::ui` он считает фоном весь root UI и блокирует ввод.
+/// Клавиши отбрасываются, если фокус в текстовом поле/виджете
+/// (`egui_wants_keyboard_input`) или открыт inline-редактор.
 #[must_use]
-pub fn read_canvas_input(ctx: &Context, tab: &AtlasTab, state: &CanvasState) -> CanvasInput {
+pub fn read_canvas_input(
+    ctx: &Context,
+    viewport: Rect,
+    tab: &AtlasTab,
+    state: &CanvasState,
+) -> CanvasInput {
     let keyboard_captured = ctx.egui_wants_keyboard_input() || tab.inline_edit.is_some();
-    let pointer_allowed = state.capture.is_some() || !ctx.is_pointer_over_egui();
+    let pointer_pos = ctx.input(|input| {
+        input
+            .pointer
+            .latest_pos()
+            .or_else(|| input.pointer.interact_pos())
+    });
+    let over_canvas = pointer_pos.is_some_and(|position| {
+        viewport.contains(position)
+            && ctx
+                .layer_id_at(position)
+                .is_none_or(|layer| layer.order == egui::Order::Background)
+    });
+    let pointer_allowed = state.capture.is_some() || over_canvas;
     let mut input = ctx.input(|input| CanvasInput::from_input_state(input, pointer_allowed));
     input.keyboard_captured = keyboard_captured;
     if keyboard_captured {
@@ -872,7 +894,7 @@ pub fn handle_canvas_input_egui(
     if tab.inline_edit.is_some() || state.pending_delete.is_some() {
         return InputOutcome::default();
     }
-    let input = read_canvas_input(ctx, tab, state);
+    let input = read_canvas_input(ctx, viewport, tab, state);
     let menu_was_open = state.context_menu.is_some();
     if menu_was_open && !input.keyboard_captured {
         ctx.input_mut(|input| {

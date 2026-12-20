@@ -19,7 +19,7 @@ pub use inspector::{
 };
 pub use modals::{
     ConfirmChoice, EMPTY_ATLAS_HINT, EMPTY_ATLAS_TITLE, EmptyState, ErrorDialog, empty_state,
-    show_about_dialog, show_confirm_dialog, show_empty_state, show_error_dialog,
+    show_about_dialog, show_confirm_dialog, show_drop_overlay, show_empty_state, show_error_dialog,
     show_shortcuts_dialog, show_toasts,
 };
 pub use route_calculator::{
