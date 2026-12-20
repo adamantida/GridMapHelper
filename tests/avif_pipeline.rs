@@ -460,7 +460,11 @@ fn worker_pool_defaults_counts_and_idle_state() {
     assert!(!single.is_current(tab, 1));
     assert!(single.is_current(tab, 2));
     assert_eq!(single.cancel_tab(tab), 3);
-    assert_eq!(single.current_generation(other), 1, "other tabs keep generation 1");
+    assert_eq!(
+        single.current_generation(other),
+        1,
+        "other tabs keep generation 1"
+    );
     assert!(single.is_current(other, 1));
 }
 
@@ -789,7 +793,10 @@ fn enqueue_encode_asset_marks_encoding_then_ready_or_failed() {
         None,
         "an Encoding asset must not be scheduled twice"
     );
-    assert_eq!(store, snapshot, "skipped Encoding asset must not be mutated");
+    assert_eq!(
+        store, snapshot,
+        "skipped Encoding asset must not be mutated"
+    );
     let failed_token = pool
         .enqueue_encode_asset(tab, &failed_id, &mut store)
         .expect("Failed asset without AVIF must be scheduled");
@@ -1027,7 +1034,11 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
         title: "Ручные статусы".to_owned(),
         locations: vec![
             location_with_image("loc-ready", ready_id.clone(), 32.0 / 24.0),
-            location_with_image("loc-pending-avif", pending_with_avif_id.clone(), 32.0 / 24.0),
+            location_with_image(
+                "loc-pending-avif",
+                pending_with_avif_id.clone(),
+                32.0 / 24.0,
+            ),
         ],
         paths: Vec::new(),
         notes: Vec::new(),
@@ -1035,7 +1046,10 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
     };
     let dto = ProjectFile::from_domain(&project, &store, None)
         .expect("manual-status store must produce a DTO");
-    assert_eq!(dto.project.nodes[0].src.as_str(), "data:image/avif;base64,AAAA");
+    assert_eq!(
+        dto.project.nodes[0].src.as_str(),
+        "data:image/avif;base64,AAAA"
+    );
     assert_eq!(dto.project.nodes[1].src.as_str(), png_url.as_str());
 
     assert!(
@@ -1321,8 +1335,8 @@ fn pipeline_avif_output_roundtrips_through_project_file() {
 fn project_file_uses_avif_only_for_ready_assets() {
     let png_url = png_data_url(32, 24, [120, 80, 40, 255]);
     let rgba = [120, 80, 40, 255].repeat(16 * 16);
-    let avif_bytes = encode_avif(&DecodedImage::new(16, 16, rgba))
-        .expect("valid AVIF payload must encode");
+    let avif_bytes =
+        encode_avif(&DecodedImage::new(16, 16, rgba)).expect("valid AVIF payload must encode");
     let avif_url = encode_data_url("image/avif", &avif_bytes);
     let mut store = AssetStore::new();
     let ready_id = AssetId::from("asset-ready-avif");
@@ -1337,7 +1351,10 @@ fn project_file_uses_avif_only_for_ready_assets() {
         (&encoding_id, AssetStatus::Encoding, Some(avif_url.as_str())),
         (&ready_original_id, AssetStatus::Ready, None),
     ] {
-        store.insert((*id).clone(), manual_asset(id.as_str(), status, avif, &png_url));
+        store.insert(
+            (*id).clone(),
+            manual_asset(id.as_str(), status, avif, &png_url),
+        );
     }
     let aspect = 32.0 / 24.0;
     let project = Project {
@@ -1364,7 +1381,11 @@ fn project_file_uses_avif_only_for_ready_assets() {
         .expect("mixed-status store must produce a DTO");
     assert_eq!(dto.project.nodes.len(), expected.len());
     for (index, expected_src) in expected.iter().enumerate() {
-        assert_eq!(dto.project.nodes[index].src.as_str(), *expected_src, "DTO node {index}");
+        assert_eq!(
+            dto.project.nodes[index].src.as_str(),
+            *expected_src,
+            "DTO node {index}"
+        );
     }
 
     let dir = tempdir().expect("temp dir must be created");
@@ -1375,14 +1396,21 @@ fn project_file_uses_avif_only_for_ready_assets() {
     let saved: ProjectFile = serde_json::from_str(&raw).expect("saved mixed JSON must parse");
     assert_eq!(saved.project.nodes.len(), expected.len());
     for (index, expected_src) in expected.iter().enumerate() {
-        assert_eq!(saved.project.nodes[index].src.as_str(), *expected_src, "saved node {index}");
+        assert_eq!(
+            saved.project.nodes[index].src.as_str(),
+            *expected_src,
+            "saved node {index}"
+        );
     }
 
     let loaded = read_project_file(&path).expect("mixed-status project must reload");
     assert_eq!(loaded.assets.len(), 2);
     let loaded_ready = &loaded.assets[&loaded.project.locations[0].image];
     assert_eq!(loaded_ready.status, AssetStatus::Ready);
-    assert_eq!(loaded_ready.avif_data_url.as_deref(), Some(avif_url.as_str()));
+    assert_eq!(
+        loaded_ready.avif_data_url.as_deref(),
+        Some(avif_url.as_str())
+    );
     for location in &loaded.project.locations[1..] {
         let asset = &loaded.assets[&location.image];
         assert_eq!(asset.status, AssetStatus::Pending);
@@ -1693,9 +1721,9 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
     let new_tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(new_tokens.len(), 3);
     assert!(
-        new_tokens
-            .iter()
-            .all(|token| token.tab_id == tab && token.generation == 2 && token.job_id > old_max_job)
+        new_tokens.iter().all(|token| token.tab_id == tab
+            && token.generation == 2
+            && token.job_id > old_max_job)
     );
     let new_events = collect_events(&pool);
     assert_eq!(result_count(&new_events), 3);
