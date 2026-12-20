@@ -52,3 +52,32 @@ macro_rules! define_id {
 }
 
 define_id!(LocationId, AnchorId, PathId, NoteId, GroupId, AssetId);
+
+/// Идентификатор открытой вкладки атласа (в `.gridmap` не сохраняется).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TabId(pub u64);
+
+impl TabId {
+    /// Создаёт идентификатор вкладки из числа.
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Возвращает числовое значение идентификатора.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TabId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<u64> for TabId {
+    fn from(raw: u64) -> Self {
+        Self(raw)
+    }
+}

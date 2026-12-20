@@ -7,6 +7,7 @@ use image::{AnimationDecoder, ImageFormat};
 use thiserror::Error;
 
 use crate::assets::DecodedImage;
+use crate::assets::avif::{self, AvifError};
 use crate::model::limits::MAX_IMAGE_BYTES;
 
 /// Минимальная ширина растра при импорте SVG.
@@ -56,7 +57,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
         return decode_svg(bytes);
     }
     if is_avif_bytes(bytes) {
-        return decode_avif(bytes);
+        return avif::decode_avif(bytes).map_err(map_avif_error);
     }
 
     let format = image::guess_format(bytes).map_err(|_| {
@@ -68,7 +69,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
             Ok(decoded_from_dynamic(image))
         }
         ImageFormat::Gif => decode_gif_first_frame(bytes),
-        ImageFormat::Avif => decode_avif(bytes),
+        ImageFormat::Avif => avif::decode_avif(bytes).map_err(map_avif_error),
         other => Err(DecodeError::UnsupportedFormat(format!("{other:?}"))),
     }
 }
@@ -114,9 +115,21 @@ fn decoded_from_dynamic(image: image::DynamicImage) -> DecodedImage {
     DecodedImage::new(width, height, rgba.into_raw())
 }
 
-fn decode_avif(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
-    let image = av1oxide_image::decode_avif_bytes(bytes)?;
-    Ok(decoded_from_dynamic(image))
+fn map_avif_error(error: AvifError) -> DecodeError {
+    match error {
+        AvifError::Empty => DecodeError::Empty,
+        AvifError::Decode(message) => avif_image_error(message),
+        other => avif_image_error(other.to_string()),
+    }
+}
+
+fn avif_image_error(message: String) -> DecodeError {
+    DecodeError::Image(image::ImageError::Decoding(
+        image::error::DecodingError::new(
+            image::error::ImageFormatHint::Exact(image::ImageFormat::Avif),
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message),
+        ),
+    ))
 }
 
 fn decode_gif_first_frame(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
