@@ -2,37 +2,10 @@
 //! подтверждения, тосты и подсветка маршрута.
 
 use std::collections::HashSet;
-use std::fmt;
 
 use crate::model::{AnchorId, GroupId, LocationId, NoteId, PathId, Project};
 
-/// Идентификатор открытой вкладки атласа.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TabId(pub u64);
-
-impl TabId {
-    /// Создаёт идентификатор вкладки из числа.
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-
-    /// Возвращает числовое значение идентификатора.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl fmt::Display for TabId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl From<u64> for TabId {
-    fn from(raw: u64) -> Self {
-        Self(raw)
-    }
-}
+pub use crate::model::TabId;
 
 /// Активный инструмент полотна.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
