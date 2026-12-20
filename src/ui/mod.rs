@@ -2,12 +2,16 @@
 //!
 //! Task 12: компактный инспектор ([`inspector`]), калькулятор маршрутов
 //! ([`route_calculator`]) и модалки/тосты/пустой экран ([`modals`]).
-//! Task 11 добавляет сюда `window_chrome`, `top_bar` и `save_dialog`.
+//! Task 11: шапка окна ([`window_chrome`]), тулбар атласа ([`top_bar`]) и
+//! модальное окно сохранения ([`save_dialog`]).
 
 pub mod inspector;
 pub mod modals;
 pub mod route_calculator;
+pub mod save_dialog;
+pub mod top_bar;
 pub(crate) mod widgets;
+pub mod window_chrome;
 
 pub use inspector::{
     InspectorDeleteRequest, InspectorResponse, InspectorState, LEDGER_PAIRS, LedgerStat,
@@ -21,6 +25,18 @@ pub use modals::{
 pub use route_calculator::{
     RouteDialogState, RouteTab, RoutesEmptyState, format_hours, format_hours_days,
     format_hours_value, format_matrix_value, routes_empty_state, show_route_calculator,
+};
+pub use save_dialog::{
+    DEFAULT_FILE_SLUG, GRIDMAP_EXTENSION, GRIDMAP_SUFFIX, MAX_RECENT_FOLDERS, MAX_SAVE_NAME_CHARS,
+    SLUG_MAX_CHARS, SaveDialogAction, SaveDialogError, SaveDialogState, SaveError, SaveMode,
+    SaveNameError, SavePathError, SaveTarget, add_recent_folder, default_save_mode,
+    encoding_in_progress, file_slug, mode_available, needs_overwrite, plan_save, save_path_preview,
+    save_tab_to, shorten_path, show_save_dialog, validate_save_folder, validate_save_name,
+};
+pub use top_bar::{TOP_BAR_HEIGHT, save_state_label, show_top_bar, status_kind, status_text};
+pub use window_chrome::{
+    CHROME_HEIGHT, ChromeAction, GITHUB_URL, github_available, projects_dir, show_resize_borders,
+    window_chrome, window_title,
 };
 
 /// Русская форма множественного числа для числа `n`.
