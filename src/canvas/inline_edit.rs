@@ -355,7 +355,29 @@ pub fn inline_text_rect(
                 .locations
                 .iter()
                 .find(|location| &location.id == location_id)?;
-            Some(view.rect(location_title_world_rect(location)).expand(pad))
+            // Высота строки берётся из фактической раскладки шрифта (как в
+            // `render.rs`: `title.size().y`), поэтому редактор совпадает с
+            // нарисованным заголовком с точностью до пикселя.
+            let base = location_title_world_rect(location);
+            let title_text = if location.title.is_empty() {
+                "Название локации…"
+            } else {
+                location.title.as_str()
+            };
+            let wrap_width = (location.width - PLAQUE_TEXT_SIDE_INSET).max(24.0);
+            let title_height = text::measure_text(
+                ctx,
+                title_text,
+                TextRole::LocationTitle.style(),
+                zoom,
+                TextWrap::clamped(wrap_width, 1),
+            )
+            .y;
+            let rect = Rect::from_min_size(
+                view.pos([base.x, base.y]),
+                vec2(base.width * zoom, title_height),
+            );
+            Some(rect.expand(pad))
         }
         InlineTarget::NoteTitle(note_id) => {
             let note = project.notes.iter().find(|note| &note.id == note_id)?;
