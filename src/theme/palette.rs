@@ -108,6 +108,9 @@ pub struct Palette {
     pub dot_grid: Color32,
     /// Внутренняя виньетка по краям полотна.
     pub vignette: Color32,
+    /// Декоративный компас-водяной знак в правом верхнем углу полотна
+    /// (цвет #f0d8a8 с прозрачностью ~.055).
+    pub compass_watermark: Color32,
     /// Фон поля ввода.
     pub input_bg: Color32,
     /// Фон поля ввода в фокусе.
@@ -330,10 +333,6 @@ pub struct Palette {
     pub secret_bright: Color32,
     /// Тёмная обводка линии пути.
     pub path_casing: Color32,
-    /// Свечение выбранного/подсвеченного пути (альфа ~20%).
-    pub path_glow: Color32,
-    /// Свечение пути в составе выбранного маршрута.
-    pub route_glow: Color32,
     /// Тёмная обводка черновика пути.
     pub path_draft_casing: Color32,
     /// Ядро черновика пути.
@@ -401,10 +400,6 @@ pub struct Palette {
     pub marquee_border: Color32,
     /// Заливка прямоугольника выделения.
     pub marquee_fill: Color32,
-    /// Рамка hover-подсветки блока.
-    pub hover_border: Color32,
-    /// Свечение/тень hover-подсветки.
-    pub hover_glow: Color32,
     /// Тёмное кольцо выделения между блоком и латунной обводкой (#101510).
     pub selection_ring_dark: Color32,
     /// Мягкое свечение выделенного блока.
@@ -461,6 +456,7 @@ pub const ATLAS_MASTER: Palette = Palette {
     viewport_glow_mint: rgba(123, 200, 180, 11),
     dot_grid: rgba(236, 224, 199, 41),
     vignette: rgba(0, 0, 0, 87),
+    compass_watermark: rgba(240, 216, 168, 14),
     input_bg: Color32::from_rgb(0x0f, 0x14, 0x10),
     input_bg_focus: Color32::from_rgb(0x0d, 0x12, 0x0e),
     input_bg_readonly: rgba(255, 255, 255, 5),
@@ -578,8 +574,6 @@ pub const ATLAS_MASTER: Palette = Palette {
     secret: Color32::from_rgb(0x7b, 0xc8, 0xb4),
     secret_bright: Color32::from_rgb(0xc3, 0xf5, 0xe8),
     path_casing: rgba(8, 11, 9, 230),
-    path_glow: rgba(234, 178, 92, 51),
-    route_glow: rgba(255, 212, 141, 92),
     path_draft_casing: rgba(8, 11, 9, 194),
     path_draft_core: Color32::from_rgb(0xff, 0xd4, 0x8d),
     path_draft_tip: Color32::from_rgb(0xff, 0xd4, 0x8d),
@@ -652,8 +646,6 @@ pub const ATLAS_MASTER: Palette = Palette {
     multi_select_fill: rgba(234, 178, 92, 24),
     marquee_border: Color32::from_rgb(0xff, 0xd4, 0x8d),
     marquee_fill: rgba(234, 178, 92, 30),
-    hover_border: rgba(255, 224, 168, 153),
-    hover_glow: rgba(234, 178, 92, 36),
     selection_ring_dark: Color32::from_rgb(0x10, 0x15, 0x10),
     selection_glow: rgba(234, 178, 92, 51),
 
@@ -711,11 +703,6 @@ pub const fn group_base(color: GroupColor) -> Color32 {
         GroupColor::Violet => ATLAS_MASTER.group_violet,
         GroupColor::Slate => ATLAS_MASTER.group_slate,
     }
-}
-
-/// Псевдоним [`group_base`] для UI-кода, которому нужен цвет группы.
-pub const fn group_color(color: GroupColor) -> Color32 {
-    group_base(color)
 }
 
 /// Яркий вариант цвета группы (текст, акценты).

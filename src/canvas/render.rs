@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use egui::epaint::Vertex;
 use egui::{
     Color32, Context, Galley, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle,
     Vec2, pos2, vec2,
@@ -317,18 +318,25 @@ pub fn render_canvas(
     info.paint_order = order.clone();
 
     // Декодирование полноразмерных текстур — только для локаций, пересекающих
-    // видимую область мира с запасом.
+    // видимую область мира с запасом. Сначала отмечаем видимость всех таких
+    // локаций, затем запрашиваем декодирование: так политика бюджета видит
+    // полный видимый набор текущего кадра.
     let visible_world = visible_world_rect(&view, viewport).inflate(VISIBILITY_MARGIN_WORLD);
     for location in &state.project.locations {
         if world_rects_intersect(location_frame_rect(location), visible_world) {
-            if let Some(asset) = state.assets.get(&location.image) {
-                textures.request(state.tab_id, &location.image, asset);
-            }
             textures.mark_visible(state.tab_id, &location.image);
         }
     }
+    for location in &state.project.locations {
+        if world_rects_intersect(location_frame_rect(location), visible_world)
+            && let Some(asset) = state.assets.get(&location.image)
+        {
+            textures.request(state.tab_id, &location.image, asset);
+        }
+    }
     // Готовые результаты декодирования загружаются в главном потоке после
-    // отметки видимости: старые видимые текстуры защищены от вытеснения.
+    // отметки видимости: старые видимые текстуры защищены от вытеснения, а
+    // `poll` сам запрашивает перерисовку, пока остаются ожидания декодирования.
     textures.poll(ctx);
 
     let route_active = state.route_highlight.is_some_and(|set| !set.is_empty());
@@ -347,6 +355,8 @@ pub fn render_canvas(
                     "Изображение не найдено"
                 } else if textures.failure(state.tab_id, &location.image).is_some() {
                     "Изображение недоступно"
+                } else if textures.is_budget_deferred(state.tab_id, &location.image) {
+                    "Недостаточно памяти для показа"
                 } else {
                     "Загрузка изображения…"
                 };
@@ -411,7 +421,18 @@ pub fn render_canvas(
         }
     }
 
-    // Верхний оверлей: рамки групп/мультивыделения, черновик, маркеры и ручки.
+    // Верхний оверлей: сначала кольца выбранных блоков и свечение выбранных /
+    // подсвеченных путей (поверх всех объектов z-порядка), затем рамки групп и
+    // мультивыделения, marquee, черновик, waypoint-маркеры, якоря и ручки.
+    draw_selected_block_rings(&painter, ctx, view, state.project, state.overlay);
+    draw_selected_path_glows(
+        &painter,
+        view,
+        state.project,
+        state.overlay,
+        state.route_highlight,
+        &geometries,
+    );
     draw_group_frames(
         &painter,
         ctx,
@@ -690,6 +711,54 @@ fn rounded_rect_gradient(
     });
 }
 
+/// Число сегментов на один скруглённый угол при построении mesh.
+const ROUNDED_RECT_SEGMENTS: usize = 5;
+
+/// Точки периметра скруглённого прямоугольника по часовой стрелке.
+///
+/// При `radius == 0` точки угловых дуг вырождаются в сам угол, поэтому длина
+/// вектора всегда равна `4 * (segments_per_corner + 1)` — это позволяет
+/// соединять периметры двух скруглённых прямоугольников (например, для
+/// внутренней тени) треугольной полосой.
+fn rounded_rect_perimeter(rect: Rect, radius: f32, segments_per_corner: usize) -> Vec<Pos2> {
+    let radius = radius
+        .max(0.0)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+    let quarter = std::f32::consts::FRAC_PI_2;
+    let corners = [
+        (
+            pos2(rect.right() - radius, rect.top() + radius),
+            -quarter,
+            0.0,
+        ),
+        (
+            pos2(rect.right() - radius, rect.bottom() - radius),
+            0.0,
+            quarter,
+        ),
+        (
+            pos2(rect.left() + radius, rect.bottom() - radius),
+            quarter,
+            2.0 * quarter,
+        ),
+        (
+            pos2(rect.left() + radius, rect.top() + radius),
+            2.0 * quarter,
+            3.0 * quarter,
+        ),
+    ];
+    let mut perimeter = Vec::with_capacity((segments_per_corner + 1) * 4);
+    for (center, start, end) in corners {
+        for step in 0..=segments_per_corner {
+            let t = step as f32 / segments_per_corner as f32;
+            let angle = start + (end - start) * t;
+            perimeter.push(center + vec2(angle.cos(), angle.sin()) * radius);
+        }
+    }
+    perimeter
+}
+
 /// Заливает скруглённый прямоугольник цветом, вычисляемым для каждой вершины.
 fn rounded_rect_colored(
     painter: &Painter,
@@ -706,61 +775,92 @@ fn rounded_rect_colored(
     {
         return;
     }
-    let radius = radius
-        .max(0.0)
-        .min(rect.width() * 0.5)
-        .min(rect.height() * 0.5);
     let mut mesh = Mesh::default();
     mesh.colored_vertex(rect.center(), color_at(rect.center()));
-
-    let mut perimeter: Vec<Pos2> = Vec::new();
-    if radius <= 0.25 {
-        perimeter.extend([
-            rect.left_top(),
-            rect.right_top(),
-            rect.right_bottom(),
-            rect.left_bottom(),
-        ]);
-    } else {
-        const SEGMENTS: usize = 5;
-        let quarter = std::f32::consts::FRAC_PI_2;
-        let corners = [
-            (
-                pos2(rect.right() - radius, rect.top() + radius),
-                -quarter,
-                0.0,
-            ),
-            (
-                pos2(rect.right() - radius, rect.bottom() - radius),
-                0.0,
-                quarter,
-            ),
-            (
-                pos2(rect.left() + radius, rect.bottom() - radius),
-                quarter,
-                2.0 * quarter,
-            ),
-            (
-                pos2(rect.left() + radius, rect.top() + radius),
-                2.0 * quarter,
-                3.0 * quarter,
-            ),
-        ];
-        for (center, start, end) in corners {
-            for step in 0..=SEGMENTS {
-                let t = step as f32 / SEGMENTS as f32;
-                let angle = start + (end - start) * t;
-                perimeter.push(center + vec2(angle.cos(), angle.sin()) * radius);
-            }
-        }
-    }
-    for point in perimeter {
+    for point in rounded_rect_perimeter(rect, radius, ROUNDED_RECT_SEGMENTS) {
         mesh.colored_vertex(point, color_at(point));
     }
     let count = mesh.vertices.len() as u32;
     for index in 1..count {
         let next = if index + 1 < count { index + 1 } else { 1 };
         mesh.add_triangle(0, index, next);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Рисует текстуру в скруглённом прямоугольнике: треугольная fan-сетка с UV,
+/// повторяющая форму `border-radius` изображения локации из макета.
+fn draw_rounded_image(painter: &Painter, texture: &TextureHandle, rect: Rect, radius: f32) {
+    if !(rect.width().is_finite()
+        && rect.height().is_finite()
+        && rect.width() > 0.0
+        && rect.height() > 0.0)
+    {
+        return;
+    }
+    let uv_at = |pos: Pos2| -> Pos2 {
+        pos2(
+            (pos.x - rect.left()) / rect.width(),
+            (pos.y - rect.top()) / rect.height(),
+        )
+    };
+    let mut mesh = Mesh::with_texture(texture.id());
+    let center = rect.center();
+    mesh.vertices.push(Vertex {
+        pos: center,
+        uv: uv_at(center),
+        color: Color32::WHITE,
+    });
+    for point in rounded_rect_perimeter(rect, radius, ROUNDED_RECT_SEGMENTS) {
+        mesh.vertices.push(Vertex {
+            pos: point,
+            uv: uv_at(point),
+            color: Color32::WHITE,
+        });
+    }
+    let count = mesh.vertices.len() as u32;
+    for index in 1..count {
+        let next = if index + 1 < count { index + 1 } else { 1 };
+        mesh.add_triangle(0, index, next);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Внутренняя тень изображения локации (`.frame-glow`: `inset 0 0 26px`):
+/// кольцо между внешним периметром и периметром, сжатым на глубину тени,
+/// с цветом `frame_glow_shadow` снаружи и прозрачностью к центру.
+fn draw_inner_glow_shadow(painter: &Painter, rect: Rect, radius: f32, zoom: f32) {
+    let p = &ATLAS_MASTER;
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let depth = (26.0 * zoom)
+        .min(rect.width() * 0.45)
+        .min(rect.height() * 0.45);
+    if depth <= 0.0 {
+        return;
+    }
+    let outer = rounded_rect_perimeter(rect, radius, ROUNDED_RECT_SEGMENTS);
+    let inner = rounded_rect_perimeter(
+        rect.shrink(depth),
+        (radius - depth).max(0.0),
+        ROUNDED_RECT_SEGMENTS,
+    );
+    if outer.len() != inner.len() {
+        return;
+    }
+    let mut mesh = Mesh::default();
+    for point in &outer {
+        mesh.colored_vertex(*point, p.frame_glow_shadow);
+    }
+    for point in &inner {
+        mesh.colored_vertex(*point, Color32::TRANSPARENT);
+    }
+    let count = outer.len() as u32;
+    for index in 0..count {
+        let next = (index + 1) % count;
+        mesh.add_triangle(index, next, count + next);
+        mesh.add_triangle(index, count + next, count + index);
     }
     painter.add(Shape::mesh(mesh));
 }
@@ -832,18 +932,33 @@ fn radial_glow(
     painter.add(Shape::mesh(mesh));
 }
 
+/// Кольцо выбранного блока для верхнего оверлея.
+///
+/// Рисуется только снаружи прямоугольника объекта (обводки Inside у
+/// расширенных контуров), поэтому не перекрывает содержимое блока и остаётся
+/// видимым поверх объектов с большим `z_index`.
 fn draw_selection_ring(painter: &Painter, rect: Rect, radius: f32, zoom: f32) {
     let p = &ATLAS_MASTER;
-    painter.rect_filled(
+    // Мягкое свечение снаружи: 4..10 px от края блока.
+    painter.rect_stroke(
         rect.expand(10.0 * zoom),
         radius + 10.0 * zoom,
-        p.selection_glow,
+        Stroke::new(6.0 * zoom, p.selection_glow),
+        StrokeKind::Inside,
     );
-    painter.rect_filled(rect.expand(4.0 * zoom), radius + 4.0 * zoom, p.accent);
-    painter.rect_filled(
+    // Латунное кольцо: 2..4 px снаружи.
+    painter.rect_stroke(
+        rect.expand(4.0 * zoom),
+        radius + 4.0 * zoom,
+        Stroke::new(2.0 * zoom, p.accent),
+        StrokeKind::Inside,
+    );
+    // Тёмное кольцо: 0..2 px снаружи.
+    painter.rect_stroke(
         rect.expand(2.0 * zoom),
         radius + 2.0 * zoom,
-        p.selection_ring_dark,
+        Stroke::new(2.0 * zoom, p.selection_ring_dark),
+        StrokeKind::Inside,
     );
 }
 
@@ -895,6 +1010,7 @@ fn draw_background(painter: &Painter, viewport: Rect, view: ViewTransform) {
         40,
     );
     draw_dot_grid(painter, viewport, view);
+    draw_compass_watermark(painter, viewport);
     draw_vignette(painter, viewport, 120.0, p.vignette);
     painter.line_segment(
         [
@@ -945,6 +1061,106 @@ fn draw_dot_grid(painter: &Painter, viewport: Rect, view: ViewTransform) {
         y += spacing;
     }
     painter.extend(shapes);
+}
+
+/// Декоративный компас-водяной знак в правом верхнем углу полотна
+/// (`.compass-watermark`: 320×320 px, отступы 36/24 px, прозрачность ~.055).
+fn draw_compass_watermark(painter: &Painter, viewport: Rect) {
+    let p = &ATLAS_MASTER;
+    let color = p.compass_watermark;
+    const SIZE: f32 = 320.0;
+    const VIEWBOX: f32 = 200.0;
+    const RIGHT_INSET: f32 = 36.0;
+    const TOP_INSET: f32 = 24.0;
+    let origin = pos2(
+        viewport.right() - RIGHT_INSET - SIZE,
+        viewport.top() + TOP_INSET,
+    );
+    let scale = SIZE / VIEWBOX;
+    let center = origin + vec2(100.0 * scale, 100.0 * scale);
+    let point = |x: f32, y: f32| origin + vec2(x * scale, y * scale);
+
+    // Окружности: внешняя, пунктирная средняя и внутренняя.
+    painter.circle_stroke(center, 86.0 * scale, Stroke::new(1.2 * scale, color));
+    let mut dashed_circle = Vec::with_capacity(65);
+    for step in 0..=64 {
+        let angle = std::f32::consts::TAU * step as f32 / 64.0;
+        dashed_circle.push(center + vec2(angle.cos(), angle.sin()) * (68.0 * scale));
+    }
+    painter.extend(Shape::dashed_line(
+        &dashed_circle,
+        Stroke::new(0.8 * scale, color),
+        3.0 * scale,
+        7.0 * scale,
+    ));
+    painter.circle_stroke(center, 48.0 * scale, Stroke::new(0.8 * scale, color));
+
+    // Большая четырёхлучевая звезда: заливка с fill-opacity .25 и обводка.
+    let fill_color = color.gamma_multiply(0.25);
+    let main_star: [[[f32; 2]; 4]; 4] = [
+        [[100.0, 8.0], [114.0, 86.0], [100.0, 100.0], [86.0, 86.0]],
+        [
+            [100.0, 192.0],
+            [114.0, 114.0],
+            [100.0, 100.0],
+            [86.0, 114.0],
+        ],
+        [[8.0, 100.0], [86.0, 86.0], [100.0, 100.0], [86.0, 114.0]],
+        [
+            [192.0, 100.0],
+            [114.0, 86.0],
+            [100.0, 100.0],
+            [114.0, 114.0],
+        ],
+    ];
+    for star in main_star {
+        let points: Vec<Pos2> = star.iter().map(|&[x, y]| point(x, y)).collect();
+        painter.add(Shape::convex_polygon(
+            points,
+            fill_color,
+            Stroke::new(1.5 * scale, color),
+        ));
+    }
+
+    // Малая четырёхлучевая звезда (сплошная заливка).
+    let inner_star: [[[f32; 2]; 4]; 4] = [
+        [[100.0, 34.0], [108.0, 92.0], [100.0, 100.0], [92.0, 92.0]],
+        [
+            [100.0, 166.0],
+            [108.0, 108.0],
+            [100.0, 100.0],
+            [92.0, 108.0],
+        ],
+        [[34.0, 100.0], [92.0, 92.0], [100.0, 100.0], [92.0, 108.0]],
+        [
+            [166.0, 100.0],
+            [108.0, 92.0],
+            [100.0, 100.0],
+            [108.0, 108.0],
+        ],
+    ];
+    for star in inner_star {
+        let points: Vec<Pos2> = star.iter().map(|&[x, y]| point(x, y)).collect();
+        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+    }
+
+    // Восьмиконечная роза ветров (контур) и центральная точка.
+    let rose = [
+        [100.0, 20.0],
+        [127.0, 73.0],
+        [180.0, 100.0],
+        [127.0, 127.0],
+        [100.0, 180.0],
+        [73.0, 127.0],
+        [20.0, 100.0],
+        [73.0, 73.0],
+    ];
+    let rose_points: Vec<Pos2> = rose.iter().map(|&[x, y]| point(x, y)).collect();
+    painter.add(Shape::closed_line(
+        rose_points,
+        Stroke::new(1.0 * scale, color),
+    ));
+    painter.circle_filled(center, 5.0 * scale, color);
 }
 
 fn draw_vignette(painter: &Painter, viewport: Rect, depth: f32, color: Color32) {
@@ -1131,9 +1347,6 @@ fn draw_location(
         0.36,
         2,
     );
-    if visual.selected {
-        draw_selection_ring(painter, frame, frame_radius, zoom);
-    }
 
     // Латунная рамка: диагональный градиент 140° и внутренние канты.
     let s = &p.frame_stops;
@@ -1172,21 +1385,18 @@ fn draw_location(
     // Изображение или заглушка с названием.
     painter.rect_filled(image, media_radius, p.frame_media_bg);
     if let Some(texture) = texture {
-        painter.image(
-            texture.id(),
-            image,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-        painter.rect_stroke(
-            image,
-            media_radius,
-            Stroke::new(1.0 * zoom, p.frame_glow_inner),
-            StrokeKind::Inside,
-        );
+        draw_rounded_image(painter, texture, image, media_radius);
     } else {
         draw_location_placeholder(painter, image, location, zoom, placeholder_caption);
     }
+    // `.frame-glow`: внутренняя тень по краям изображения и тонкий светлый кант.
+    draw_inner_glow_shadow(painter, image, media_radius, zoom);
+    painter.rect_stroke(
+        image,
+        media_radius,
+        Stroke::new(1.0 * zoom, p.frame_glow_inner),
+        StrokeKind::Inside,
+    );
     painter.rect_stroke(
         image,
         media_radius,
@@ -1439,9 +1649,6 @@ fn draw_note(
         if visual.hovered { 0.5 } else { 0.44 },
         4,
     );
-    if visual.selected {
-        draw_selection_ring(painter, rect, radius, zoom);
-    }
 
     // Градиент 155° + тёплый блик в правом верхнем углу.
     let [glow_r, glow_g, glow_b, glow_a] = colors.glow.to_srgba_unmultiplied();
@@ -1716,14 +1923,6 @@ fn draw_path(
     let world_points = geometry.flatten(0.35);
     let screen_points: Vec<Pos2> = world_points.iter().map(|&point| view.pos(point)).collect();
     if screen_points.len() >= 2 {
-        if active && !visual.dimmed {
-            let glow_color = if visual.highlighted {
-                with_alpha(colors.bright, 92)
-            } else {
-                with_alpha(colors.base, 51)
-            };
-            painter.line(screen_points.clone(), Stroke::new(15.0 * zoom, glow_color));
-        }
         let (casing_width, core_width): (f32, f32) = match path.kind {
             PathKind::Road => (7.6, 3.1),
             PathKind::Trail => (6.4, 2.3),
@@ -2229,6 +2428,70 @@ fn draw_resize_handle(painter: &Painter, center: Pos2, zoom: f32, hovered: bool)
     let bottom_left = center + vec2(-reach, reach);
     painter.line_segment([bottom_left, bottom_left + vec2(tip, 0.0)], stroke);
     painter.line_segment([bottom_left, bottom_left + vec2(0.0, -tip)], stroke);
+}
+
+/// Кольца выбранных локаций и заметок для верхнего оверлея: рисуются после
+/// цикла по `zIndex`, поэтому не перекрываются объектами с большим слоем.
+fn draw_selected_block_rings(
+    painter: &Painter,
+    ctx: &Context,
+    view: ViewTransform,
+    project: &Project,
+    overlay: &CanvasOverlay,
+) {
+    let zoom = view.zoom();
+    for location in &project.locations {
+        if overlay.selected_locations.contains(&location.id) {
+            let frame = view.rect(location_frame_rect(location));
+            draw_selection_ring(painter, frame, FRAME_RADIUS * zoom, zoom);
+        }
+    }
+    for note in &project.notes {
+        if overlay.selected_notes.contains(&note.id) {
+            let rect = note_card_screen_rect(ctx, view, note);
+            draw_selection_ring(painter, rect, NOTE_RADIUS * zoom, zoom);
+        }
+    }
+}
+
+/// Свечение выбранного пути и путей подсвеченного маршрута для верхнего
+/// оверлея. Цвет свечения вычисляется по виду пути (`path_colors(kind)`):
+/// яркий тон для маршрута и основной тон для одиночного выбора; приглушённые
+/// пути маршрута свечения не получают.
+fn draw_selected_path_glows(
+    painter: &Painter,
+    view: ViewTransform,
+    project: &Project,
+    overlay: &CanvasOverlay,
+    route_highlight: Option<&HashSet<PathId>>,
+    geometries: &HashMap<PathId, PathGeometry>,
+) {
+    let zoom = view.zoom();
+    let route_active = route_highlight.is_some_and(|set| !set.is_empty());
+    for path in &project.paths {
+        let highlighted = route_highlight.is_some_and(|set| set.contains(&path.id));
+        let selected = overlay.selected_path.as_ref() == Some(&path.id);
+        let active = selected || highlighted;
+        let dimmed = route_active && !highlighted;
+        if !active || dimmed {
+            continue;
+        }
+        let Some(geometry) = geometries.get(&path.id) else {
+            continue;
+        };
+        let world_points = geometry.flatten(0.35);
+        let screen_points: Vec<Pos2> = world_points.iter().map(|&point| view.pos(point)).collect();
+        if screen_points.len() < 2 {
+            continue;
+        }
+        let colors = palette::path_colors(path.kind);
+        let glow_color = if highlighted {
+            with_alpha(colors.bright, 92)
+        } else {
+            with_alpha(colors.base, 51)
+        };
+        painter.line(screen_points, Stroke::new(15.0 * zoom, glow_color));
+    }
 }
 
 // ----------------------------------------------------------------------

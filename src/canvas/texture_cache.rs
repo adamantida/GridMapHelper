@@ -9,10 +9,18 @@
 //! Кэш хранит только `TextureHandle` и оценку размера, а не декодированные
 //! RGBA-буферы: после загрузки в GPU буфер освобождается. Вытесненные и
 //! удалённые текстуры освобождают ресурс `egui` через `Drop` у `TextureHandle`.
+//!
+//! Пока есть ожидающие декодирования, [`TextureCache::poll`] просит `egui`
+//! перерисовать кадр через [`TEXTURE_POLL_INTERVAL`], чтобы заглушка сменилась
+//! готовой текстурой без участия пользователя. Когда ожиданий нет, перерисовка
+//! не запрашивается. Текстуры, вытесненные из-за нехватки бюджета, временно не
+//! перезапрашиваются (см. [`TextureCache::is_budget_deferred`]), чтобы видимый
+//! набор больше бюджета не запускал бесконечный цикл decode → upload → evict.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::Duration;
 
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 
@@ -26,6 +34,11 @@ pub const TEXTURE_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// Запас видимой области мира (px), в пределах которого локации считаются
 /// видимыми и декодируются заранее.
 pub const VISIBILITY_MARGIN_WORLD: f32 = 300.0;
+
+/// Интервал, через который `egui` просят перерисовать кадр, пока есть
+/// ожидающие декодирования текстуры. После завершения всех задач перерисовка
+/// больше не запрашивается.
+pub const TEXTURE_POLL_INTERVAL: Duration = Duration::from_millis(30);
 
 /// Ключ текстуры: вкладка + ассет.
 pub type TextureKey = (TabId, AssetId);
@@ -64,12 +77,15 @@ struct DecodeOutcome {
 pub struct TextureCache {
     budget_bytes: usize,
     entries: HashMap<TextureKey, CacheEntry>,
-    /// Ключи, для которых декодирование запущено и ещё не загружено в `egui`.
-    pending: HashSet<TextureKey>,
+    /// Ожидающие декодирования: ключ → оценка размера текстуры в байтах.
+    pending: HashMap<TextureKey, usize>,
     /// Ошибки декодирования: чтобы не перезапускать декодирование каждый кадр.
     failed: HashMap<TextureKey, String>,
     /// Ключи, отмеченные видимыми в текущем кадре (включая ещё не загруженные).
     visible_keys: HashSet<TextureKey>,
+    /// Ключи, вытесненные из-за давления бюджета: не перезапрашиваются, пока
+    /// видимый набор (кэш + ожидания + оценка ключа) не помещается в бюджет.
+    budget_evicted: HashSet<TextureKey>,
     tick: u64,
     frame: u64,
     job_tx: Option<Sender<DecodeJob>>,
@@ -90,9 +106,10 @@ impl TextureCache {
         Self {
             budget_bytes,
             entries: HashMap::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             failed: HashMap::new(),
             visible_keys: HashSet::new(),
+            budget_evicted: HashSet::new(),
             tick: 0,
             frame: 0,
             job_tx: None,
@@ -139,7 +156,7 @@ impl TextureCache {
     /// Ждёт ли текстура `(вкладка, ассет)` фонового декодирования.
     #[must_use]
     pub fn is_pending(&self, tab_id: TabId, asset_id: &crate::model::AssetId) -> bool {
-        self.pending.contains(&(tab_id, asset_id.clone()))
+        self.pending.contains_key(&(tab_id, asset_id.clone()))
     }
 
     /// Текст последней ошибки декодирования для пары `(вкладка, ассет)`.
@@ -148,6 +165,17 @@ impl TextureCache {
         self.failed
             .get(&(tab_id, asset_id.clone()))
             .map(String::as_str)
+    }
+
+    /// Был ли ключ вытеснен из-за нехватки бюджета и отложен ли он сейчас.
+    ///
+    /// Отложенная текстура не декодируется повторно, пока видимый набор не
+    /// помещается в бюджет. Рендерер показывает для неё заглушку с пояснением;
+    /// когда набор помещается (например, после панорамирования), [`Self::request`]
+    /// снова запускает декодирование.
+    #[must_use]
+    pub fn is_budget_deferred(&self, tab_id: TabId, asset_id: &crate::model::AssetId) -> bool {
+        self.budget_evicted.contains(&(tab_id, asset_id.clone()))
     }
 
     /// Начинает новый кадр: отмечает границу для приоритета видимых текстур.
@@ -246,6 +274,7 @@ impl TextureCache {
         self.entries.insert(key.clone(), entry);
         self.pending.remove(&key);
         self.failed.remove(&key);
+        self.budget_evicted.remove(&key);
         self.evict_to_budget();
         self.entries.get(&key).map(|entry| &entry.texture)
     }
@@ -290,6 +319,11 @@ impl TextureCache {
     /// обновляет LRU/видимость; для ожидающей или упавшей — ничего не делает.
     /// Декодирование идёт в отдельном потоке; загрузка в `egui` произойдёт в
     /// главном потоке при следующем [`TextureCache::poll`].
+    ///
+    /// Ключ, вытесненный из-за нехватки бюджета, повторно не декодируется,
+    /// пока сумма видимых в текущем кадре текстур, видимых ожиданий и оценки
+    /// размера этого ассета превышает бюджет. Если видимый набор уменьшился
+    /// и помещается, декодирование запускается снова.
     pub fn request(&mut self, tab_id: TabId, asset_id: &crate::model::AssetId, asset: &ImageAsset) {
         let key = (tab_id, asset_id.clone());
         if self.entries.contains_key(&key) {
@@ -297,8 +331,27 @@ impl TextureCache {
             return;
         }
         self.visible_keys.insert(key.clone());
-        if self.pending.contains(&key) || self.failed.contains_key(&key) {
+        if self.pending.contains_key(&key) || self.failed.contains_key(&key) {
             return;
+        }
+
+        let asset_bytes = texture_byte_size(asset.width as usize, asset.height as usize);
+        if asset_bytes > self.budget_bytes {
+            self.failed
+                .insert(key, "изображение превышает бюджет кэша текстур".to_owned());
+            return;
+        }
+        if self.budget_evicted.contains(&key) {
+            let visible_bytes = self
+                .visible_cached_bytes()
+                .saturating_add(self.visible_pending_bytes())
+                .saturating_add(asset_bytes);
+            if visible_bytes > self.budget_bytes {
+                // Видимый набор не помещается в бюджет: не запускаем повторное
+                // декодирование, иначе получим цикл decode → upload → evict.
+                return;
+            }
+            self.budget_evicted.remove(&key);
         }
 
         let mut sources = Vec::with_capacity(2);
@@ -328,7 +381,7 @@ impl TextureCache {
             sources,
         };
         if tx.send(job).is_ok() {
-            self.pending.insert(key);
+            self.pending.insert(key, asset_bytes);
         } else {
             self.failed
                 .insert(key, "поток декодирования недоступен".to_owned());
@@ -341,6 +394,11 @@ impl TextureCache {
     /// Возвращает количество загруженных за этот вызов текстур. Результаты
     /// для закрытых вкладок или удалённых ключей игнорируются и освобождаются
     /// без загрузки в GPU.
+    ///
+    /// Пока после обработки остаются ожидающие декодирования текстуры,
+    /// запрашивает у `egui` перерисовку через [`TEXTURE_POLL_INTERVAL`], чтобы
+    /// кадр не «заснул» в reactive-режиме с заглушкой «Загрузка изображения…».
+    /// Когда ожиданий нет, перерисовка не запрашивается.
     pub fn poll(&mut self, ctx: &Context) -> usize {
         let mut outcomes: Vec<DecodeOutcome> = Vec::new();
         let mut disconnected = false;
@@ -360,7 +418,7 @@ impl TextureCache {
         for outcome in outcomes {
             let key = (outcome.tab_id, outcome.asset_id.clone());
             // Результат устарел: вкладка закрыта или ключ удалён/перезаписан.
-            if !self.pending.remove(&key) {
+            if self.pending.remove(&key).is_none() {
                 continue;
             }
             match outcome.result {
@@ -377,13 +435,16 @@ impl TextureCache {
         if disconnected {
             // Фоновый поток неожиданно завершился: не оставляем ожидания
             // висеть вечно и разрешаем повторный запуск воркера.
-            let pending: Vec<TextureKey> = self.pending.drain().collect();
+            let pending: Vec<TextureKey> = self.pending.drain().map(|(key, _)| key).collect();
             for key in pending {
                 self.failed
                     .insert(key, "фоновое декодирование было прервано".to_owned());
             }
             self.job_tx = None;
             self.outcome_rx = None;
+        }
+        if !self.pending.is_empty() {
+            ctx.request_repaint_after(TEXTURE_POLL_INTERVAL);
         }
         uploaded
     }
@@ -395,6 +456,7 @@ impl TextureCache {
         self.pending.remove(&key);
         self.failed.remove(&key);
         self.visible_keys.remove(&key);
+        self.budget_evicted.remove(&key);
         self.entries.remove(&key).is_some()
     }
 
@@ -405,9 +467,10 @@ impl TextureCache {
     pub fn clear_tab(&mut self, tab_id: TabId) -> usize {
         let before = self.entries.len();
         self.entries.retain(|key, _| key.0 != tab_id);
-        self.pending.retain(|key| key.0 != tab_id);
+        self.pending.retain(|key, _| key.0 != tab_id);
         self.failed.retain(|key, _| key.0 != tab_id);
         self.visible_keys.retain(|key| key.0 != tab_id);
+        self.budget_evicted.retain(|key| key.0 != tab_id);
         before - self.entries.len()
     }
 
@@ -417,13 +480,34 @@ impl TextureCache {
         self.pending.clear();
         self.failed.clear();
         self.visible_keys.clear();
+        self.budget_evicted.clear();
+    }
+
+    /// Суммарная оценка текстур, отмеченных видимыми в текущем кадре.
+    fn visible_cached_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.last_visible_frame == Some(self.frame))
+            .map(|entry| entry.bytes)
+            .sum()
+    }
+
+    /// Суммарная оценка видимых текстур, ещё ожидающих декодирования.
+    fn visible_pending_bytes(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|(key, _)| self.visible_keys.contains(*key))
+            .map(|(_, bytes)| *bytes)
+            .sum()
     }
 
     /// Вытесняет записи по LRU, пока оценка памяти превышает бюджет.
     ///
     /// Сначала вытесняются текстуры, не отмеченные видимыми в текущем кадре
     /// (от самых давно использованных). Если бюджет всё ещё превышен, то же
-    /// правило применяется к видимым текстурам.
+    /// правило применяется к видимым текстурам. Вытесненный ключ помечается
+    /// как отложенный по бюджету, чтобы не перезапускать цикл декодирования,
+    /// пока видимый набор не помещается в бюджет.
     fn evict_to_budget(&mut self) {
         while self.used_bytes() > self.budget_bytes && !self.entries.is_empty() {
             let victim = self
@@ -440,7 +524,9 @@ impl TextureCache {
             let Some(key) = victim else {
                 break;
             };
-            self.entries.remove(&key);
+            if self.entries.remove(&key).is_some() {
+                self.budget_evicted.insert(key);
+            }
         }
     }
 

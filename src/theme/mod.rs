@@ -22,8 +22,8 @@ pub use palette::{
     INSPECTOR_WIDTH_NARROW, InspectorDensity, LEDGER_HEIGHT, NOTE_RADIUS, NoteColors, NoteToneMeta,
     PLAQUE_MARK_RADIUS, PLAQUE_RADIUS, Palette, PathColors, RESIZE_HANDLE_RADIUS, SECTION_GAP,
     SECTION_HEAD_GAP, SECTION_PADDING_TOP, StatusColors, StatusKind, WAYPOINT_RADIUS, group_base,
-    group_border, group_bright, group_color, group_soft, note_colors, note_meta, palette,
-    path_colors, status_colors, with_alpha,
+    group_border, group_bright, group_soft, note_colors, note_meta, palette, path_colors,
+    status_colors, with_alpha,
 };
 
 /// Применяет тему «Атлас Мастера»: тёмные визуалы egui из палитры и встроенные шрифты.

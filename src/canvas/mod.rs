@@ -18,8 +18,8 @@ pub use text::{
     paint_text, paint_text_wrapped,
 };
 pub use texture_cache::{
-    TEXTURE_CACHE_BUDGET_BYTES, TextureCache, TextureKey, VISIBILITY_MARGIN_WORLD,
-    texture_byte_size,
+    TEXTURE_CACHE_BUDGET_BYTES, TEXTURE_POLL_INTERVAL, TextureCache, TextureKey,
+    VISIBILITY_MARGIN_WORLD, texture_byte_size,
 };
 
 #[cfg(test)]
