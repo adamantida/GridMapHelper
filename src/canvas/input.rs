@@ -507,9 +507,10 @@ pub struct CanvasState {
     pub context_menu: Option<ContextMenuState>,
     /// Ожидающее подтверждения удаление.
     pub pending_delete: Option<PendingDelete>,
-    /// Номер прохода egui, в котором создан `pending_delete` (защита от подтверждения
-    /// тем же `Enter`/`Space`, что активировал пункт меню). `None` — создан вне кадра.
-    pub pending_delete_pass: Option<u64>,
+    /// `pending_delete` создан в этом кадре обработчиком ввода меню: первый вызов
+    /// `show_delete_confirmation` только снимает флаг и не подтверждает диалог тем же
+    /// `Enter`/`Space`, что активировал пункт меню. Для прямых `request_delete_*` — `false`.
+    pub pending_delete_fresh: bool,
     /// Активный захват указателя (панорама, перетаскивание, рамка).
     pub capture: Option<PointerCapture>,
     /// Удерживается ли `Space` для панорамы.
@@ -890,14 +891,14 @@ pub fn handle_canvas_input_egui(
         handle_canvas_input_internal(tab, state, viewport, &input, &labels, Some(&part_widths))
     };
     if !had_pending && state.pending_delete.is_some() {
-        state.pending_delete_pass = Some(ctx.cumulative_pass_nr());
+        state.pending_delete_fresh = true;
     }
     if !had_inline && let Some(edit) = &tab.inline_edit {
         // Редактор открыт этим кадром (Enter/Space по пункту меню, двойной клик,
         // создание пути/заметки): Enter этого же прохода не должен его коммитить.
-        let marker = (edit.target.clone(), ctx.cumulative_pass_nr());
+        let key = egui::Id::unique(("gridmap_inline_edit_fresh", &edit.target));
         ctx.data_mut(|data| {
-            data.insert_temp(egui::Id::unique("gridmap_inline_edit_opened_pass"), marker);
+            data.insert_temp(key, true);
         });
     }
     outcome
@@ -1728,7 +1729,7 @@ pub fn request_delete_location(
         message.push_str(" Прикреплённые заметки останутся на полотне.");
     }
     message.push_str(" Действие можно отменить кнопкой «Отменить».");
-    state.pending_delete_pass = None;
+    state.pending_delete_fresh = false;
     state.pending_delete = Some(PendingDelete {
         title: format!("Удалить локацию «{title}»?"),
         message,
@@ -1794,7 +1795,7 @@ pub fn request_delete_anchor(
             }
         )
     };
-    state.pending_delete_pass = None;
+    state.pending_delete_fresh = false;
     state.pending_delete = Some(PendingDelete {
         title: "Удалить точку привязки?".to_owned(),
         message,
@@ -1861,7 +1862,7 @@ pub fn request_delete_group(
     } else {
         group.name.trim()
     };
-    state.pending_delete_pass = None;
+    state.pending_delete_fresh = false;
     state.pending_delete = Some(PendingDelete {
         title: format!("Удалить группу «{name}»?"),
         message: format!(
@@ -1888,7 +1889,7 @@ pub fn request_delete_blocks(
         return outcome;
     }
     let count = blocks.len();
-    state.pending_delete_pass = None;
+    state.pending_delete_fresh = false;
     state.pending_delete = Some(PendingDelete {
         title: "Удалить выбранные блоки?".to_owned(),
         message: format!(
@@ -1910,7 +1911,7 @@ pub fn confirm_pending_delete(tab: &mut AtlasTab, state: &mut CanvasState) -> In
     let Some(pending) = state.pending_delete.take() else {
         return InputOutcome::default();
     };
-    state.pending_delete_pass = None;
+    state.pending_delete_fresh = false;
     let mut outcome = InputOutcome::default();
     match pending.action {
         DeleteAction::Location(location_id) => {
@@ -1953,7 +1954,7 @@ pub fn confirm_pending_delete(tab: &mut AtlasTab, state: &mut CanvasState) -> In
 /// Отменяет ожидающее удаление без изменения проекта.
 pub fn cancel_pending_delete(state: &mut CanvasState) -> InputOutcome {
     let mut outcome = InputOutcome::default();
-    state.pending_delete_pass = None;
+    state.pending_delete_fresh = false;
     if state.pending_delete.take().is_some() {
         outcome.repaint = true;
     }

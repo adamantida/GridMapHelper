@@ -177,12 +177,10 @@ pub fn show_delete_confirmation(
     if confirm {
         return confirm_pending_delete(tab, state);
     }
-    // В кадре, где pending_delete только что создан (например, Enter/Space по пункту
-    // меню «Удалить…»), подтверждение требует отдельного действия пользователя.
-    let same_pass = state
-        .pending_delete_pass
-        .is_some_and(|pass| pass == ctx.cumulative_pass_nr());
-    if same_pass {
+    // В кадре, где pending_delete только что создан обработчиком ввода меню
+    // (Enter/Space по «Удалить…»), подтверждение требует отдельного действия.
+    if state.pending_delete_fresh {
+        state.pending_delete_fresh = false;
         return InputOutcome::default();
     }
     let (escape, enter) = key_confirm_or_cancel(ctx);
