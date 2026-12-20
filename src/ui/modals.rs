@@ -148,66 +148,25 @@ pub fn show_empty_state(ui: &mut Ui, project: &Project) -> bool {
 /// затемнению и кнопка отмены дают [`ConfirmChoice::Cancel`]. Кнопка сохранения
 /// показывается только при `dialog.save_label.is_some()`.
 pub fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog) -> Option<ConfirmChoice> {
-    let p = palette();
-    let modal = egui::Modal::new(Id::unique("gridmap_confirm_dialog"))
-        .backdrop_color(with_alpha(p.bg, 158))
-        .frame(
-            Frame::new()
-                .fill(p.panel_2)
-                .stroke(Stroke::new(1.0, p.line_strong))
-                .corner_radius(CornerRadius::same(22))
-                .inner_margin(Margin::same(24)),
-        );
-    let response = modal.show(ctx, |ui| {
-        ui.set_width(382.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            icon_badge(
-                ui,
-                42.0,
-                12,
-                "!",
-                p.danger_soft,
-                p.danger_border,
-                p.danger_text,
-            );
-            ui.add_space(14.0);
-            ui.add(
-                Label::new(
-                    RichText::new(dialog.title.as_str())
-                        .font(FontId::new(22.0, FontRole::SerifBold.family()))
-                        .color(p.text),
-                )
-                .wrap(),
-            );
-            ui.add_space(7.0);
-            ui.add(
-                Label::new(
-                    RichText::new(dialog.message.as_str())
-                        .font(FontId::new(12.5, FontRole::Sans.family()))
-                        .color(p.text_2),
-                )
-                .wrap(),
-            );
-            ui.add_space(20.0);
-            let mut choice = None;
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if let Some(save_label) = &dialog.save_label
-                    && modal_button(ui, save_label, ModalButton::Primary).clicked()
-                {
-                    choice = Some(ConfirmChoice::Save);
-                }
-                if modal_button(ui, &dialog.confirm_label, ModalButton::Danger).clicked() {
-                    choice = Some(ConfirmChoice::Confirm);
-                }
-                if modal_button(ui, &dialog.cancel_label, ModalButton::Ghost).clicked() {
-                    choice = Some(ConfirmChoice::Cancel);
-                }
-            });
-            choice
-        })
-        .inner
+    let response = modal_shell(ctx, "gridmap_confirm_dialog", |ui| {
+        modal_header(ui, &dialog.title, &dialog.message);
+        ui.add_space(20.0);
+        let mut choice = None;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if let Some(save_label) = &dialog.save_label
+                && modal_button(ui, save_label, ModalButton::Primary).clicked()
+            {
+                choice = Some(ConfirmChoice::Save);
+            }
+            if modal_button(ui, &dialog.confirm_label, ModalButton::Danger).clicked() {
+                choice = Some(ConfirmChoice::Confirm);
+            }
+            if modal_button(ui, &dialog.cancel_label, ModalButton::Ghost).clicked() {
+                choice = Some(ConfirmChoice::Cancel);
+            }
+        });
+        choice
     });
     if let Some(choice) = response.inner {
         Some(choice)
@@ -224,7 +183,53 @@ pub fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog) -> Optio
 /// очищает сохранённый `ErrorDialog`.
 pub fn show_error_dialog(ctx: &egui::Context, dialog: &ErrorDialog) -> bool {
     let p = palette();
-    let modal = egui::Modal::new(Id::unique("gridmap_error_dialog"))
+    let response = modal_shell(ctx, "gridmap_error_dialog", |ui| {
+        modal_header(ui, &dialog.title, &dialog.message);
+        if let Some(details) = &dialog.details {
+            ui.add_space(12.0);
+            Frame::new()
+                .fill(p.input_bg)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(9, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("gridmap_error_details")
+                        .max_height(140.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(details.as_str())
+                                        .font(FontId::new(11.0, FontRole::Mono.family()))
+                                        .color(p.text_2),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+        }
+        ui.add_space(20.0);
+        let mut closed = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if modal_button(ui, &dialog.close_label, ModalButton::Primary).clicked() {
+                closed = true;
+            }
+        });
+        closed
+    });
+    response.inner || response.should_close()
+}
+
+/// Общий каркас модального окна: затемнение, фон, рамка, ширина и вертикальный layout.
+fn modal_shell<R>(
+    ctx: &egui::Context,
+    id: &'static str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let p = palette();
+    egui::Modal::new(Id::unique(id))
         .backdrop_color(with_alpha(p.bg, 158))
         .frame(
             Frame::new()
@@ -232,75 +237,47 @@ pub fn show_error_dialog(ctx: &egui::Context, dialog: &ErrorDialog) -> bool {
                 .stroke(Stroke::new(1.0, p.line_strong))
                 .corner_radius(CornerRadius::same(22))
                 .inner_margin(Margin::same(24)),
-        );
-    let response = modal.show(ctx, |ui| {
-        ui.set_width(382.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            icon_badge(
-                ui,
-                42.0,
-                12,
-                "!",
-                p.danger_soft,
-                p.danger_border,
-                p.danger_text,
-            );
-            ui.add_space(14.0);
-            ui.add(
-                Label::new(
-                    RichText::new(dialog.title.as_str())
-                        .font(FontId::new(22.0, FontRole::SerifBold.family()))
-                        .color(p.text),
-                )
-                .wrap(),
-            );
-            ui.add_space(7.0);
-            ui.add(
-                Label::new(
-                    RichText::new(dialog.message.as_str())
-                        .font(FontId::new(12.5, FontRole::Sans.family()))
-                        .color(p.text_2),
-                )
-                .wrap(),
-            );
-            if let Some(details) = &dialog.details {
-                ui.add_space(12.0);
-                Frame::new()
-                    .fill(p.input_bg)
-                    .stroke(Stroke::new(1.0, p.line))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(9, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::ScrollArea::vertical()
-                            .id_salt("gridmap_error_details")
-                            .max_height(140.0)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(details.as_str())
-                                            .font(FontId::new(11.0, FontRole::Mono.family()))
-                                            .color(p.text_2),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                    });
-            }
-            ui.add_space(20.0);
-            let mut closed = false;
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if modal_button(ui, &dialog.close_label, ModalButton::Primary).clicked() {
-                    closed = true;
-                }
-            });
-            closed
+        )
+        .show(ctx, |ui| {
+            ui.set_width(382.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                add_contents(ui)
+            })
+            .inner
         })
-        .inner
-    });
-    response.inner || response.should_close()
+}
+
+/// Общий заголовок модалок подтверждения и ошибки: значок, заголовок и сообщение.
+fn modal_header(ui: &mut Ui, title: &str, message: &str) {
+    let p = palette();
+    icon_badge(
+        ui,
+        42.0,
+        12,
+        "!",
+        p.danger_soft,
+        p.danger_border,
+        p.danger_text,
+    );
+    ui.add_space(14.0);
+    ui.add(
+        Label::new(
+            RichText::new(title)
+                .font(FontId::new(22.0, FontRole::SerifBold.family()))
+                .color(p.text),
+        )
+        .wrap(),
+    );
+    ui.add_space(7.0);
+    ui.add(
+        Label::new(
+            RichText::new(message)
+                .font(FontId::new(12.5, FontRole::Sans.family()))
+                .color(p.text_2),
+        )
+        .wrap(),
+    );
 }
 
 /// Показывает тосты в верхней части окна (по центру, под шапкой).

@@ -275,7 +275,9 @@ impl GridMapApp {
             return;
         }
         let was_active = self.tabs.active_id() == Some(tab_id);
-        if was_active && let Some(tab) = self.tabs.get_mut(tab_id) {
+        // Черновик инспектора должен стать частью проекта/history до проверки dirty;
+        // это касается и закрываемой фоновой вкладки.
+        if let Some(tab) = self.tabs.get_mut(tab_id) {
             self.inspector.commit_pending(tab);
         }
         match self.tabs.close_tab(tab_id) {
@@ -292,7 +294,7 @@ impl GridMapApp {
         self.textures.clear_tab(tab_id);
         self.worker_pool.cancel_tab(tab_id);
         let _ = self.encoding.remove(&tab_id);
-        self.inspector.cancel_pending(tab_id);
+        self.inspector.remove_tab(tab_id);
         if self.tabs.is_empty() {
             // Последняя вкладка закрыта — оставляем пустой «Новый атлас».
             self.tabs.new_tab();
@@ -305,6 +307,20 @@ impl GridMapApp {
         self.push_toast(Toast::info("Вкладка закрыта"));
     }
 
+    /// Фиксирует незавершённые черновики инспектора всех открытых вкладок.
+    ///
+    /// Вызывается перед проверкой `dirty` при закрытии окна: набранный в инспекторе
+    /// текст становится частью проекта и истории, поэтому грязная вкладка попадает
+    /// в список подтверждения, а чистый проект с одним лишь черновиком — тоже.
+    fn commit_inspector_drafts(&mut self) {
+        let tab_ids: Vec<TabId> = self.tabs.tabs().iter().map(|tab| tab.tab_id).collect();
+        for tab_id in tab_ids {
+            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                self.inspector.commit_pending(tab);
+            }
+        }
+    }
+
     /// Запрос закрытия окна («Выход», крестик окна, системное закрытие).
     ///
     /// Если есть грязные вкладки — показывает подтверждение со списком их названий;
@@ -313,6 +329,9 @@ impl GridMapApp {
         if self.exit_requested {
             return;
         }
+        // Сначала фиксируем черновики инспектора (включая активную вкладку), чтобы
+        // введённый текст не потерялся при закрытии окна без подтверждения.
+        self.commit_inspector_drafts();
         if let Some(dialog) = self.tabs.request_close_window() {
             self.confirm = Some(dialog);
         } else {
@@ -323,8 +342,11 @@ impl GridMapApp {
 
     fn begin_exit(&mut self, ctx: &egui::Context) {
         self.exit_requested = true;
-        for tab in self.tabs.tabs() {
-            self.worker_pool.cancel_tab(tab.tab_id);
+        let tab_ids: Vec<TabId> = self.tabs.tabs().iter().map(|tab| tab.tab_id).collect();
+        for tab_id in tab_ids {
+            self.worker_pool.cancel_tab(tab_id);
+            // Освобождаем состояние инспектора и текстуры миниатюр закрываемых вкладок.
+            self.inspector.remove_tab(tab_id);
         }
         self.encoding.clear();
         self.textures.clear();

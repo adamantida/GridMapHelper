@@ -37,9 +37,9 @@ use crate::app::{
 use crate::assets::DecodedImage;
 use crate::geometry::{MAX_BEND, MIN_BEND, anchor_world_pos_by_id};
 use crate::model::{
-    Anchor, AnchorId, AssetId, GroupColor, GroupId, Location, LocationId, MAX_TEXT_CHARS,
-    MAX_TITLE_CHARS, MAX_WAYPOINTS, NoteId, NoteTone, Path, PathId, PathKind, PathRouting,
-    PathShape, Project,
+    Anchor, AnchorId, AssetId, GroupColor, GroupId, Location, LocationId, MAX_GROUP_NAME_CHARS,
+    MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS, NoteId, NoteTone, Path, PathId, PathKind,
+    PathRouting, PathShape, Project,
 };
 use crate::theme::{
     BUTTON_HEIGHT, DENSE_ROW_HEIGHT, FIELD_HEIGHT, FontRole, GROUP_COLORS, InspectorDensity,
@@ -130,6 +130,15 @@ impl InspectorState {
             state.error = None;
             state.bend_draft = None;
             state.commit_requested = false;
+        }
+    }
+
+    /// Удаляет состояние закрытой вкладки: черновики, свёрнутые секции и
+    /// загруженные текстуры миниатюр (`TextureHandle` освобождаются).
+    pub fn remove_tab(&mut self, tab_id: TabId) {
+        self.tabs.remove(&tab_id);
+        if self.active_tab == Some(tab_id) {
+            self.active_tab = None;
         }
     }
 }
@@ -365,14 +374,8 @@ fn render_overview(
         };
         path_rows.push((path.id.clone(), path_label(path), route, path.kind));
     }
-    let mut location_rows: Vec<(
-        LocationId,
-        String,
-        String,
-        String,
-        Color32,
-        Option<egui::TextureId>,
-    )> = Vec::new();
+    let mut location_rows: Vec<(LocationId, String, String, String, Color32, AssetId)> =
+        Vec::new();
     for location in &project.locations {
         let mut sub = count_label(location.anchors.len(), "точка", "точки", "точек");
         let description = location.description.trim();
@@ -386,19 +389,13 @@ fn render_overview(
             .and_then(|gid| project.groups.iter().find(|g| &g.id == gid))
             .map(|group| group_bright(group.color))
             .unwrap_or(p.accent_bright);
-        let thumbnail = tab
-            .assets
-            .get(&location.image)
-            .and_then(|asset| asset.thumbnail.clone());
-        let texture = thumbnail
-            .and_then(|thumb| thumbnail_texture(ui.ctx(), state, &location.image, thumb.as_ref()));
         location_rows.push((
             location.id.clone(),
             first_letter(&location.title),
             display_title(&location.title),
             sub,
             color,
-            texture,
+            location.image.clone(),
         ));
     }
 
@@ -466,6 +463,17 @@ fn render_overview(
                     "Локаций пока нет. Добавьте картинку — она появится в рамке с табличкой для названия.",
                 );
             } else {
+                let textures: Vec<Option<ThumbnailPaint>> = location_rows
+                    .iter()
+                    .map(|(_, _, _, _, _, asset_id)| {
+                        tab.assets
+                            .get(asset_id)
+                            .and_then(|asset| asset.thumbnail.clone())
+                            .and_then(|thumb| {
+                                thumbnail_texture(ui.ctx(), state, asset_id, thumb.as_ref())
+                            })
+                    })
+                    .collect();
                 let mut clicked = None;
                 ScrollArea::vertical()
                     .id_salt("gridmap_inspector_locations")
@@ -474,7 +482,9 @@ fn render_overview(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let width = ui.available_width();
-                        for (id, letter, title, sub, color, texture) in &location_rows {
+                        for ((id, letter, title, sub, color, _), texture) in
+                            location_rows.iter().zip(textures.iter())
+                        {
                             let selected = matches!(&tab.selection, Selection::Location(selected) if selected == id);
                             let row = entity_row(
                                 ui,
@@ -2213,6 +2223,7 @@ fn field_char_limit(key: &FieldKey) -> usize {
         FieldKey::LocationDescription(_) | FieldKey::PathDescription(_) | FieldKey::NoteText(_) => {
             MAX_TEXT_CHARS
         }
+        FieldKey::GroupName(_) => MAX_GROUP_NAME_CHARS,
         _ => MAX_TITLE_CHARS,
     }
 }
@@ -2336,7 +2347,10 @@ fn text_field(
         StrokeKind::Inside,
     );
     let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-    let lost = (was_focused && !focused_now) || response.lost_focus();
+    // Коммитим только собственный черновик поля, которое было в фокусе в начале
+    // кадра: `lost_focus` у поля, чей черновик уже закоммитил ранее отрисованный
+    // элемент, не должен перезаписывать проект устаревшим `current`.
+    let lost = was_focused && !focused_now;
     if lost {
         if !escape {
             commit_field_text(tab, state, &key, &buffer);
@@ -3160,12 +3174,18 @@ fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {
     (new_value, released, changed)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ThumbnailPaint {
+    texture: egui::TextureId,
+    uv: Rect,
+}
+
 #[derive(Debug, Clone)]
 enum RowIcon {
     Location {
         letter: String,
         color: Color32,
-        thumbnail: Option<egui::TextureId>,
+        thumbnail: Option<ThumbnailPaint>,
     },
     Path(PathKind),
     Note(NoteTone),
@@ -3177,10 +3197,7 @@ fn thumbnail_texture(
     state: &mut TabUiState,
     asset_id: &AssetId,
     thumbnail: &DecodedImage,
-) -> Option<egui::TextureId> {
-    if let Some(handle) = state.thumbnails.get(asset_id) {
-        return Some(handle.id());
-    }
+) -> Option<ThumbnailPaint> {
     if thumbnail.width == 0 || thumbnail.height == 0 {
         return None;
     }
@@ -3189,6 +3206,13 @@ fn thumbnail_texture(
         .checked_mul(4)?;
     if thumbnail.rgba.len() != expected {
         return None;
+    }
+    let uv = cover_uv(thumbnail.width, thumbnail.height);
+    if let Some(handle) = state.thumbnails.get(asset_id) {
+        return Some(ThumbnailPaint {
+            texture: handle.id(),
+            uv,
+        });
     }
     let image = egui::ColorImage::from_rgba_unmultiplied(
         [thumbnail.width as usize, thumbnail.height as usize],
@@ -3201,7 +3225,28 @@ fn thumbnail_texture(
     );
     let id = handle.id();
     state.thumbnails.insert(asset_id.clone(), handle);
-    Some(id)
+    Some(ThumbnailPaint { texture: id, uv })
+}
+
+/// UV-прямоугольник для `object-fit: cover` квадратной миниатюры: сохраняет
+/// пропорции изображения, обрезая лишнее по центру.
+fn cover_uv(width: u32, height: u32) -> Rect {
+    if width == 0 || height == 0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let w = width as f32;
+    let h = height as f32;
+    if w > h {
+        let visible = h / w;
+        let inset = (1.0 - visible) * 0.5;
+        Rect::from_min_max(pos2(inset, 0.0), pos2(1.0 - inset, 1.0))
+    } else if h > w {
+        let visible = w / h;
+        let inset = (1.0 - visible) * 0.5;
+        Rect::from_min_max(pos2(0.0, inset), pos2(1.0, 1.0 - inset))
+    } else {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
+    }
 }
 
 fn paint_row_icon(painter: &egui::Painter, rect: Rect, icon: &RowIcon) {
@@ -3216,9 +3261,9 @@ fn paint_row_icon(painter: &egui::Painter, rect: Rect, icon: &RowIcon) {
             painter.rect_filled(rect, radius, p.panel_3);
             if let Some(texture) = thumbnail {
                 painter.image(
-                    *texture,
+                    texture.texture,
                     rect.shrink(1.0),
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    texture.uv,
                     Color32::WHITE,
                 );
             } else {
