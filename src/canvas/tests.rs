@@ -22,11 +22,7 @@ fn input() -> RawInput {
 
 /// Runs one headless pass and clears its texture delta before `FullOutput` is
 /// dropped: egui 0.38 panics in `TexturesDelta::drop` on unapplied deltas.
-fn run_ui_cleared<R>(
-    ctx: &Context,
-    input: RawInput,
-    mut run: impl FnMut(&mut egui::Ui) -> R,
-) -> R {
+fn run_ui_cleared<R>(ctx: &Context, input: RawInput, mut run: impl FnMut(&mut egui::Ui) -> R) -> R {
     let mut result = None;
     let mut output = ctx.run_ui(input, |ui| {
         result = Some(run(ui));
