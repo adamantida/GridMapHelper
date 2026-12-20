@@ -3613,7 +3613,12 @@ fn canvas_input_waypoint_drag_updates_waypoints_and_undo_redo() {
     let mid = path_geometry(&tab.project, &tab.project.paths[0])
         .expect("geometry")
         .midpoint();
-    canvas_click(&mut tab, &mut state, pos2(mid[0], mid[1]), SelectModifiers::NONE);
+    canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(mid[0], mid[1]),
+        SelectModifiers::NONE,
+    );
     assert_eq!(tab.selection, Selection::Path(way.clone()));
     assert!(tab.drag.is_none());
 
