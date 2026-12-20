@@ -1309,3 +1309,6233 @@ fn layout_canvas_labels_places_free_non_overlapping_labels() {
         }
     }
 }
+
+// ----------------------------------------------------------------------
+// Task 10: контекстные меню (чистая модель, клавиатура, геометрия)
+// ----------------------------------------------------------------------
+
+use crate::app::actions::{self, ZOrderCommand};
+use crate::app::tab::AtlasTab;
+use crate::canvas::context_menu::{
+    CONTEXT_HEADER_HEIGHT, CONTEXT_ITEM_HEIGHT, CONTEXT_MENU_PADDING, CONTEXT_MENU_WIDTH,
+    CONTEXT_SECTION_HEIGHT, CONTEXT_SEPARATOR_HEIGHT, ContextCommand, ContextMenuItem,
+    ContextMenuItemKind, ContextMenuModel, ContextMenuState, ContextTarget, MenuKeyAction,
+    clamp_menu_pos, context_menu_for, context_menu_height, menu_key_action, menu_window,
+};
+use egui::{Key, pos2};
+
+fn menu_tab(project: Project) -> AtlasTab {
+    AtlasTab::with_project(TabId::new(1), project)
+}
+
+fn menu_index(model: &ContextMenuModel, label: &str) -> usize {
+    model
+        .items
+        .iter()
+        .position(|item| item.label == label)
+        .unwrap_or_else(|| {
+            let labels: Vec<&str> = model.items.iter().map(|item| item.label.as_str()).collect();
+            panic!("menu must contain item {label:?}; items: {labels:?}")
+        })
+}
+
+fn menu_item<'a>(model: &'a ContextMenuModel, label: &str) -> &'a ContextMenuItem {
+    &model.items[menu_index(model, label)]
+}
+
+fn menu_command(model: &ContextMenuModel, label: &str) -> ContextCommand {
+    menu_item(model, label)
+        .command
+        .clone()
+        .expect("menu item must carry a command")
+}
+
+fn menu_labels(model: &ContextMenuModel) -> Vec<&str> {
+    model
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.kind,
+                ContextMenuItemKind::Action | ContextMenuItemKind::Choice
+            )
+        })
+        .map(|item| item.label.as_str())
+        .collect()
+}
+
+fn menu_choice_labels(model: &ContextMenuModel) -> Vec<&str> {
+    model
+        .items
+        .iter()
+        .filter(|item| item.kind == ContextMenuItemKind::Choice)
+        .map(|item| item.label.as_str())
+        .collect()
+}
+
+fn menu_sections(model: &ContextMenuModel) -> Vec<&str> {
+    model
+        .items
+        .iter()
+        .filter(|item| item.kind == ContextMenuItemKind::Section)
+        .map(|item| item.label.as_str())
+        .collect()
+}
+
+fn has_bend_items(model: &ContextMenuModel) -> bool {
+    model
+        .items
+        .iter()
+        .any(|item| item.label == "Добавить изгиб" || item.label == "Сбросить изгиб")
+}
+
+fn project_with_max_groups() -> Project {
+    let mut project = demo_project();
+    let mut index = 0usize;
+    while project.groups.len() < MAX_GROUPS {
+        project.groups.push(Group {
+            id: GroupId::from(format!("grp-fill-{index}")),
+            name: format!("Группа {index}"),
+            color: GroupColor::Gold,
+        });
+        index += 1;
+    }
+    project
+}
+
+fn set_path_waypoints(project: &mut Project, id: &PathId, waypoints: Vec<PathWaypoint>) {
+    let path = project
+        .paths
+        .iter_mut()
+        .find(|path| &path.id == id)
+        .expect("path must exist");
+    path.waypoints = waypoints;
+}
+
+fn set_path_routing(project: &mut Project, id: &PathId, routing: PathRouting) {
+    let path = project
+        .paths
+        .iter_mut()
+        .find(|path| &path.id == id)
+        .expect("path must exist");
+    path.routing = routing;
+}
+
+#[test]
+fn context_menu_location_lists_commands_layer_and_group_actions() {
+    let project = demo_project();
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_2 = NoteId::from("note-2");
+    let grp_1 = GroupId::from("grp-1");
+
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Location(loc_a.clone()),
+        &Selection::None,
+    );
+    assert_eq!(model.target, ContextTarget::Location(loc_a.clone()));
+    assert_eq!(model.kicker, "Локация");
+    assert_eq!(model.name, "Старый перевал");
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Открыть свойства",
+            "Переименовать",
+            "Добавить точку привязки",
+            "Наверх",
+            "Выше",
+            "Ниже",
+            "Вниз",
+            "Разгруппировать",
+            "Удалить локацию",
+        ]
+    );
+    assert_eq!(menu_sections(&model), vec!["Слой", "Группа"]);
+    assert_eq!(
+        menu_command(&model, "Открыть свойства"),
+        ContextCommand::OpenProperties
+    );
+    assert_eq!(
+        menu_command(&model, "Переименовать"),
+        ContextCommand::RenameLocation(loc_a.clone())
+    );
+    assert_eq!(
+        menu_item(&model, "Переименовать").hint.as_deref(),
+        Some("табличка")
+    );
+    assert_eq!(
+        menu_command(&model, "Добавить точку привязки"),
+        ContextCommand::AddAnchorMode(loc_a.clone())
+    );
+    let layer_commands = [
+        ("Наверх", ZOrderCommand::BringToFront, "Ctrl+]"),
+        ("Выше", ZOrderCommand::BringForward, "]"),
+        ("Ниже", ZOrderCommand::SendBackward, "["),
+        ("Вниз", ZOrderCommand::SendToBack, "Ctrl+["),
+    ];
+    for (label, command, hint) in layer_commands {
+        let item = menu_item(&model, label);
+        assert_eq!(item.kind, ContextMenuItemKind::Action, "{label}");
+        assert!(item.enabled, "{label}");
+        assert!(!item.active, "{label}");
+        assert!(!item.danger, "{label}");
+        assert_eq!(
+            item.command,
+            Some(ContextCommand::ZOrder(command)),
+            "{label}"
+        );
+        assert_eq!(item.hint.as_deref(), Some(hint), "{label}");
+    }
+    let ungroup = menu_item(&model, "Разгруппировать");
+    assert!(ungroup.enabled);
+    assert_eq!(
+        ungroup.command,
+        Some(ContextCommand::Ungroup(grp_1.clone()))
+    );
+    let delete = menu_item(&model, "Удалить локацию");
+    assert!(delete.danger);
+    assert!(delete.enabled);
+    assert_eq!(
+        delete.command,
+        Some(ContextCommand::DeleteLocation(loc_a.clone()))
+    );
+    assert!(
+        model.items.iter().all(|item| item.label != "Сгруппировать"),
+        "single selection has nothing to group"
+    );
+
+    // A standalone location has no group section; the command list stays intact.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Location(loc_b.clone()),
+        &Selection::Location(loc_b.clone()),
+    );
+    assert_eq!(model.name, "Северная гавань");
+    assert_eq!(menu_sections(&model), vec!["Слой"]);
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Открыть свойства",
+            "Переименовать",
+            "Добавить точку привязки",
+            "Наверх",
+            "Выше",
+            "Ниже",
+            "Вниз",
+            "Удалить локацию",
+        ]
+    );
+    assert_eq!(
+        menu_command(&model, "Удалить локацию"),
+        ContextCommand::DeleteLocation(loc_b.clone())
+    );
+    assert!(
+        model
+            .items
+            .iter()
+            .all(|item| item.label != "Разгруппировать" && item.label != "Сгруппировать")
+    );
+
+    // A multi selection that includes the clicked location can be grouped.
+    let multi = Selection::Multi(HashSet::from([
+        BlockRef::Location(loc_b.clone()),
+        BlockRef::Note(note_2.clone()),
+    ]));
+    let model = context_menu_for(&project, &ContextTarget::Location(loc_b.clone()), &multi);
+    assert_eq!(menu_sections(&model), vec!["Слой", "Группа"]);
+    let group = menu_item(&model, "Сгруппировать");
+    assert!(group.enabled);
+    assert_eq!(group.command, Some(ContextCommand::GroupSelection));
+    assert!(
+        model
+            .items
+            .iter()
+            .all(|item| item.label != "Разгруппировать")
+    );
+
+    // The group limit disables grouping but keeps the item visible.
+    let full = project_with_max_groups();
+    let model = context_menu_for(&full, &ContextTarget::Location(loc_b.clone()), &multi);
+    let group = menu_item(&model, "Сгруппировать");
+    assert!(!group.enabled);
+    assert!(!group.is_actionable());
+    assert!(
+        !model
+            .actionable_indices()
+            .contains(&menu_index(&model, "Сгруппировать"))
+    );
+}
+
+#[test]
+fn context_menu_anchor_lists_properties_path_and_delete() {
+    let project = demo_project();
+    let pin_a = AnchorId::from("pin-a");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Anchor(pin_a.clone()),
+        &Selection::None,
+    );
+    assert_eq!(model.target, ContextTarget::Anchor(pin_a.clone()));
+    assert_eq!(model.kicker, "Точка привязки");
+    assert_eq!(model.name, "Северные ворота");
+    assert_eq!(
+        menu_labels(&model),
+        vec!["Открыть свойства", "Провести путь отсюда", "Удалить точку",]
+    );
+    assert!(menu_sections(&model).is_empty());
+    assert_eq!(model.items[2].kind, ContextMenuItemKind::Separator);
+    assert!(model.items[2].command.is_none());
+    assert!(!model.items[2].is_actionable());
+    assert_eq!(
+        menu_command(&model, "Открыть свойства"),
+        ContextCommand::OpenProperties
+    );
+    assert_eq!(
+        menu_command(&model, "Провести путь отсюда"),
+        ContextCommand::StartPathFrom(pin_a.clone())
+    );
+    let delete = menu_item(&model, "Удалить точку");
+    assert!(delete.danger);
+    assert_eq!(
+        delete.command,
+        Some(ContextCommand::DeleteAnchor(pin_a.clone()))
+    );
+    assert_eq!(model.actionable_indices(), vec![0, 1, 3]);
+    assert_eq!(model.first_actionable(), Some(0));
+    assert_eq!(model.last_actionable(), Some(3));
+}
+
+#[test]
+fn context_menu_path_choices_reflect_shape_routing_and_waypoints() {
+    let project = demo_project();
+    let curved = PathId::from("way-curved");
+    let flex = PathId::from("way-flex");
+    let angular = PathId::from("way-angular");
+    let around = PathId::from("way-around");
+
+    // Curved + Over: radio choices mark the current shape/routing, no bend commands.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Path(curved.clone()),
+        &Selection::None,
+    );
+    assert_eq!(model.kicker, "Путь");
+    assert_eq!(model.name, "Соляной тракт · 2 дня");
+    assert_eq!(
+        menu_sections(&model),
+        vec!["Форма линии", "Прохождение", "Слой"]
+    );
+    assert_eq!(
+        menu_choice_labels(&model),
+        vec!["Изгибистая", "Гибкая", "Угловая", "По картинке", "В обход"]
+    );
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Открыть свойства",
+            "Изгибистая",
+            "Гибкая",
+            "Угловая",
+            "По картинке",
+            "В обход",
+            "Развернуть направление",
+            "Наверх",
+            "Выше",
+            "Ниже",
+            "Вниз",
+            "Удалить путь",
+        ]
+    );
+    for (label, shape, active) in [
+        ("Изгибистая", PathShape::Curved, true),
+        ("Гибкая", PathShape::Flex, false),
+        ("Угловая", PathShape::Angular, false),
+    ] {
+        let choice = menu_item(&model, label);
+        assert_eq!(choice.kind, ContextMenuItemKind::Choice, "{label}");
+        assert_eq!(choice.active, active, "{label}");
+        assert!(choice.enabled, "{label}");
+        assert!(!choice.danger, "{label}");
+        assert_eq!(
+            choice.command,
+            Some(ContextCommand::SetPathShape(curved.clone(), shape)),
+            "{label}"
+        );
+    }
+    for (label, routing, active) in [
+        ("По картинке", PathRouting::Over, true),
+        ("В обход", PathRouting::Around, false),
+    ] {
+        let choice = menu_item(&model, label);
+        assert_eq!(choice.kind, ContextMenuItemKind::Choice, "{label}");
+        assert_eq!(choice.active, active, "{label}");
+        assert!(choice.enabled, "{label}");
+        assert_eq!(
+            choice.command,
+            Some(ContextCommand::SetPathRouting(curved.clone(), routing)),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        menu_command(&model, "Открыть свойства"),
+        ContextCommand::OpenProperties
+    );
+    assert_eq!(
+        menu_command(&model, "Развернуть направление"),
+        ContextCommand::SwapPathDirection(curved.clone())
+    );
+    for (label, command) in [
+        ("Наверх", ZOrderCommand::BringToFront),
+        ("Выше", ZOrderCommand::BringForward),
+        ("Ниже", ZOrderCommand::SendBackward),
+        ("Вниз", ZOrderCommand::SendToBack),
+    ] {
+        assert_eq!(
+            menu_command(&model, label),
+            ContextCommand::ZOrder(command),
+            "{label}"
+        );
+    }
+    let delete = menu_item(&model, "Удалить путь");
+    assert!(delete.danger);
+    assert_eq!(
+        delete.command,
+        Some(ContextCommand::DeletePath(curved.clone()))
+    );
+    assert!(
+        !has_bend_items(&model),
+        "Curved paths never expose bend commands"
+    );
+
+    // Flex + Over: the default waypoints count towards the limit, reset needs stored ones.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Path(flex.clone()),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Гибкая тропа · 2 дня");
+    assert!(menu_item(&model, "Гибкая").active);
+    assert!(!menu_item(&model, "Изгибистая").active);
+    assert!(!menu_item(&model, "Угловая").active);
+    assert!(menu_item(&model, "По картинке").active);
+    assert!(!menu_item(&model, "В обход").active);
+    let add = menu_item(&model, "Добавить изгиб");
+    assert_eq!(add.kind, ContextMenuItemKind::Action);
+    assert!(add.enabled);
+    assert!(!add.danger);
+    assert_eq!(add.command, Some(ContextCommand::AddWaypoint(flex.clone())));
+    let reset = menu_item(&model, "Сбросить изгиб");
+    assert!(!reset.enabled, "empty stored waypoints cannot be reset");
+    assert!(!reset.is_actionable());
+    assert_eq!(
+        reset.command,
+        Some(ContextCommand::ResetWaypoints(flex.clone()))
+    );
+    let reset_index = menu_index(&model, "Сбросить изгиб");
+    assert!(!model.actionable_indices().contains(&reset_index));
+
+    // Stored waypoints enable reset; reaching MAX_WAYPOINTS disables adding.
+    let mut stored = project.clone();
+    set_path_waypoints(
+        &mut stored,
+        &flex,
+        vec![
+            PathWaypoint {
+                along: 0.3,
+                across: 0.1,
+            };
+            3
+        ],
+    );
+    let model = context_menu_for(
+        &stored,
+        &ContextTarget::Path(flex.clone()),
+        &Selection::None,
+    );
+    assert!(menu_item(&model, "Добавить изгиб").enabled);
+    assert!(menu_item(&model, "Сбросить изгиб").enabled);
+    assert_eq!(
+        menu_command(&model, "Сбросить изгиб"),
+        ContextCommand::ResetWaypoints(flex.clone())
+    );
+    assert!(model.actionable_indices().contains(&reset_index));
+
+    set_path_waypoints(
+        &mut stored,
+        &flex,
+        vec![
+            PathWaypoint {
+                along: 0.5,
+                across: 0.0,
+            };
+            MAX_WAYPOINTS
+        ],
+    );
+    let model = context_menu_for(
+        &stored,
+        &ContextTarget::Path(flex.clone()),
+        &Selection::None,
+    );
+    let add = menu_item(&model, "Добавить изгиб");
+    assert!(!add.enabled, "MAX_WAYPOINTS reached");
+    assert!(!add.is_actionable());
+    assert!(menu_item(&model, "Сбросить изгиб").enabled);
+    assert!(
+        !model
+            .actionable_indices()
+            .contains(&menu_index(&model, "Добавить изгиб"))
+    );
+
+    // Angular + Over: default orthogonal knee counts as two effective waypoints.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Path(angular.clone()),
+        &Selection::None,
+    );
+    assert!(menu_item(&model, "Угловая").active);
+    assert!(!menu_item(&model, "Гибкая").active);
+    assert!(menu_item(&model, "По картинке").active);
+    assert_eq!(
+        menu_command(&model, "Добавить изгиб"),
+        ContextCommand::AddWaypoint(angular.clone())
+    );
+    assert!(menu_item(&model, "Добавить изгиб").enabled);
+    assert!(!menu_item(&model, "Сбросить изгиб").enabled);
+
+    // Around hides bend commands for every shape, including Flex and Angular.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Path(around.clone()),
+        &Selection::None,
+    );
+    assert!(menu_item(&model, "Изгибистая").active);
+    assert!(menu_item(&model, "В обход").active);
+    assert!(!menu_item(&model, "По картинке").active);
+    assert!(!has_bend_items(&model));
+
+    let mut routed = project.clone();
+    set_path_routing(&mut routed, &flex, PathRouting::Around);
+    let model = context_menu_for(
+        &routed,
+        &ContextTarget::Path(flex.clone()),
+        &Selection::None,
+    );
+    assert!(menu_item(&model, "Гибкая").active);
+    assert!(menu_item(&model, "В обход").active);
+    assert!(!menu_item(&model, "По картинке").active);
+    assert!(
+        !has_bend_items(&model),
+        "Flex around obstacles has no bend commands"
+    );
+
+    set_path_routing(&mut routed, &angular, PathRouting::Around);
+    let model = context_menu_for(
+        &routed,
+        &ContextTarget::Path(angular.clone()),
+        &Selection::None,
+    );
+    assert!(menu_item(&model, "Угловая").active);
+    assert!(menu_item(&model, "В обход").active);
+    assert!(
+        !has_bend_items(&model),
+        "Angular around obstacles has no bend commands"
+    );
+}
+
+#[test]
+fn context_menu_note_tone_attachment_and_group_items() {
+    let project = demo_project();
+    let note_1 = NoteId::from("note-1");
+    let note_2 = NoteId::from("note-2");
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let grp_1 = GroupId::from("grp-1");
+
+    // Attached grouped note: detach + attach choices, current location disabled.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Note(note_1.clone()),
+        &Selection::Note(note_1.clone()),
+    );
+    assert_eq!(model.kicker, "Заметка Мастера");
+    assert_eq!(model.name, "Слух из таверны");
+    assert_eq!(
+        menu_sections(&model),
+        vec!["Тон заметки", "Прикрепить к…", "Слой", "Группа"]
+    );
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Открыть свойства",
+            "Редактировать заголовок",
+            "Пергамент",
+            "Ночная",
+            "Печать",
+            "Открепить",
+            "Старый перевал",
+            "Северная гавань",
+            "Наверх",
+            "Выше",
+            "Ниже",
+            "Вниз",
+            "Разгруппировать",
+            "Удалить заметку",
+        ]
+    );
+    assert_eq!(
+        menu_command(&model, "Открыть свойства"),
+        ContextCommand::OpenProperties
+    );
+    assert_eq!(
+        menu_command(&model, "Редактировать заголовок"),
+        ContextCommand::EditNoteTitle(note_1.clone())
+    );
+    for (label, tone, active) in [
+        ("Пергамент", NoteTone::Parchment, true),
+        ("Ночная", NoteTone::Ink, false),
+        ("Печать", NoteTone::Wine, false),
+    ] {
+        let choice = menu_item(&model, label);
+        assert_eq!(choice.kind, ContextMenuItemKind::Choice, "{label}");
+        assert_eq!(choice.active, active, "{label}");
+        assert!(choice.enabled, "{label}");
+        assert_eq!(
+            choice.command,
+            Some(ContextCommand::SetNoteTone(note_1.clone(), tone)),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        menu_command(&model, "Открепить"),
+        ContextCommand::DetachNote(note_1.clone())
+    );
+    let current = menu_item(&model, "Старый перевал");
+    assert_eq!(current.kind, ContextMenuItemKind::Choice);
+    assert!(current.active);
+    assert!(!current.enabled, "current attachment location is disabled");
+    assert_eq!(
+        current.command,
+        Some(ContextCommand::AttachNote {
+            note_id: note_1.clone(),
+            location_id: loc_a.clone(),
+        })
+    );
+    let other = menu_item(&model, "Северная гавань");
+    assert!(!other.active);
+    assert!(other.enabled);
+    assert_eq!(
+        other.command,
+        Some(ContextCommand::AttachNote {
+            note_id: note_1.clone(),
+            location_id: loc_b.clone(),
+        })
+    );
+    assert_eq!(
+        menu_command(&model, "Разгруппировать"),
+        ContextCommand::Ungroup(grp_1.clone())
+    );
+    let delete = menu_item(&model, "Удалить заметку");
+    assert!(delete.danger);
+    assert_eq!(
+        delete.command,
+        Some(ContextCommand::DeleteNote(note_1.clone()))
+    );
+    assert!(model.items.iter().all(|item| item.label != "Сгруппировать"));
+
+    // Free note: no detach, both locations enabled and inactive.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Note(note_2.clone()),
+        &Selection::Note(note_2.clone()),
+    );
+    assert_eq!(model.name, "Тайна обсерватории");
+    assert_eq!(
+        menu_sections(&model),
+        vec!["Тон заметки", "Прикрепить к…", "Слой"]
+    );
+    assert!(model.items.iter().all(|item| {
+        item.label != "Открепить"
+            && item.label != "Разгруппировать"
+            && item.label != "Сгруппировать"
+    }));
+    assert!(menu_item(&model, "Ночная").active);
+    assert!(!menu_item(&model, "Пергамент").active);
+    assert!(!menu_item(&model, "Печать").active);
+    for (label, location_id) in [
+        ("Старый перевал", loc_a.clone()),
+        ("Северная гавань", loc_b.clone()),
+    ] {
+        let choice = menu_item(&model, label);
+        assert_eq!(choice.kind, ContextMenuItemKind::Choice, "{label}");
+        assert!(choice.enabled, "{label}");
+        assert!(!choice.active, "{label}");
+        assert_eq!(
+            choice.command,
+            Some(ContextCommand::AttachNote {
+                note_id: note_2.clone(),
+                location_id,
+            }),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        menu_command(&model, "Удалить заметку"),
+        ContextCommand::DeleteNote(note_2.clone())
+    );
+
+    // With no locations in the project the attach section disappears entirely.
+    let mut no_locations = project.clone();
+    no_locations.locations.clear();
+    no_locations.paths.clear();
+    let free = context_menu_for(
+        &no_locations,
+        &ContextTarget::Note(note_2.clone()),
+        &Selection::Note(note_2.clone()),
+    );
+    assert_eq!(menu_sections(&free), vec!["Тон заметки", "Слой"]);
+    assert!(
+        free.items
+            .iter()
+            .all(|item| item.label != "Прикрепить к…" && item.label != "Открепить")
+    );
+    let attached = context_menu_for(
+        &no_locations,
+        &ContextTarget::Note(note_1.clone()),
+        &Selection::Note(note_1.clone()),
+    );
+    assert!(attached.items.iter().any(|item| item.label == "Открепить"));
+    assert!(
+        attached
+            .items
+            .iter()
+            .all(|item| item.label != "Прикрепить к…")
+    );
+
+    // A multi selection including the note offers grouping next to ungrouping.
+    let multi = Selection::Multi(HashSet::from([
+        BlockRef::Note(note_1.clone()),
+        BlockRef::Note(note_2.clone()),
+    ]));
+    let model = context_menu_for(&project, &ContextTarget::Note(note_1.clone()), &multi);
+    assert_eq!(menu_sections(&model).last(), Some(&"Группа"));
+    assert_eq!(
+        menu_command(&model, "Сгруппировать"),
+        ContextCommand::GroupSelection
+    );
+    assert!(menu_item(&model, "Сгруппировать").enabled);
+    assert_eq!(
+        menu_command(&model, "Разгруппировать"),
+        ContextCommand::Ungroup(grp_1.clone())
+    );
+}
+
+#[test]
+fn context_menu_group_multi_and_canvas_composition() {
+    let project = demo_project();
+    let grp_1 = GroupId::from("grp-1");
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_1 = NoteId::from("note-1");
+    let note_2 = NoteId::from("note-2");
+    let way_curved = PathId::from("way-curved");
+    let pin_a = AnchorId::from("pin-a");
+
+    // Group menu.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Group(grp_1.clone()),
+        &Selection::Group(grp_1.clone()),
+    );
+    assert_eq!(model.kicker, "Группа");
+    assert_eq!(model.name, "Северный путь");
+    assert_eq!(menu_sections(&model), vec!["Слой"]);
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Свойства группы",
+            "Переименовать",
+            "Наверх",
+            "Выше",
+            "Ниже",
+            "Вниз",
+            "Разгруппировать",
+        ]
+    );
+    assert_eq!(
+        menu_command(&model, "Свойства группы"),
+        ContextCommand::OpenProperties
+    );
+    assert_eq!(
+        menu_command(&model, "Переименовать"),
+        ContextCommand::RenameGroup(grp_1.clone())
+    );
+    assert_eq!(
+        menu_command(&model, "Разгруппировать"),
+        ContextCommand::Ungroup(grp_1.clone())
+    );
+    assert!(model.items.iter().all(|item| !item.danger));
+
+    // Multi selection whose blocks already share a group: ungroup and regroup.
+    let grouped_blocks = vec![
+        BlockRef::Location(loc_a.clone()),
+        BlockRef::Note(note_1.clone()),
+    ];
+    let grouped_set: HashSet<BlockRef> = grouped_blocks.clone().into_iter().collect();
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Multi(grouped_blocks.clone()),
+        &Selection::Multi(grouped_set.clone()),
+    );
+    assert_eq!(model.kicker, "Выделение");
+    assert_eq!(model.name, "2 блока");
+    assert_eq!(model.target, ContextTarget::Multi(grouped_blocks));
+    assert_eq!(menu_sections(&model), vec!["Слой"]);
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Открыть свойства",
+            "Наверх",
+            "Выше",
+            "Ниже",
+            "Вниз",
+            "Разгруппировать",
+            "Сгруппировать",
+        ]
+    );
+    assert_eq!(
+        menu_command(&model, "Открыть свойства"),
+        ContextCommand::OpenProperties
+    );
+    assert_eq!(
+        menu_command(&model, "Разгруппировать"),
+        ContextCommand::Ungroup(grp_1.clone())
+    );
+    assert_eq!(
+        menu_command(&model, "Сгруппировать"),
+        ContextCommand::GroupSelection
+    );
+    assert!(menu_item(&model, "Сгруппировать").enabled);
+
+    // Multi of ungrouped blocks: duplicates are removed and blocks are sorted.
+    let duplicate_blocks = vec![
+        BlockRef::Note(note_2.clone()),
+        BlockRef::Location(loc_b.clone()),
+        BlockRef::Note(note_2.clone()),
+    ];
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Multi(duplicate_blocks),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "2 блока");
+    assert_eq!(
+        model.target,
+        ContextTarget::Multi(vec![
+            BlockRef::Location(loc_b.clone()),
+            BlockRef::Note(note_2.clone()),
+        ])
+    );
+    assert!(
+        model
+            .items
+            .iter()
+            .all(|item| item.label != "Разгруппировать")
+    );
+    assert!(menu_item(&model, "Сгруппировать").enabled);
+
+    // Russian pluralisation of the multi-selection header.
+    for (count, expected) in [
+        (1usize, "1 блок"),
+        (2, "2 блока"),
+        (3, "3 блока"),
+        (4, "4 блока"),
+        (5, "5 блоков"),
+        (11, "11 блоков"),
+        (12, "12 блоков"),
+        (14, "14 блоков"),
+        (21, "21 блок"),
+        (22, "22 блока"),
+        (25, "25 блоков"),
+        (101, "101 блок"),
+        (111, "111 блоков"),
+    ] {
+        let blocks: Vec<BlockRef> = (0..count)
+            .map(|index| BlockRef::Note(NoteId::from(format!("note-ph-{index}"))))
+            .collect();
+        let model = context_menu_for(&project, &ContextTarget::Multi(blocks), &Selection::None);
+        assert_eq!(model.name, expected, "count {count}");
+    }
+
+    // Group limit disables grouping in the multi menu and in the canvas menu.
+    let full = project_with_max_groups();
+    let ungrouped_blocks = vec![
+        BlockRef::Location(loc_b.clone()),
+        BlockRef::Note(note_2.clone()),
+    ];
+    let ungrouped_set: HashSet<BlockRef> = ungrouped_blocks.clone().into_iter().collect();
+    let ungrouped = Selection::Multi(ungrouped_set);
+    let model = context_menu_for(&full, &ContextTarget::Multi(ungrouped_blocks), &ungrouped);
+    let group = menu_item(&model, "Сгруппировать");
+    assert!(!group.enabled);
+    assert!(!group.is_actionable());
+    assert!(
+        !model
+            .actionable_indices()
+            .contains(&menu_index(&model, "Сгруппировать"))
+    );
+
+    // Canvas menu without selection.
+    let world_point = [120.5, -40.25];
+    let canvas_target = ContextTarget::Canvas { world: world_point };
+    let model = context_menu_for(&project, &canvas_target, &Selection::None);
+    assert_eq!(model.target, canvas_target);
+    assert_eq!(model.kicker, "Полотно");
+    assert_eq!(model.name, "Земли Семи Ветров");
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Создать заметку здесь",
+            "Добавить изображение",
+            "Вписать весь атлас",
+            "Масштаб 100%",
+        ]
+    );
+    assert!(menu_sections(&model).is_empty());
+    assert_eq!(
+        menu_command(&model, "Создать заметку здесь"),
+        ContextCommand::CreateNoteAt { world: world_point }
+    );
+    assert_eq!(
+        menu_command(&model, "Добавить изображение"),
+        ContextCommand::AddImage
+    );
+    assert_eq!(
+        menu_command(&model, "Вписать весь атлас"),
+        ContextCommand::FitAtlas
+    );
+    assert_eq!(
+        menu_command(&model, "Масштаб 100%"),
+        ContextCommand::ZoomReset
+    );
+    assert_eq!(
+        menu_item(&model, "Вписать весь атлас").hint.as_deref(),
+        Some("F")
+    );
+    assert!(model.items.iter().all(|item| !item.danger));
+
+    // Canvas menu with a selection keeps it and adds layer/group commands.
+    let model = context_menu_for(
+        &project,
+        &canvas_target,
+        &Selection::Location(loc_b.clone()),
+    );
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Создать заметку здесь",
+            "Добавить изображение",
+            "Вписать весь атлас",
+            "Масштаб 100%",
+            "Наверх",
+            "Выше",
+            "Ниже",
+            "Вниз",
+        ]
+    );
+    assert_eq!(menu_sections(&model), vec!["Слой"]);
+    assert!(model.items.iter().all(|item| {
+        item.label != "Разгруппировать" && item.label != "Сгруппировать"
+    }));
+
+    let model = context_menu_for(
+        &project,
+        &canvas_target,
+        &Selection::Path(way_curved.clone()),
+    );
+    assert_eq!(menu_sections(&model), vec!["Слой"]);
+    assert_eq!(
+        menu_command(&model, "Вниз"),
+        ContextCommand::ZOrder(ZOrderCommand::SendToBack)
+    );
+
+    let model = context_menu_for(&project, &canvas_target, &Selection::Anchor(pin_a.clone()));
+    assert_eq!(
+        menu_labels(&model),
+        vec![
+            "Создать заметку здесь",
+            "Добавить изображение",
+            "Вписать весь атлас",
+            "Масштаб 100%",
+        ]
+    );
+    assert!(menu_sections(&model).is_empty());
+
+    let model = context_menu_for(&project, &canvas_target, &Selection::Group(grp_1.clone()));
+    assert_eq!(menu_sections(&model), vec!["Слой", "Группа"]);
+    assert_eq!(
+        menu_command(&model, "Разгруппировать"),
+        ContextCommand::Ungroup(grp_1.clone())
+    );
+    assert!(model.items.iter().all(|item| item.label != "Сгруппировать"));
+    assert_eq!(
+        model.items.last().map(|item| item.label.as_str()),
+        Some("Разгруппировать")
+    );
+
+    let model = context_menu_for(&project, &canvas_target, &Selection::Note(note_1.clone()));
+    assert_eq!(menu_sections(&model), vec!["Слой", "Группа"]);
+    assert_eq!(
+        menu_command(&model, "Разгруппировать"),
+        ContextCommand::Ungroup(grp_1.clone())
+    );
+
+    let grouped_set = Selection::Multi(grouped_set);
+    let model = context_menu_for(&project, &canvas_target, &grouped_set);
+    assert_eq!(menu_sections(&model), vec!["Слой", "Группа"]);
+    assert_eq!(
+        menu_command(&model, "Разгруппировать"),
+        ContextCommand::Ungroup(grp_1.clone())
+    );
+    assert_eq!(
+        menu_command(&model, "Сгруппировать"),
+        ContextCommand::GroupSelection
+    );
+    assert!(menu_item(&model, "Сгруппировать").enabled);
+    assert_eq!(
+        model.items.last().map(|item| item.label.as_str()),
+        Some("Сгруппировать")
+    );
+
+    let model = context_menu_for(&project, &canvas_target, &ungrouped);
+    assert_eq!(menu_sections(&model), vec!["Слой", "Группа"]);
+    assert!(
+        model
+            .items
+            .iter()
+            .all(|item| item.label != "Разгруппировать")
+    );
+    assert!(menu_item(&model, "Сгруппировать").enabled);
+    let model = context_menu_for(&full, &canvas_target, &ungrouped);
+    assert!(!menu_item(&model, "Сгруппировать").enabled);
+    assert!(!menu_item(&model, "Сгруппировать").is_actionable());
+}
+
+#[test]
+fn context_menu_missing_targets_fall_back_to_the_canvas_menu() {
+    let project = demo_project();
+    let fallback = ContextTarget::Canvas { world: [0.0, 0.0] };
+    for target in [
+        ContextTarget::Location(LocationId::from("loc-missing")),
+        ContextTarget::Anchor(AnchorId::from("pin-missing")),
+        ContextTarget::Path(PathId::from("way-missing")),
+        ContextTarget::Note(NoteId::from("note-missing")),
+        ContextTarget::Group(GroupId::from("grp-missing")),
+    ] {
+        let model = context_menu_for(&project, &target, &Selection::None);
+        assert_eq!(model.target, fallback, "target {target:?}");
+        assert_eq!(model.kicker, "Полотно", "target {target:?}");
+        assert_eq!(
+            menu_labels(&model),
+            vec![
+                "Создать заметку здесь",
+                "Добавить изображение",
+                "Вписать весь атлас",
+                "Масштаб 100%",
+            ],
+            "target {target:?}"
+        );
+    }
+
+    // A stale note target still honours the current selection for layer commands.
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Note(NoteId::from("note-missing")),
+        &Selection::Location(LocationId::from("loc-b")),
+    );
+    assert_eq!(model.target, fallback);
+    assert_eq!(menu_sections(&model), vec!["Слой"]);
+    assert!(model.items.iter().any(|item| item.label == "Наверх"));
+}
+
+#[test]
+fn context_menu_names_fall_back_for_blank_titles_and_trim_whitespace() {
+    let mut project = demo_project();
+    project.title = "   ".to_owned();
+    project.locations[0].title = "   ".to_owned();
+    project.locations[0].anchors[0].name = String::new();
+    project.notes[1].title = "  ".to_owned();
+    project.groups[0].name = "   ".to_owned();
+    let curved = PathId::from("way-curved");
+    let flex = PathId::from("way-flex");
+    for path in &mut project.paths {
+        if path.id == curved {
+            path.name = "  ".to_owned();
+            path.duration = "   ".to_owned();
+        }
+        if path.id == flex {
+            path.name = "  Гибкая тропа  ".to_owned();
+            path.duration = " 48 ч ".to_owned();
+        }
+    }
+
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Location(LocationId::from("loc-a")),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Без названия");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Anchor(AnchorId::from("pin-a")),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Точка");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Note(NoteId::from("note-2")),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Без названия");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Group(GroupId::from("grp-1")),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Группа");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Canvas { world: [0.0, 0.0] },
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Без названия");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Path(curved.clone()),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Без названия");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Path(flex.clone()),
+        &Selection::None,
+    );
+    assert_eq!(model.name, "Гибкая тропа · 48 ч");
+}
+
+#[test]
+fn context_menu_keyboard_navigation_cycles_and_activates_actionable_items() {
+    let project = demo_project();
+    let loc_b = LocationId::from("loc-b");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Location(loc_b.clone()),
+        &Selection::None,
+    );
+    let expected_indices = vec![0usize, 1, 2, 5, 6, 7, 8, 10];
+    assert_eq!(model.actionable_indices(), expected_indices);
+    assert_eq!(model.first_actionable(), Some(0));
+    assert_eq!(model.last_actionable(), Some(10));
+    let mut state = ContextMenuState::open(model.clone(), pos2(100.0, 100.0));
+    assert!(state.fresh);
+    assert!(state.rect.is_none());
+    assert!(state.bounds.is_none());
+    assert_eq!(state.highlighted, Some(0));
+    assert_eq!(
+        state.highlighted_command(),
+        Some(&ContextCommand::OpenProperties)
+    );
+    assert_eq!(state.model(), model);
+
+    // ArrowDown walks every actionable item and wraps around.
+    let mut visited = vec![0usize];
+    for expected in &expected_indices[1..] {
+        assert_eq!(
+            menu_key_action(&mut state, Key::ArrowDown),
+            MenuKeyAction::MoveHighlight
+        );
+        assert_eq!(state.highlighted, Some(*expected));
+        visited.push(*expected);
+    }
+    assert_eq!(visited, expected_indices);
+    assert_eq!(
+        menu_key_action(&mut state, Key::ArrowDown),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(
+        state.highlighted,
+        Some(0),
+        "ArrowDown wraps to the first item"
+    );
+
+    // ArrowUp walks backwards and wraps from the first to the last item.
+    assert_eq!(
+        menu_key_action(&mut state, Key::ArrowUp),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(
+        state.highlighted,
+        Some(10),
+        "ArrowUp wraps to the last item"
+    );
+    for expected in expected_indices.iter().rev().skip(1) {
+        assert_eq!(
+            menu_key_action(&mut state, Key::ArrowUp),
+            MenuKeyAction::MoveHighlight
+        );
+        assert_eq!(state.highlighted, Some(*expected));
+    }
+    assert_eq!(state.highlighted, Some(0));
+
+    // Home/End jump to the first/last actionable items; Enter/Space activate.
+    assert_eq!(
+        menu_key_action(&mut state, Key::End),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(state.highlighted, Some(10));
+    assert_eq!(
+        state.highlighted_command(),
+        Some(&ContextCommand::DeleteLocation(loc_b.clone()))
+    );
+    assert_eq!(
+        menu_key_action(&mut state, Key::Space),
+        MenuKeyAction::Activate(ContextCommand::DeleteLocation(loc_b.clone()))
+    );
+    assert_eq!(
+        state.highlighted,
+        Some(10),
+        "activation does not move the highlight"
+    );
+    assert_eq!(
+        menu_key_action(&mut state, Key::Home),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(state.highlighted, Some(0));
+    assert_eq!(
+        menu_key_action(&mut state, Key::Enter),
+        MenuKeyAction::Activate(ContextCommand::OpenProperties)
+    );
+
+    // Esc/Tab close without changing the highlight; unrelated keys also close.
+    assert_eq!(
+        menu_key_action(&mut state, Key::End),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(
+        menu_key_action(&mut state, Key::Escape),
+        MenuKeyAction::Close
+    );
+    assert_eq!(menu_key_action(&mut state, Key::Tab), MenuKeyAction::Close);
+    assert_eq!(
+        menu_key_action(&mut state, Key::ArrowLeft),
+        MenuKeyAction::Close
+    );
+    assert_eq!(state.highlighted, Some(10));
+}
+
+#[test]
+fn context_menu_keyboard_skips_disabled_items_and_handles_empty_menus() {
+    let project = demo_project();
+    let flex = PathId::from("way-flex");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Path(flex.clone()),
+        &Selection::None,
+    );
+    let expected = vec![0usize, 2, 3, 4, 6, 7, 9, 10, 14, 15, 16, 17, 19];
+    assert_eq!(model.actionable_indices(), expected);
+    let disabled = menu_index(&model, "Сбросить изгиб");
+    assert_eq!(disabled, 11);
+    assert!(!model.items[disabled].enabled);
+    assert!(
+        model.items[disabled].command.is_some(),
+        "disabled item still carries its command"
+    );
+    assert!(!model.actionable_indices().contains(&disabled));
+    let mut state = ContextMenuState::open(model.clone(), pos2(10.0, 10.0));
+    assert_eq!(state.highlighted, Some(0));
+    for _ in 0..expected.len() {
+        assert_eq!(
+            menu_key_action(&mut state, Key::ArrowDown),
+            MenuKeyAction::MoveHighlight
+        );
+        assert_ne!(
+            state.highlighted,
+            Some(disabled),
+            "disabled item must never be highlighted"
+        );
+        assert!(
+            state
+                .highlighted
+                .is_some_and(|index| model.items[index].is_actionable())
+        );
+    }
+    assert_eq!(
+        state.highlighted,
+        Some(0),
+        "full cycle returns to the first actionable item"
+    );
+
+    // The disabled reset between "Добавить изгиб" and the layer commands is skipped.
+    state.highlighted = Some(10);
+    assert_eq!(
+        state.highlighted_command(),
+        Some(&ContextCommand::AddWaypoint(flex.clone()))
+    );
+    assert_eq!(
+        menu_key_action(&mut state, Key::ArrowDown),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(state.highlighted, Some(14));
+    assert_eq!(
+        menu_key_action(&mut state, Key::ArrowUp),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(state.highlighted, Some(10));
+
+    // Enter/Space on a non-actionable index are ignored.
+    state.highlighted = Some(disabled);
+    assert!(state.highlighted_command().is_none());
+    assert_eq!(
+        menu_key_action(&mut state, Key::Enter),
+        MenuKeyAction::Ignore
+    );
+    assert_eq!(
+        menu_key_action(&mut state, Key::Space),
+        MenuKeyAction::Ignore
+    );
+    state.highlighted = Some(1);
+    assert!(state.highlighted_command().is_none());
+    assert_eq!(
+        menu_key_action(&mut state, Key::Enter),
+        MenuKeyAction::Ignore
+    );
+
+    // A menu with no actionable items highlights nothing and ignores Enter/Space.
+    let empty_model = ContextMenuModel {
+        target: ContextTarget::Canvas { world: [0.0, 0.0] },
+        kicker: "Полотно".to_owned(),
+        name: "Тест".to_owned(),
+        items: vec![
+            ContextMenuItem::section("Слой"),
+            ContextMenuItem::action("Недоступно", ContextCommand::FitAtlas).enabled(false),
+            ContextMenuItem::separator(),
+        ],
+    };
+    assert!(empty_model.actionable_indices().is_empty());
+    assert!(empty_model.first_actionable().is_none());
+    assert!(empty_model.last_actionable().is_none());
+    let mut empty_state = ContextMenuState::open(empty_model, pos2(0.0, 0.0));
+    assert!(empty_state.highlighted.is_none());
+    assert!(empty_state.highlighted_command().is_none());
+    for key in [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End] {
+        assert_eq!(
+            menu_key_action(&mut empty_state, key),
+            MenuKeyAction::MoveHighlight
+        );
+        assert!(empty_state.highlighted.is_none());
+    }
+    assert_eq!(
+        menu_key_action(&mut empty_state, Key::Enter),
+        MenuKeyAction::Ignore
+    );
+    assert_eq!(
+        menu_key_action(&mut empty_state, Key::Space),
+        MenuKeyAction::Ignore
+    );
+    assert_eq!(
+        menu_key_action(&mut empty_state, Key::Escape),
+        MenuKeyAction::Close
+    );
+    assert_eq!(
+        menu_key_action(&mut empty_state, Key::Tab),
+        MenuKeyAction::Close
+    );
+}
+
+#[test]
+fn context_menu_item_builders_and_actionability() {
+    let action = ContextMenuItem::action("Наверх", ContextCommand::FitAtlas);
+    assert_eq!(action.kind, ContextMenuItemKind::Action);
+    assert!(action.enabled);
+    assert!(action.is_actionable());
+    assert!(!action.active);
+    assert!(!action.danger);
+    assert!(action.hint.is_none());
+    assert_eq!(action.command, Some(ContextCommand::FitAtlas));
+
+    let disabled = ContextMenuItem::action("Недоступно", ContextCommand::FitAtlas).enabled(false);
+    assert!(!disabled.is_actionable());
+
+    let choice = ContextMenuItem::choice(
+        "Гибкая",
+        ContextCommand::SetPathShape(PathId::from("way-flex"), PathShape::Flex),
+        true,
+    );
+    assert_eq!(choice.kind, ContextMenuItemKind::Choice);
+    assert!(choice.active);
+    assert!(choice.enabled);
+    assert!(choice.is_actionable());
+    let disabled_choice =
+        ContextMenuItem::choice("Занято", ContextCommand::AddImage, true).enabled(false);
+    assert!(disabled_choice.active);
+    assert!(!disabled_choice.is_actionable());
+
+    let danger = ContextMenuItem::action(
+        "Удалить путь",
+        ContextCommand::DeletePath(PathId::from("way-curved")),
+    )
+    .danger()
+    .hint("Del");
+    assert!(danger.danger);
+    assert_eq!(danger.hint.as_deref(), Some("Del"));
+    assert!(danger.is_actionable());
+
+    let section = ContextMenuItem::section("Слой");
+    assert_eq!(section.kind, ContextMenuItemKind::Section);
+    assert!(section.command.is_none());
+    assert!(!section.enabled);
+    assert!(!section.is_actionable());
+
+    let separator = ContextMenuItem::separator();
+    assert_eq!(separator.kind, ContextMenuItemKind::Separator);
+    assert_eq!(separator.label, "");
+    assert!(separator.command.is_none());
+    assert!(!separator.enabled);
+    assert!(!separator.is_actionable());
+
+    let model = ContextMenuModel {
+        target: ContextTarget::Canvas { world: [0.0, 0.0] },
+        kicker: "Полотно".to_owned(),
+        name: "Тест".to_owned(),
+        items: vec![
+            action,
+            disabled,
+            choice,
+            disabled_choice,
+            danger,
+            section,
+            separator,
+        ],
+    };
+    assert_eq!(model.actionable_indices(), vec![0, 2, 4]);
+    assert_eq!(model.first_actionable(), Some(0));
+    assert_eq!(model.last_actionable(), Some(4));
+    let mut state = ContextMenuState::open(model, pos2(1.0, 2.0));
+    assert_eq!(state.highlighted, Some(0));
+    state.highlight_last();
+    assert_eq!(state.highlighted, Some(4));
+    state.highlight_first();
+    assert_eq!(state.highlighted, Some(0));
+    state.highlight_prev();
+    assert_eq!(state.highlighted, Some(4));
+    state.highlight_next();
+    assert_eq!(state.highlighted, Some(0));
+}
+
+#[test]
+fn context_menu_geometry_helpers_measure_and_clamp() {
+    let items = vec![
+        ContextMenuItem::action("А", ContextCommand::FitAtlas),
+        ContextMenuItem::choice("Б", ContextCommand::ZoomReset, true),
+        ContextMenuItem::section("В"),
+        ContextMenuItem::separator(),
+    ];
+    assert_eq!(
+        context_menu_height(&items),
+        CONTEXT_MENU_PADDING * 2.0
+            + CONTEXT_HEADER_HEIGHT
+            + CONTEXT_ITEM_HEIGHT * 2.0
+            + CONTEXT_SECTION_HEIGHT
+            + CONTEXT_SEPARATOR_HEIGHT
+    );
+    assert_eq!(context_menu_height(&items), 150.0);
+
+    let project = demo_project();
+    let canvas_model = context_menu_for(
+        &project,
+        &ContextTarget::Canvas { world: [0.0, 0.0] },
+        &Selection::None,
+    );
+    assert_eq!(context_menu_height(&canvas_model.items), 182.0);
+    let flex_model = context_menu_for(
+        &project,
+        &ContextTarget::Path(PathId::from("way-flex")),
+        &Selection::None,
+    );
+    assert_eq!(context_menu_height(&flex_model.items), 582.0);
+
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+    let size = vec2(CONTEXT_MENU_WIDTH, 300.0);
+    // Inside the window the menu opens 2 px below/right of the cursor.
+    assert_eq!(
+        clamp_menu_pos(pos2(100.0, 100.0), size, bounds),
+        pos2(102.0, 102.0)
+    );
+    assert_eq!(
+        clamp_menu_pos(pos2(1192.0, 590.0), size, bounds),
+        pos2(1194.0, 592.0)
+    );
+    // Near the right/bottom edges it is pulled back with an 8 px margin.
+    assert_eq!(
+        clamp_menu_pos(pos2(1430.0, 890.0), size, bounds),
+        pos2(1194.0, 592.0)
+    );
+    // Near the left/top edges it keeps the 8 px margin.
+    assert_eq!(clamp_menu_pos(pos2(0.0, 0.0), size, bounds), pos2(8.0, 8.0));
+    assert_eq!(
+        clamp_menu_pos(pos2(-50.0, -50.0), size, bounds),
+        pos2(8.0, 8.0)
+    );
+    // Non-finite anchors fall back to the top-left margin.
+    assert_eq!(
+        clamp_menu_pos(pos2(f32::NAN, f32::INFINITY), size, bounds),
+        pos2(8.0, 8.0)
+    );
+    assert_eq!(
+        clamp_menu_pos(pos2(f32::NEG_INFINITY, f32::NAN), size, bounds),
+        pos2(8.0, 8.0)
+    );
+
+    let shifted = Rect::from_min_size(pos2(100.0, 50.0), vec2(800.0, 600.0));
+    assert_eq!(
+        clamp_menu_pos(pos2(900.0, 700.0), size, shifted),
+        pos2(654.0, 342.0)
+    );
+    assert_eq!(
+        clamp_menu_pos(pos2(0.0, 0.0), size, shifted),
+        pos2(108.0, 58.0)
+    );
+
+    // A window smaller than the menu still pins the menu to the top-left margin.
+    let tiny = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+    assert_eq!(
+        clamp_menu_pos(pos2(100.0, 50.0), vec2(CONTEXT_MENU_WIDTH, 300.0), tiny),
+        pos2(8.0, 8.0)
+    );
+}
+
+// ----------------------------------------------------------------------
+// Task 10: ввод полотна (hit-testing, выбор, drag, панорама, зум, инструменты)
+// ----------------------------------------------------------------------
+
+use crate::app::actions::LayerRef;
+use crate::app::state::{InlineEdit, InlineTarget, SelectModifiers, ToastKind, Tool};
+use crate::canvas::input::{
+    ANCHOR_UV_MARGIN, AnchorGhost, CanvasHover, CanvasInput, CanvasKey, CanvasState, DeleteAction,
+    InputOutcome, PointerCapture, cancel_pending_delete, confirm_pending_delete, fit_atlas,
+    ghost_at, handle_canvas_input, project_bounds, read_canvas_input, reset_zoom_100, zoom_by,
+    zoom_camera_at,
+};
+use crate::canvas::tool_rail::{TOOL_BUTTONS, hint_text, show_tool_rail, tool_rail_layout};
+use crate::geometry::{
+    DEFAULT_BEND, MAX_ZOOM, MIN_ZOOM, layout_path_labels, path_geometry,
+    resolved_waypoint_positions, wheel_zoom_factor,
+};
+use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase};
+
+fn input_viewport() -> Rect {
+    Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))
+}
+
+fn input_tab() -> AtlasTab {
+    menu_tab(demo_project())
+}
+
+fn screen_at(tab: &AtlasTab, world: [f32; 2]) -> Pos2 {
+    let viewport = input_viewport();
+    let screen = tab.camera.world_to_screen(world);
+    pos2(viewport.min.x + screen[0], viewport.min.y + screen[1])
+}
+
+fn hover_world(tab: &mut AtlasTab, state: &mut CanvasState, world: [f32; 2]) -> InputOutcome {
+    let pointer = screen_at(tab, world);
+    let input = CanvasInput::hover(pointer);
+    handle_canvas_input(tab, state, input_viewport(), &input)
+}
+
+fn click_world(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    world: [f32; 2],
+    modifiers: SelectModifiers,
+) -> InputOutcome {
+    let pointer = screen_at(tab, world);
+    let input = CanvasInput::click(pointer, modifiers);
+    handle_canvas_input(tab, state, input_viewport(), &input)
+}
+
+fn press_world(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    world: [f32; 2],
+    modifiers: SelectModifiers,
+) -> InputOutcome {
+    let pointer = screen_at(tab, world);
+    let input = CanvasInput::press(pointer, modifiers);
+    handle_canvas_input(tab, state, input_viewport(), &input)
+}
+
+fn drag_world(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    world: [f32; 2],
+    modifiers: SelectModifiers,
+) -> InputOutcome {
+    let pointer = screen_at(tab, world);
+    let input = CanvasInput::drag(pointer, modifiers);
+    handle_canvas_input(tab, state, input_viewport(), &input)
+}
+
+fn release_world(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    world: [f32; 2],
+    modifiers: SelectModifiers,
+) -> InputOutcome {
+    let pointer = screen_at(tab, world);
+    let input = CanvasInput::release(pointer, modifiers);
+    handle_canvas_input(tab, state, input_viewport(), &input)
+}
+
+fn key_input(tab: &mut AtlasTab, state: &mut CanvasState, key: Key) -> InputOutcome {
+    handle_canvas_input(tab, state, input_viewport(), &CanvasInput::key(key))
+}
+
+fn key_with_input(tab: &mut AtlasTab, state: &mut CanvasState, key: CanvasKey) -> InputOutcome {
+    handle_canvas_input(tab, state, input_viewport(), &CanvasInput::key_with(key))
+}
+
+fn path_midpoint(project: &Project, id: &PathId) -> [f32; 2] {
+    let path = project
+        .paths
+        .iter()
+        .find(|path| &path.id == id)
+        .expect("path must exist");
+    path_geometry(project, path)
+        .expect("path geometry must exist")
+        .point_at(0.5)
+}
+
+#[test]
+fn input_hover_prioritises_handle_waypoint_anchor_label_and_z_order_blocks() {
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_1 = NoteId::from("note-1");
+    let note_2 = NoteId::from("note-2");
+    let pin_a = AnchorId::from("pin-a");
+    let pin_b = AnchorId::from("pin-b");
+    let pin_c = AnchorId::from("pin-c");
+    let pin_d = AnchorId::from("pin-d");
+    let way_curved = PathId::from("way-curved");
+    let way_flex = PathId::from("way-flex");
+    let way_around = PathId::from("way-around");
+
+    // Empty canvas clears the hover.
+    hover_world(&mut tab, &mut state, [1300.0, 700.0]);
+    assert_eq!(state.hover, CanvasHover::default());
+
+    // Blocks: plaque area of loc-a, free note-2, and z-order tie-break note over location.
+    hover_world(&mut tab, &mut state, [20.0, 250.0]);
+    assert_eq!(state.hover.location, Some(loc_a.clone()));
+    assert_eq!(state.hover.note, None);
+    hover_world(&mut tab, &mut state, [470.0, 380.0]);
+    assert_eq!(state.hover.note, Some(note_2.clone()));
+    assert_eq!(state.hover.location, None);
+    hover_world(&mut tab, &mut state, [150.0, 100.0]);
+    assert_eq!(state.hover.note, Some(note_1.clone()));
+    assert_eq!(state.hover.location, None);
+    tab.project.locations[0].z_index = 10;
+    hover_world(&mut tab, &mut state, [150.0, 100.0]);
+    assert_eq!(state.hover.location, Some(loc_a.clone()));
+    assert_eq!(state.hover.note, None);
+    tab.project.locations[0].z_index = 0;
+
+    // Anchors win over the blocks and paths underneath them.
+    hover_world(&mut tab, &mut state, [60.0, 40.0]);
+    assert_eq!(state.hover.anchor, Some(pin_a.clone()));
+    assert_eq!(state.hover.note, None);
+    assert_eq!(state.hover.location, None);
+    hover_world(&mut tab, &mut state, [850.0, 140.0]);
+    assert_eq!(state.hover.anchor, Some(pin_c.clone()));
+    assert_eq!(state.hover.path, None);
+
+    // Resize handle of the selected location wins over everything underneath.
+    tab.selection = Selection::Location(loc_a.clone());
+    hover_world(&mut tab, &mut state, [300.0, 200.0]);
+    assert_eq!(state.hover.resize_handle, Some(loc_a.clone()));
+    assert_eq!(state.hover.location, None);
+    assert_eq!(state.hover.path, None);
+
+    // Waypoint markers are active only for the selected Flex/Angular Over path.
+    tab.selection = Selection::Path(way_flex.clone());
+    let a = anchor_world_pos_by_id(&tab.project, &pin_b).expect("pin-b");
+    let b = anchor_world_pos_by_id(&tab.project, &pin_d).expect("pin-d");
+    let waypoints = resolved_waypoint_positions(a, b, PathShape::Flex, &[]);
+    assert_eq!(waypoints.len(), 2);
+    hover_world(&mut tab, &mut state, waypoints[0]);
+    assert_eq!(state.hover.waypoint, Some((way_flex.clone(), 0)));
+    assert_eq!(state.hover.anchor, None);
+    hover_world(&mut tab, &mut state, waypoints[1]);
+    assert_eq!(state.hover.waypoint, Some((way_flex.clone(), 1)));
+    hover_world(&mut tab, &mut state, [270.0, 100.0]);
+    assert_eq!(state.hover.anchor, Some(pin_b.clone()));
+    assert_eq!(state.hover.waypoint, None);
+
+    // Curved paths do not expose waypoint markers even when selected.
+    tab.selection = Selection::Path(way_curved.clone());
+    hover_world(&mut tab, &mut state, waypoints[0]);
+    assert_eq!(state.hover.waypoint, None);
+    let curved_mid = path_midpoint(&tab.project, &way_curved);
+    hover_world(&mut tab, &mut state, curved_mid);
+    assert_eq!(state.hover.path, Some(way_curved.clone()));
+    assert_eq!(state.hover.waypoint, None);
+
+    // Path line and measured label hits report the owning path.
+    tab.selection = Selection::None;
+    let around_mid = path_midpoint(&tab.project, &way_around);
+    hover_world(&mut tab, &mut state, around_mid);
+    assert_eq!(state.hover.path, Some(way_around.clone()));
+    assert_eq!(state.hover.location, None);
+    let labels = layout_path_labels(&tab.project);
+    let label = labels
+        .iter()
+        .find(|label| label.path_id == way_around)
+        .expect("label for way-around");
+    hover_world(&mut tab, &mut state, label.rect.center());
+    assert_eq!(state.hover.path, Some(way_around.clone()));
+
+    // Non-select tools report only their own hover state.
+    tab.tool = Tool::Hand;
+    hover_world(&mut tab, &mut state, [60.0, 40.0]);
+    assert_eq!(state.hover, CanvasHover::default());
+    tab.tool = Tool::Road;
+    hover_world(&mut tab, &mut state, [60.0, 40.0]);
+    assert_eq!(state.hover.anchor, Some(pin_a.clone()));
+    assert_eq!(state.hover.location, None);
+
+    // Point tool: ghost snaps to the image and is blocked by notes, plaques and anchors.
+    tab.tool = Tool::Point;
+    hover_world(&mut tab, &mut state, [150.0, 180.0]);
+    let ghost = state.ghost.clone().expect("ghost inside the image");
+    assert_eq!(ghost.location_id, loc_a);
+    assert_close(ghost.u, 0.5, 1e-5);
+    assert_close(ghost.v, 0.9, 1e-5);
+    assert_close(ghost.world[0], 150.0, 1e-4);
+    assert_close(ghost.world[1], 180.0, 1e-4);
+    hover_world(&mut tab, &mut state, [150.0, 100.0]);
+    assert_eq!(state.ghost, None, "a note over the image blocks the ghost");
+    hover_world(&mut tab, &mut state, [20.0, 250.0]);
+    assert_eq!(state.ghost, None, "the plaque is not an image point");
+    hover_world(&mut tab, &mut state, [1.0, 1.0]);
+    let ghost = state.ghost.clone().expect("ghost near the corner");
+    assert_close(ghost.u, ANCHOR_UV_MARGIN, 1e-5);
+    assert_close(ghost.v, ANCHOR_UV_MARGIN, 1e-5);
+    assert_close(ghost.world[0], 7.5, 1e-4);
+    assert_close(ghost.world[1], 5.0, 1e-4);
+
+    // Pure ghost_at agrees with the hover state and ignores labels passed as empty.
+    let project = tab.project.clone();
+    assert!(ghost_at(&project, [150.0, 180.0], &[]).is_some());
+    assert!(ghost_at(&project, [150.0, 100.0], &[]).is_none());
+    assert!(ghost_at(&project, [20.0, 250.0], &[]).is_none());
+    assert!(ghost_at(&project, [1300.0, 700.0], &[]).is_none());
+    assert!(ghost_at(&project, [990.0, 220.0], &[]).is_some_and(|g| g.location_id == loc_b));
+}
+
+#[test]
+fn input_select_click_respects_groups_alt_and_additive_blocks() {
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_2 = NoteId::from("note-2");
+    let pin_a = AnchorId::from("pin-a");
+    let grp_1 = GroupId::from("grp-1");
+    let way_around = PathId::from("way-around");
+
+    // Plain click selects a standalone location and completes a no-op drag.
+    let outcome = click_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    assert!(tab.drag.is_none());
+    assert!(state.capture.is_none());
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // A group member selects the whole group; Alt selects the individual block.
+    click_world(&mut tab, &mut state, [20.0, 250.0], SelectModifiers::NONE);
+    assert_eq!(tab.selection, Selection::Group(grp_1.clone()));
+    click_world(&mut tab, &mut state, [20.0, 250.0], SelectModifiers::NONE);
+    assert_eq!(
+        tab.selection,
+        Selection::Group(grp_1.clone()),
+        "clicking a member of the selected group keeps the group"
+    );
+    click_world(&mut tab, &mut state, [20.0, 250.0], SelectModifiers::ALT);
+    assert_eq!(tab.selection, Selection::Location(loc_a.clone()));
+
+    // Shift/Ctrl clicks build and shrink a multi selection of blocks only.
+    click_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::NONE);
+    click_world(&mut tab, &mut state, [20.0, 250.0], SelectModifiers::SHIFT);
+    assert_eq!(
+        tab.selection,
+        Selection::Multi(HashSet::from([
+            BlockRef::Location(loc_a.clone()),
+            BlockRef::Location(loc_b.clone()),
+        ]))
+    );
+    click_world(&mut tab, &mut state, [20.0, 250.0], SelectModifiers::SHIFT);
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    click_world(&mut tab, &mut state, [470.0, 380.0], SelectModifiers::CTRL);
+    assert_eq!(
+        tab.selection,
+        Selection::Multi(HashSet::from([
+            BlockRef::Location(loc_b.clone()),
+            BlockRef::Note(note_2.clone()),
+        ]))
+    );
+    click_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::SHIFT);
+    assert_eq!(tab.selection, Selection::Note(note_2.clone()));
+
+    // Clicking a member of the selected multi keeps it and starts a group drag.
+    click_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::SHIFT);
+    let multi = Selection::Multi(HashSet::from([
+        BlockRef::Location(loc_b.clone()),
+        BlockRef::Note(note_2.clone()),
+    ]));
+    assert_eq!(tab.selection, multi);
+    click_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::NONE);
+    assert_eq!(tab.selection, multi);
+    assert!(tab.drag.is_none());
+
+    // Paths and anchors are always selected alone, even with Shift.
+    let around_mid = path_midpoint(&tab.project, &way_around);
+    click_world(&mut tab, &mut state, around_mid, SelectModifiers::SHIFT);
+    assert_eq!(tab.selection, Selection::Path(way_around));
+    click_world(&mut tab, &mut state, [60.0, 40.0], SelectModifiers::SHIFT);
+    assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
+
+    // Clicking empty canvas clears the selection.
+    let outcome = click_world(&mut tab, &mut state, [1300.0, 700.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::None);
+    assert!(state.capture.is_none());
+    assert_eq!(
+        tab.history.undo_len(),
+        0,
+        "selection changes are not history"
+    );
+}
+
+#[test]
+fn input_drag_moves_locations_notes_resize_and_waypoints_through_actions() {
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_1 = NoteId::from("note-1");
+    let note_2 = NoteId::from("note-2");
+    let pin_b = AnchorId::from("pin-b");
+    let pin_d = AnchorId::from("pin-d");
+    let way_flex = PathId::from("way-flex");
+
+    // Location drag: cumulative delta, one history entry, undo restores.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let outcome = press_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    let session = tab.drag.clone().expect("move drag must start");
+    assert_eq!(session.dx, 0.0);
+    assert_eq!(session.dy, 0.0);
+    assert!(!session.moved);
+    assert!(matches!(
+        state.capture,
+        Some(PointerCapture::Drag { started: false, .. })
+    ));
+    assert!(tab.history.in_transaction());
+
+    drag_world(&mut tab, &mut state, [1040.0, 350.0], SelectModifiers::NONE);
+    let loc = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_b)
+        .expect("loc-b");
+    assert_eq!((loc.x, loc.y), (750.0, 70.0));
+    let session = tab.drag.clone().expect("move drag active");
+    assert_eq!((session.dx, session.dy), (50.0, 30.0));
+    assert!(session.moved);
+    assert!(matches!(
+        state.capture,
+        Some(PointerCapture::Drag { started: true, .. })
+    ));
+
+    drag_world(&mut tab, &mut state, [1020.0, 340.0], SelectModifiers::NONE);
+    let loc = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_b)
+        .expect("loc-b");
+    assert_eq!((loc.x, loc.y), (730.0, 60.0), "drag uses the total delta");
+    assert_eq!(tab.history.undo_len(), 0);
+    let outcome = release_world(&mut tab, &mut state, [1020.0, 340.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert!(tab.drag.is_none());
+    assert!(state.capture.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    let loc = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_b)
+        .expect("loc-b");
+    assert_eq!((loc.x, loc.y), (700.0, 40.0));
+
+    // Movement below the 3 px threshold does not move the object or record history.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    press_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::NONE);
+    drag_world(&mut tab, &mut state, [991.0, 321.0], SelectModifiers::NONE);
+    let session = tab.drag.clone().expect("drag session");
+    assert!(!session.moved);
+    assert_eq!((session.dx, session.dy), (0.0, 0.0));
+    release_world(&mut tab, &mut state, [991.0, 321.0], SelectModifiers::NONE);
+    assert!(tab.drag.is_none());
+    assert_eq!(tab.history.undo_len(), 0);
+    let loc = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_b)
+        .expect("loc-b");
+    assert_eq!((loc.x, loc.y), (700.0, 40.0));
+
+    // Free note drag.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    press_world(&mut tab, &mut state, [470.0, 380.0], SelectModifiers::NONE);
+    assert_eq!(tab.selection, Selection::Note(note_2.clone()));
+    drag_world(&mut tab, &mut state, [500.0, 410.0], SelectModifiers::NONE);
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_2)
+        .expect("note-2");
+    assert_eq!((note.x, note.y), (450.0, 360.0));
+    release_world(&mut tab, &mut state, [500.0, 410.0], SelectModifiers::NONE);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_2)
+        .expect("note-2");
+    assert_eq!((note.x, note.y), (420.0, 330.0));
+
+    // Alt+drag of an attached note moves it alone and updates (u, v).
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    press_world(&mut tab, &mut state, [150.0, 140.0], SelectModifiers::ALT);
+    assert_eq!(tab.selection, Selection::Note(note_1.clone()));
+    drag_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::ALT);
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_1)
+        .expect("note-1");
+    assert_close(note.x, 60.0, 1e-3);
+    assert_close(note.y, 40.0, 1e-3);
+    let attachment = note.attachment.clone().expect("note stays attached");
+    assert_eq!(attachment.location_id, loc_a);
+    assert_close(attachment.u, 0.2, 1e-3);
+    assert_close(attachment.v, 0.2, 1e-3);
+    release_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::ALT);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Plain drag of a group member moves the whole group; the attached note follows
+    // its location once and keeps its relative (u, v).
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    press_world(&mut tab, &mut state, [150.0, 140.0], SelectModifiers::NONE);
+    assert_eq!(tab.selection, Selection::Group(GroupId::from("grp-1")));
+    drag_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::NONE);
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_a)
+        .expect("loc-a");
+    assert_close(location.x, 30.0, 1e-3);
+    assert_close(location.y, 20.0, 1e-3);
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_1)
+        .expect("note-1");
+    assert_close(note.x, 60.0, 1e-3);
+    assert_close(note.y, 40.0, 1e-3);
+    let attachment = note.attachment.clone().expect("note stays attached");
+    assert_close(attachment.u, 0.1, 1e-3);
+    assert_close(attachment.v, 0.1, 1e-3);
+    let other = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_2)
+        .expect("note-2");
+    assert_eq!((other.x, other.y), (420.0, 330.0));
+    release_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::NONE);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_a)
+        .expect("loc-a");
+    assert_eq!((location.x, location.y), (0.0, 0.0));
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_1)
+        .expect("note-1");
+    assert_close(note.x, 30.0, 1e-3);
+    assert_close(note.y, 20.0, 1e-3);
+
+    // Resize through the selected location's handle; attached notes follow the width.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Location(loc_a.clone());
+    press_world(&mut tab, &mut state, [300.0, 200.0], SelectModifiers::NONE);
+    let session = tab.drag.clone().expect("resize drag must start");
+    assert!(matches!(
+        session.kind,
+        crate::app::state::DragKind::Resize(_)
+    ));
+    drag_world(&mut tab, &mut state, [400.0, 200.0], SelectModifiers::NONE);
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_a)
+        .expect("loc-a");
+    assert_eq!(location.width, 400.0);
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_1)
+        .expect("note-1");
+    assert_close(note.x, 40.0, 1e-3);
+    assert_close(note.y, 400.0 / 1.5 * 0.1, 1e-3);
+    drag_world(&mut tab, &mut state, [360.0, 200.0], SelectModifiers::NONE);
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_a)
+        .expect("loc-a");
+    assert_eq!(location.width, 360.0, "resize uses the total delta");
+    release_world(&mut tab, &mut state, [360.0, 200.0], SelectModifiers::NONE);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_a)
+        .expect("loc-a");
+    assert_eq!(location.width, 300.0);
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_1)
+        .expect("note-1");
+    assert_close(note.x, 30.0, 1e-3);
+    assert_close(note.y, 20.0, 1e-3);
+
+    // Waypoint drag materialises default waypoints and converts the world delta to along/across.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Path(way_flex.clone());
+    let a = anchor_world_pos_by_id(&tab.project, &pin_b).expect("pin-b");
+    let b = anchor_world_pos_by_id(&tab.project, &pin_d).expect("pin-d");
+    let defaults = resolved_waypoint_positions(a, b, PathShape::Flex, &[]);
+    let origin = defaults[0];
+    press_world(&mut tab, &mut state, origin, SelectModifiers::NONE);
+    let session = tab.drag.clone().expect("waypoint drag must start");
+    assert!(matches!(
+        session.kind,
+        crate::app::state::DragKind::Waypoint { .. }
+    ));
+    drag_world(
+        &mut tab,
+        &mut state,
+        [origin[0] + 20.0, origin[1] + 10.0],
+        SelectModifiers::NONE,
+    );
+    let path = tab
+        .project
+        .paths
+        .iter()
+        .find(|path| path.id == way_flex)
+        .expect("way-flex");
+    assert_eq!(path.waypoints.len(), defaults.len());
+    let expected = PathWaypoint::from_world(a, b, [origin[0] + 20.0, origin[1] + 10.0]);
+    assert_close(path.waypoints[0].along, expected.along, 1e-4);
+    assert_close(path.waypoints[0].across, expected.across, 1e-4);
+    let second = PathWaypoint::from_world(a, b, defaults[1]);
+    assert_close(path.waypoints[1].along, second.along, 1e-4);
+    assert_close(path.waypoints[1].across, second.across, 1e-4);
+    drag_world(
+        &mut tab,
+        &mut state,
+        [origin[0] + 30.0, origin[1] + 15.0],
+        SelectModifiers::NONE,
+    );
+    let path = tab
+        .project
+        .paths
+        .iter()
+        .find(|path| path.id == way_flex)
+        .expect("way-flex");
+    let expected = PathWaypoint::from_world(a, b, [origin[0] + 30.0, origin[1] + 15.0]);
+    assert_close(path.waypoints[0].along, expected.along, 1e-4);
+    assert_close(path.waypoints[0].across, expected.across, 1e-4);
+    release_world(
+        &mut tab,
+        &mut state,
+        [origin[0] + 30.0, origin[1] + 15.0],
+        SelectModifiers::NONE,
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    let path = tab
+        .project
+        .paths
+        .iter()
+        .find(|path| path.id == way_flex)
+        .expect("way-flex");
+    assert!(
+        path.waypoints.is_empty(),
+        "undo restores unmaterialised waypoints"
+    );
+}
+
+#[test]
+fn input_pan_hand_middle_space_and_wheel_zoom() {
+    // Dragging empty canvas with Select clears the selection and pans the camera.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Location(LocationId::from("loc-b"));
+    let viewport = input_viewport();
+    let press = CanvasInput::press(pos2(1100.0, 600.0), SelectModifiers::NONE);
+    let outcome = handle_canvas_input(&mut tab, &mut state, viewport, &press);
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(
+        state.capture,
+        Some(PointerCapture::Pan {
+            last_screen: pos2(1100.0, 600.0),
+            primary: true,
+        })
+    );
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::drag(pos2(1140.0, 630.0), SelectModifiers::NONE),
+    );
+    assert_eq!(tab.camera, Camera::new(40.0, 30.0, 1.0));
+    assert_eq!(
+        state.capture,
+        Some(PointerCapture::Pan {
+            last_screen: pos2(1140.0, 630.0),
+            primary: true,
+        })
+    );
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::release(pos2(1140.0, 630.0), SelectModifiers::NONE),
+    );
+    assert_eq!(tab.camera, Camera::new(40.0, 30.0, 1.0));
+    assert!(state.capture.is_none());
+
+    // Hand tool pans even when pressing on top of a block; nothing gets selected.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let outcome = key_input(&mut tab, &mut state, Key::H);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Hand);
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::press(pos2(20.0, 250.0), SelectModifiers::NONE),
+    );
+    assert_eq!(tab.selection, Selection::None);
+    assert!(matches!(
+        state.capture,
+        Some(PointerCapture::Pan { primary: true, .. })
+    ));
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::drag(pos2(-10.0, 265.0), SelectModifiers::NONE),
+    );
+    assert_eq!(tab.camera, Camera::new(-30.0, 15.0, 1.0));
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::release(pos2(-10.0, 265.0), SelectModifiers::NONE),
+    );
+    assert!(state.capture.is_none());
+    assert_eq!(tab.tool, Tool::Hand);
+
+    // Space+drag pans in Select without selecting the location under the pointer.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let space_press = CanvasInput {
+        pointer: Some(pos2(990.0, 320.0)),
+        primary_pressed: true,
+        primary_down: true,
+        space_down: true,
+        ..CanvasInput::default()
+    };
+    handle_canvas_input(&mut tab, &mut state, viewport, &space_press);
+    assert!(state.space_down);
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(
+        state.capture,
+        Some(PointerCapture::Pan {
+            last_screen: pos2(990.0, 320.0),
+            primary: true,
+        })
+    );
+    let space_drag = CanvasInput {
+        pointer: Some(pos2(1010.0, 340.0)),
+        primary_down: true,
+        space_down: true,
+        ..CanvasInput::default()
+    };
+    handle_canvas_input(&mut tab, &mut state, viewport, &space_drag);
+    assert_eq!(tab.camera, Camera::new(20.0, 20.0, 1.0));
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::release(pos2(1010.0, 340.0), SelectModifiers::NONE),
+    );
+    assert!(state.capture.is_none());
+    assert_eq!(tab.selection, Selection::None);
+
+    // Middle-button drag pans in any tool without touching the selection or blocks.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let middle_press = CanvasInput {
+        pointer: Some(pos2(990.0, 320.0)),
+        middle_pressed: true,
+        middle_down: true,
+        ..CanvasInput::default()
+    };
+    handle_canvas_input(&mut tab, &mut state, viewport, &middle_press);
+    assert_eq!(
+        state.capture,
+        Some(PointerCapture::Pan {
+            last_screen: pos2(990.0, 320.0),
+            primary: false,
+        })
+    );
+    assert_eq!(tab.selection, Selection::None);
+    assert!(tab.drag.is_none());
+    let middle_drag = CanvasInput {
+        pointer: Some(pos2(1015.0, 300.0)),
+        middle_down: true,
+        ..CanvasInput::default()
+    };
+    handle_canvas_input(&mut tab, &mut state, viewport, &middle_drag);
+    assert_eq!(tab.camera, Camera::new(25.0, -20.0, 1.0));
+    let middle_release = CanvasInput {
+        pointer: Some(pos2(1015.0, 300.0)),
+        middle_released: true,
+        ..CanvasInput::default()
+    };
+    handle_canvas_input(&mut tab, &mut state, viewport, &middle_release);
+    assert!(state.capture.is_none());
+    let loc_b = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == LocationId::from("loc-b"))
+        .expect("loc-b");
+    assert_eq!((loc_b.x, loc_b.y), (700.0, 40.0));
+
+    // Wheel zoom keeps the world point under the cursor fixed.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let cursor = pos2(400.0, 300.0);
+    let world_before = tab.camera.screen_to_world([cursor.x, cursor.y]);
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::wheel(cursor, -120.0),
+    );
+    assert!(outcome.repaint);
+    let expected_zoom = wheel_zoom_factor(-120.0);
+    assert_close(tab.camera.zoom, expected_zoom, 1e-5);
+    assert!(tab.camera.zoom > 1.0);
+    let world_after = tab.camera.screen_to_world([cursor.x, cursor.y]);
+    assert_close(world_after[0], world_before[0], 1e-3);
+    assert_close(world_after[1], world_before[1], 1e-3);
+    let zoomed_in = tab.camera.zoom;
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::wheel(cursor, 240.0),
+    );
+    assert!(outcome.repaint);
+    assert!(tab.camera.zoom < zoomed_in);
+    let world_after = tab.camera.screen_to_world([cursor.x, cursor.y]);
+    assert_close(world_after[0], world_before[0], 1e-3);
+    assert_close(world_after[1], world_before[1], 1e-3);
+
+    // Wheel outside the canvas, zero delta and wheel during capture are ignored.
+    let camera = tab.camera;
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::wheel(pos2(1500.0, 100.0), -120.0),
+    );
+    assert!(!outcome.repaint);
+    assert_eq!(tab.camera, camera);
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::wheel(cursor, 0.0),
+    );
+    assert!(!outcome.repaint);
+    assert_eq!(tab.camera, camera);
+
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::press(pos2(1100.0, 600.0), SelectModifiers::NONE),
+    );
+    let pan_with_wheel = CanvasInput {
+        pointer: Some(pos2(1110.0, 600.0)),
+        primary_down: true,
+        scroll_delta_y: -120.0,
+        ..CanvasInput::default()
+    };
+    handle_canvas_input(&mut tab, &mut state, viewport, &pan_with_wheel);
+    assert_eq!(tab.camera, Camera::new(10.0, 0.0, 1.0));
+    assert!(state.capture.is_some());
+
+    // Zoom helpers: button steps, 100% reset and fit.
+    let mut tab = input_tab();
+    assert!(zoom_by(&mut tab, viewport, 1.15));
+    assert_close(tab.camera.zoom, 1.15, 1e-5);
+    let world_center = tab.camera.screen_to_world([720.0, 450.0]);
+    assert_close(world_center[0], 720.0, 1e-2);
+    assert_close(world_center[1], 450.0, 1e-2);
+    assert!(reset_zoom_100(&mut tab, viewport));
+    assert_close(tab.camera.zoom, 1.0, 1e-5);
+    assert!(!reset_zoom_100(&mut tab, viewport));
+    assert!(!zoom_camera_at(&mut tab, viewport, pos2(100.0, 100.0), 0.0));
+    assert!(!zoom_camera_at(
+        &mut tab,
+        viewport,
+        pos2(100.0, 100.0),
+        -1.0
+    ));
+    assert!(!zoom_camera_at(
+        &mut tab,
+        viewport,
+        pos2(100.0, 100.0),
+        f32::NAN
+    ));
+    assert_close(tab.camera.zoom, 1.0, 1e-5);
+
+    let mut tab = input_tab();
+    tab.camera = Camera::new(50.0, 60.0, 0.8);
+    let bounds = project_bounds(&tab.project).expect("demo bounds");
+    let mut expected = Camera::default();
+    expected.fit_view(bounds, [1440.0, 900.0]);
+    assert!(fit_atlas(&mut tab, viewport));
+    assert_eq!(tab.camera, expected);
+    assert!(!fit_atlas(&mut tab, viewport));
+    assert!(!fit_atlas(&mut tab, Rect::ZERO));
+
+    let mut empty = menu_tab(Project::default());
+    assert!(project_bounds(&empty.project).is_none());
+    assert!(fit_atlas(&mut empty, viewport));
+    assert_eq!(empty.camera, Camera::new(720.0, 450.0, 1.0));
+}
+
+#[test]
+fn input_tools_hotkeys_switch_and_ignore_captured_keyboard() {
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    state.draft = Some(DraftPath::to_cursor(
+        AnchorId::from("pin-a"),
+        [500.0, 300.0],
+    ));
+    state.ghost = Some(AnchorGhost {
+        location_id: LocationId::from("loc-a"),
+        u: 0.5,
+        v: 0.5,
+        world: [150.0, 100.0],
+    });
+    state.marquee = Some(WorldRect::new(0.0, 0.0, 10.0, 10.0));
+
+    let outcome = key_input(&mut tab, &mut state, Key::H);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Hand);
+    assert!(state.draft.is_none());
+    assert!(state.ghost.is_none());
+    assert!(state.marquee.is_none());
+    assert_eq!(state.hover, CanvasHover::default());
+
+    for (key, tool) in [
+        (Key::P, Tool::Point),
+        (Key::R, Tool::Road),
+        (Key::T, Tool::Note),
+        (Key::V, Tool::Select),
+    ] {
+        let outcome = key_input(&mut tab, &mut state, key);
+        assert!(outcome.repaint, "{key:?}");
+        assert_eq!(tab.tool, tool, "{key:?}");
+    }
+    let outcome = key_input(&mut tab, &mut state, Key::V);
+    assert!(!outcome.repaint, "selecting the active tool is a no-op");
+    assert_eq!(tab.tool, Tool::Select);
+
+    // Ctrl/Alt-modified tool letters are not tool shortcuts.
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::P));
+    assert!(!outcome.repaint);
+    assert_eq!(tab.tool, Tool::Select);
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::alt(Key::R));
+    assert!(!outcome.repaint);
+    assert_eq!(tab.tool, Tool::Select);
+
+    // Captured keyboard (text input focus) suppresses tools, deletion and file shortcuts.
+    tab.selection = Selection::Location(LocationId::from("loc-b"));
+    let captured = CanvasInput {
+        keys: vec![
+            CanvasKey::plain(Key::R),
+            CanvasKey::plain(Key::Delete),
+            CanvasKey::ctrl(Key::S),
+            CanvasKey::ctrl(Key::O),
+            CanvasKey::ctrl(Key::Z),
+        ],
+        keyboard_captured: true,
+        ..CanvasInput::default()
+    };
+    let outcome = handle_canvas_input(&mut tab, &mut state, input_viewport(), &captured);
+    assert_eq!(outcome, InputOutcome::default());
+    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(
+        tab.selection,
+        Selection::Location(LocationId::from("loc-b"))
+    );
+    assert!(state.pending_delete.is_none());
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // While a pointer capture is active, hotkeys are ignored.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let viewport = input_viewport();
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::press(pos2(1100.0, 600.0), SelectModifiers::NONE),
+    );
+    let captured_drag = CanvasInput {
+        pointer: Some(pos2(1110.0, 600.0)),
+        primary_down: true,
+        keys: vec![CanvasKey::plain(Key::H), CanvasKey::ctrl(Key::S)],
+        ..CanvasInput::default()
+    };
+    let outcome = handle_canvas_input(&mut tab, &mut state, viewport, &captured_drag);
+    assert!(!outcome.save_requested);
+    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(tab.camera.x, 10.0);
+    assert!(state.capture.is_some());
+
+    // A pending delete confirmation freezes canvas input until it is resolved.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Location(LocationId::from("loc-b"));
+    key_input(&mut tab, &mut state, Key::Delete);
+    assert!(state.pending_delete.is_some());
+    let outcome = key_input(&mut tab, &mut state, Key::H);
+    assert_eq!(outcome, InputOutcome::default());
+    assert_eq!(tab.tool, Tool::Select);
+    assert!(state.pending_delete.is_some());
+}
+
+#[test]
+fn input_escape_cancels_capture_then_draft_then_tool_then_selection() {
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let pin_a = AnchorId::from("pin-a");
+    tab.tool = Tool::Road;
+    tab.selection = Selection::Anchor(pin_a.clone());
+    state.draft = Some(DraftPath::to_cursor(pin_a.clone(), [500.0, 300.0]));
+    state.capture = Some(PointerCapture::Pan {
+        last_screen: pos2(100.0, 100.0),
+        primary: true,
+    });
+
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert!(state.capture.is_none());
+    assert!(state.draft.is_some(), "Esc cancels the capture first");
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
+
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert!(state.draft.is_none(), "then the path draft");
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
+
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Select, "then the tool");
+    assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
+
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::None, "then the selection");
+
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(!outcome.repaint, "nothing left to cancel");
+
+    // Esc during an active drag cancels the transaction and restores the project.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    press_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::NONE);
+    drag_world(&mut tab, &mut state, [1040.0, 350.0], SelectModifiers::NONE);
+    let loc_b = LocationId::from("loc-b");
+    let loc = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_b)
+        .expect("loc-b");
+    assert_eq!((loc.x, loc.y), (750.0, 70.0));
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert!(state.capture.is_none());
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 0);
+    let loc = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_b)
+        .expect("loc-b");
+    assert_eq!((loc.x, loc.y), (700.0, 40.0));
+
+    // Esc during a marquee cancels the selection rectangle without selecting blocks.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    press_world(&mut tab, &mut state, [1040.0, 20.0], SelectModifiers::SHIFT);
+    drag_world(&mut tab, &mut state, [10.0, 500.0], SelectModifiers::SHIFT);
+    assert!(state.marquee.is_some());
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert!(state.capture.is_none());
+    assert!(state.marquee.is_none());
+    assert_eq!(tab.selection, Selection::None);
+}
+
+#[test]
+fn input_marquee_selects_intersecting_blocks_and_ctrl_shift_is_additive() {
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_1 = NoteId::from("note-1");
+    let note_2 = NoteId::from("note-2");
+
+    // Shift+drag from empty canvas draws a marquee; release selects intersecting blocks.
+    let outcome = press_world(&mut tab, &mut state, [1040.0, 20.0], SelectModifiers::SHIFT);
+    assert!(outcome.repaint);
+    assert!(matches!(
+        state.capture,
+        Some(PointerCapture::Marquee {
+            additive: false,
+            ..
+        })
+    ));
+    assert!(state.marquee.is_none());
+    drag_world(&mut tab, &mut state, [10.0, 500.0], SelectModifiers::SHIFT);
+    let marquee = state.marquee.expect("marquee rect while dragging");
+    assert_close(marquee.x, 10.0, 1e-3);
+    assert_close(marquee.y, 20.0, 1e-3);
+    assert_close(marquee.width, 1030.0, 1e-3);
+    assert_close(marquee.height, 480.0, 1e-3);
+    assert_eq!(
+        tab.selection,
+        Selection::None,
+        "selection applies on release"
+    );
+    release_world(&mut tab, &mut state, [10.0, 500.0], SelectModifiers::SHIFT);
+    assert!(state.marquee.is_none());
+    assert!(state.capture.is_none());
+    assert_eq!(
+        tab.selection,
+        Selection::Multi(HashSet::from([
+            BlockRef::Location(loc_a),
+            BlockRef::Location(loc_b),
+            BlockRef::Note(note_1),
+            BlockRef::Note(note_2),
+        ]))
+    );
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Ctrl+Shift+marquee adds blocks to the existing selection.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    click_world(&mut tab, &mut state, [990.0, 320.0], SelectModifiers::NONE);
+    assert_eq!(
+        tab.selection,
+        Selection::Location(LocationId::from("loc-b"))
+    );
+    let additive = SelectModifiers {
+        shift: true,
+        ctrl: true,
+        alt: false,
+    };
+    press_world(&mut tab, &mut state, [670.0, 500.0], additive);
+    assert!(matches!(
+        state.capture,
+        Some(PointerCapture::Marquee { additive: true, .. })
+    ));
+    drag_world(&mut tab, &mut state, [410.0, 320.0], additive);
+    let marquee = state.marquee.expect("additive marquee");
+    assert_close(marquee.x, 410.0, 1e-3);
+    assert_close(marquee.y, 320.0, 1e-3);
+    assert_close(marquee.width, 260.0, 1e-3);
+    assert_close(marquee.height, 180.0, 1e-3);
+    release_world(&mut tab, &mut state, [410.0, 320.0], additive);
+    assert_eq!(
+        tab.selection,
+        Selection::Multi(HashSet::from([
+            BlockRef::Location(LocationId::from("loc-b")),
+            BlockRef::Note(NoteId::from("note-2")),
+        ]))
+    );
+}
+
+#[test]
+fn input_point_tool_shows_ghost_and_places_clamped_anchor() {
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let loc_a = LocationId::from("loc-a");
+
+    let outcome = key_input(&mut tab, &mut state, Key::P);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Point);
+    hover_world(&mut tab, &mut state, [150.0, 180.0]);
+    let ghost = state.ghost.clone().expect("ghost");
+    assert_eq!(ghost.location_id, loc_a);
+    assert_close(ghost.u, 0.5, 1e-5);
+    assert_close(ghost.v, 0.9, 1e-5);
+
+    let outcome = click_world(&mut tab, &mut state, [150.0, 180.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert!(state.ghost.is_none());
+    let toast = outcome.toast.expect("toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(toast.message, "Точка привязана к картинке");
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_a)
+        .expect("loc-a");
+    assert_eq!(location.anchors.len(), 3);
+    let added = location.anchors.last().expect("new anchor");
+    assert_eq!(added.name, "Точка 3");
+    assert_close(added.u, 0.5, 1e-4);
+    assert_close(added.v, 0.9, 1e-4);
+    assert_eq!(tab.selection, Selection::Anchor(added.id.clone()));
+    assert_eq!(tab.tool, Tool::Point);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Clicking the plaque or a note does not place a point.
+    let outcome = click_world(&mut tab, &mut state, [20.0, 250.0], SelectModifiers::NONE);
+    assert!(!outcome.repaint);
+    assert!(outcome.toast.is_none());
+    let outcome = click_world(&mut tab, &mut state, [150.0, 100.0], SelectModifiers::NONE);
+    assert!(!outcome.repaint);
+    assert_eq!(
+        tab.project
+            .locations
+            .iter()
+            .find(|location| location.id == loc_a)
+            .expect("loc-a")
+            .anchors
+            .len(),
+        3
+    );
+
+    // Near the image edge the anchor snaps to the UV margin.
+    let outcome = click_world(&mut tab, &mut state, [295.0, 10.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_a)
+        .expect("loc-a");
+    assert_eq!(location.anchors.len(), 4);
+    let added = location.anchors.last().expect("new anchor");
+    assert_close(added.u, 1.0 - ANCHOR_UV_MARGIN, 1e-5);
+    assert_close(added.v, 0.05, 1e-5);
+    assert_eq!(tab.history.undo_len(), 2);
+}
+
+#[test]
+fn input_road_tool_draft_preview_duplicate_cancel_and_creation() {
+    let pin_a = AnchorId::from("pin-a");
+    let pin_b = AnchorId::from("pin-b");
+    let pin_c = AnchorId::from("pin-c");
+    let way_around = PathId::from("way-around");
+
+    // Remove one demo path so pin-b -> pin-c is a valid new pair.
+    let mut project = demo_project();
+    project.paths.retain(|path| path.id != way_around);
+    let mut tab = menu_tab(project);
+    let mut state = CanvasState::new();
+    let outcome = key_input(&mut tab, &mut state, Key::R);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Road);
+
+    // First click on an anchor starts the draft; selection follows the source anchor.
+    let outcome = click_world(&mut tab, &mut state, [270.0, 100.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::Anchor(pin_b.clone()));
+    let draft = state.draft.clone().expect("draft must start");
+    assert_eq!(draft.from, pin_b);
+    assert_eq!(draft.to_anchor, None);
+    assert_eq!(draft.cursor_world, Some([270.0, 100.0]));
+    assert_eq!(state.hover, CanvasHover::default());
+
+    // Hover over empty canvas previews a curve to the cursor.
+    let outcome = hover_world(&mut tab, &mut state, [500.0, 300.0]);
+    assert!(!outcome.repaint);
+    assert_eq!(state.hover.anchor, None);
+    let draft = state.draft.clone().expect("draft");
+    assert_eq!(draft.to_anchor, None);
+    assert_eq!(draft.cursor_world, Some([500.0, 300.0]));
+
+    // Hover over another anchor snaps the preview to it and highlights the target.
+    hover_world(&mut tab, &mut state, [850.0, 140.0]);
+    assert_eq!(state.hover.anchor, Some(pin_c.clone()));
+    let draft = state.draft.clone().expect("draft");
+    assert_eq!(draft.to_anchor, Some(pin_c.clone()));
+    assert_eq!(draft.cursor_world, None);
+
+    // Hover over the source anchor does not offer a self-loop.
+    hover_world(&mut tab, &mut state, [270.0, 100.0]);
+    let draft = state.draft.clone().expect("draft");
+    assert_eq!(draft.to_anchor, None);
+    assert_eq!(draft.cursor_world, Some([270.0, 100.0]));
+
+    // Click on the target anchor creates the path and focuses its name inline.
+    let outcome = click_world(&mut tab, &mut state, [850.0, 140.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(toast.message, "Путь создан — подпишите стрелку и время");
+    assert!(state.draft.is_none());
+    assert_eq!(state.hover, CanvasHover::default());
+    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(tab.project.paths.len(), 4);
+    let edit = tab.inline_edit.clone().expect("path name edit must start");
+    let InlineTarget::PathName(new_id) = edit.target.clone() else {
+        panic!("expected PathName inline target, got {:?}", edit.target);
+    };
+    assert_eq!(edit.original, "Новый путь");
+    assert_eq!(edit.text, "Новый путь");
+    assert_eq!(tab.selection, Selection::Path(new_id.clone()));
+    assert!(tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 1);
+    let path = tab
+        .project
+        .paths
+        .iter()
+        .find(|path| path.id == new_id)
+        .expect("created path");
+    assert_eq!(path.from, pin_b);
+    assert_eq!(path.to, pin_c);
+    assert_eq!(path.name, "Новый путь");
+    assert_eq!(path.duration, "");
+    assert_eq!(path.travel_hours, DEFAULT_TRAVEL_HOURS);
+    assert_eq!(path.shape, PathShape::Curved);
+    assert_eq!(path.routing, PathRouting::Over);
+    assert_eq!(path.bend, DEFAULT_BEND);
+    assert!(path.waypoints.is_empty());
+    assert_eq!(path.z_index, DEFAULT_PATH_Z);
+
+    // While the inline editor is active canvas input is frozen.
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert_eq!(outcome, InputOutcome::default());
+    assert!(tab.inline_edit.is_some());
+
+    // Cancelling the name edit restores the default name; undo removes the path.
+    assert!(actions::update_inline_edit(&mut tab, "Черновик имени"));
+    assert_eq!(
+        tab.project
+            .paths
+            .iter()
+            .find(|path| path.id == new_id)
+            .expect("created path")
+            .name,
+        "Черновик имени"
+    );
+    assert!(actions::cancel_inline_edit(&mut tab));
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(
+        tab.project
+            .paths
+            .iter()
+            .find(|path| path.id == new_id)
+            .expect("created path")
+            .name,
+        "Новый путь"
+    );
+    assert!(tab.undo());
+    assert!(tab.project.paths.iter().all(|path| path.id != new_id));
+
+    // Duplicate path: toast, draft stays active, nothing is created.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    key_input(&mut tab, &mut state, Key::R);
+    click_world(&mut tab, &mut state, [60.0, 40.0], SelectModifiers::NONE);
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.from.clone()),
+        Some(pin_a.clone())
+    );
+    let outcome = click_world(&mut tab, &mut state, [850.0, 140.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("duplicate toast");
+    assert_eq!(toast.kind, ToastKind::Alert);
+    assert_eq!(toast.message, "Эти точки уже соединены — выберите другую");
+    assert_eq!(tab.project.paths.len(), 4);
+    assert_eq!(tab.tool, Tool::Road);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(tab.history.undo_len(), 0);
+    let draft = state.draft.clone().expect("draft survives duplicate");
+    assert_eq!(draft.from, pin_a);
+    assert_eq!(draft.to_anchor, Some(pin_c));
+
+    // Clicking the source anchor again cancels the draft.
+    let outcome = click_world(&mut tab, &mut state, [60.0, 40.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert!(state.draft.is_none());
+    assert_eq!(tab.project.paths.len(), 4);
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.selection, Selection::Anchor(pin_a));
+
+    // Clicking empty canvas cancels an active draft; with no draft it is a no-op.
+    click_world(&mut tab, &mut state, [270.0, 100.0], SelectModifiers::NONE);
+    assert!(state.draft.is_some());
+    let outcome = click_world(&mut tab, &mut state, [1300.0, 700.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    assert!(state.draft.is_none());
+    assert_eq!(tab.selection, Selection::Anchor(pin_b.clone()));
+    let outcome = click_world(&mut tab, &mut state, [1300.0, 700.0], SelectModifiers::NONE);
+    assert!(!outcome.repaint);
+    assert!(state.draft.is_none());
+
+    // Esc cancels the draft but keeps the Road tool active.
+    click_world(&mut tab, &mut state, [270.0, 100.0], SelectModifiers::NONE);
+    assert!(state.draft.is_some());
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert!(state.draft.is_none());
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.selection, Selection::Anchor(pin_b.clone()));
+}
+
+#[test]
+fn input_note_tool_creates_note_with_title_focus() {
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let outcome = key_input(&mut tab, &mut state, Key::T);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Note);
+    let notes_before = tab.project.notes.len();
+    let outcome = click_world(&mut tab, &mut state, [1100.0, 500.0], SelectModifiers::NONE);
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(
+        toast.message,
+        "Заметка добавлена — напишите заголовок и текст"
+    );
+    assert_eq!(tab.project.notes.len(), notes_before + 1);
+    assert_eq!(tab.tool, Tool::Select);
+    let edit = tab.inline_edit.clone().expect("note title edit");
+    let InlineTarget::NoteTitle(new_id) = edit.target.clone() else {
+        panic!("expected NoteTitle target, got {:?}", edit.target);
+    };
+    assert_eq!(edit.original, "Заметка Мастера");
+    assert_eq!(edit.text, "Заметка Мастера");
+    assert_eq!(tab.selection, Selection::Note(new_id.clone()));
+    assert!(tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 1);
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == new_id)
+        .expect("new note");
+    assert_eq!(note.title, "Заметка Мастера");
+    assert_eq!(note.text, "");
+    assert_eq!(note.tone, NoteTone::Parchment);
+    assert_eq!((note.x, note.y), (1100.0, 500.0));
+    assert_eq!(note.z_index, DEFAULT_BLOCK_Z);
+    assert_eq!(note.group_id, None);
+    assert_eq!(note.attachment, None);
+}
+
+#[test]
+fn input_delete_keys_request_confirmation_and_cascade_through_actions() {
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_1 = NoteId::from("note-1");
+    let note_2 = NoteId::from("note-2");
+    let pin_c = AnchorId::from("pin-c");
+    let grp_1 = GroupId::from("grp-1");
+    let way_curved = PathId::from("way-curved");
+
+    // Location deletion always asks for confirmation and explains the cascade.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Location(loc_a.clone());
+    let outcome = key_input(&mut tab, &mut state, Key::Delete);
+    assert!(outcome.repaint);
+    let pending = state.pending_delete.clone().expect("location confirmation");
+    assert_eq!(pending.title, "Удалить локацию «Старый перевал»?");
+    assert_eq!(pending.confirm_label, "Удалить локацию");
+    assert_eq!(pending.cancel_label, "Отмена");
+    assert_eq!(pending.action, DeleteAction::Location(loc_a.clone()));
+    assert!(pending.message.contains("2 точки"), "{}", pending.message);
+    assert!(pending.message.contains("4 пути"), "{}", pending.message);
+    assert!(
+        pending
+            .message
+            .contains("Прикреплённые заметки останутся на полотне."),
+        "{}",
+        pending.message
+    );
+    assert_eq!(tab.project.locations.len(), 2);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // A second Delete while the confirmation is open is ignored.
+    let outcome = key_input(&mut tab, &mut state, Key::Delete);
+    assert_eq!(outcome, InputOutcome::default());
+    assert!(state.pending_delete.is_some());
+
+    // Cancel leaves the project untouched.
+    let outcome = cancel_pending_delete(&mut state);
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert_eq!(tab.project.locations.len(), 2);
+    assert_eq!(tab.history.undo_len(), 0);
+    let outcome = cancel_pending_delete(&mut state);
+    assert!(!outcome.repaint);
+
+    // Confirm applies the cascade in one history entry; Undo restores it.
+    key_input(&mut tab, &mut state, Key::Delete);
+    assert!(state.pending_delete.is_some());
+    let outcome = confirm_pending_delete(&mut tab, &mut state);
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(toast.message, "Локация удалена");
+    assert!(state.pending_delete.is_none());
+    assert!(tab.project.locations.iter().all(|loc| loc.id != loc_a));
+    assert!(tab.project.paths.is_empty(), "all paths used loc-a anchors");
+    let detached = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_1)
+        .expect("note-1 stays");
+    assert!(detached.attachment.is_none());
+    assert_eq!((detached.x, detached.y), (30.0, 20.0));
+    assert!(
+        tab.project.groups.iter().any(|group| group.id == grp_1),
+        "group still has note-1"
+    );
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    assert_eq!(tab.project.locations.len(), 2);
+    assert_eq!(tab.project.paths.len(), 4);
+    let restored = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == note_1)
+        .expect("note-1");
+    assert_eq!(
+        restored
+            .attachment
+            .as_ref()
+            .map(|attachment| attachment.location_id.clone()),
+        Some(loc_a.clone())
+    );
+
+    // Anchor with attached paths asks for confirmation; without paths it deletes at once.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Anchor(pin_c.clone());
+    let outcome = key_input(&mut tab, &mut state, Key::Delete);
+    assert!(outcome.repaint);
+    let pending = state.pending_delete.clone().expect("anchor confirmation");
+    assert_eq!(pending.title, "Удалить точку привязки?");
+    assert_eq!(pending.confirm_label, "Удалить точку");
+    assert_eq!(pending.action, DeleteAction::Anchor(pin_c.clone()));
+    assert!(pending.message.contains("2 пути"), "{}", pending.message);
+    assert_eq!(tab.project.paths.len(), 4);
+    let outcome = confirm_pending_delete(&mut tab, &mut state);
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("toast");
+    assert_eq!(toast.message, "Точка и связанные пути удалены");
+    assert_eq!(tab.project.paths.len(), 2);
+    assert!(
+        tab.project
+            .paths
+            .iter()
+            .all(|path| path.from != pin_c && path.to != pin_c)
+    );
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let added = actions::add_anchor(&mut tab, &loc_b, 0.5, 0.5).expect("anchor added");
+    tab.history.clear();
+    assert_eq!(tab.selection, Selection::Anchor(added.clone()));
+    let outcome = key_input(&mut tab, &mut state, Key::Backspace);
+    assert!(outcome.repaint);
+    assert!(
+        state.pending_delete.is_none(),
+        "free anchor deletes immediately"
+    );
+    let toast = outcome.toast.expect("toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(toast.message, "Точка удалена");
+    let location = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == loc_b)
+        .expect("loc-b");
+    assert_eq!(location.anchors.len(), 2);
+    assert!(location.anchors.iter().all(|anchor| anchor.id != added));
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Paths and notes delete immediately with Backspace/Delete.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Path(way_curved.clone());
+    let outcome = key_input(&mut tab, &mut state, Key::Delete);
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert!(
+        outcome
+            .toast
+            .is_some_and(|toast| toast.message == "Путь удалён")
+    );
+    assert_eq!(tab.project.paths.len(), 3);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Note(note_2.clone());
+    let outcome = key_input(&mut tab, &mut state, Key::Backspace);
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert!(
+        outcome
+            .toast
+            .is_some_and(|toast| toast.message == "Заметка удалена")
+    );
+    assert!(tab.project.notes.iter().all(|note| note.id != note_2));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Deleting a group asks for confirmation and removes all members in one transaction.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Group(grp_1.clone());
+    let outcome = key_input(&mut tab, &mut state, Key::Delete);
+    assert!(outcome.repaint);
+    let pending = state.pending_delete.clone().expect("group confirmation");
+    assert_eq!(pending.title, "Удалить группу «Северный путь»?");
+    assert_eq!(pending.confirm_label, "Удалить группу");
+    assert_eq!(
+        pending.action,
+        DeleteAction::Blocks(vec![
+            BlockRef::Location(loc_a.clone()),
+            BlockRef::Note(note_1.clone()),
+        ])
+    );
+    assert!(pending.message.contains("2 блока"), "{}", pending.message);
+    assert_eq!(tab.history.undo_len(), 0);
+    let outcome = confirm_pending_delete(&mut tab, &mut state);
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("toast");
+    assert_eq!(toast.message, "Выделенные блоки удалены");
+    assert!(tab.project.locations.iter().all(|loc| loc.id != loc_a));
+    assert!(tab.project.notes.iter().all(|note| note.id != note_1));
+    assert!(tab.project.groups.is_empty());
+    assert!(tab.project.paths.is_empty());
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    assert_eq!(tab.project.locations.len(), 2);
+    assert_eq!(tab.project.notes.len(), 2);
+    assert_eq!(tab.project.paths.len(), 4);
+    assert_eq!(tab.project.groups.len(), 1);
+
+    // Deleting a multi selection of blocks is also one confirmed transaction.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.select_blocks(
+        [
+            BlockRef::Location(loc_b.clone()),
+            BlockRef::Note(note_2.clone()),
+        ],
+        false,
+    );
+    let outcome = key_input(&mut tab, &mut state, Key::Delete);
+    assert!(outcome.repaint);
+    let pending = state.pending_delete.clone().expect("multi confirmation");
+    assert_eq!(pending.title, "Удалить выбранные блоки?");
+    assert_eq!(pending.confirm_label, "Удалить выбранное");
+    assert_eq!(
+        pending.action,
+        DeleteAction::Blocks(vec![
+            BlockRef::Location(loc_b.clone()),
+            BlockRef::Note(note_2.clone()),
+        ])
+    );
+    assert!(pending.message.contains("2 блока"), "{}", pending.message);
+    let outcome = confirm_pending_delete(&mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(tab.project.locations.iter().all(|loc| loc.id != loc_b));
+    assert!(tab.project.notes.iter().all(|note| note.id != note_2));
+    assert!(tab.project.paths.is_empty());
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    assert_eq!(tab.project.locations.len(), 2);
+    assert_eq!(tab.project.notes.len(), 2);
+    assert_eq!(tab.project.paths.len(), 4);
+
+    // Delete with nothing selected does nothing.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let outcome = key_input(&mut tab, &mut state, Key::Delete);
+    assert_eq!(outcome, InputOutcome::default());
+    assert!(state.pending_delete.is_none());
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn input_hotkeys_undo_redo_group_layer_fit_and_file_intents() {
+    let way_curved = PathId::from("way-curved");
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_1 = NoteId::from("note-1");
+    let note_2 = NoteId::from("note-2");
+    let grp_1 = GroupId::from("grp-1");
+
+    // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y undo and redo input-driven changes.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Path(way_curved.clone());
+    key_input(&mut tab, &mut state, Key::Delete);
+    assert!(tab.project.paths.iter().all(|path| path.id != way_curved));
+    assert_eq!(tab.history.undo_len(), 1);
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::Z));
+    assert!(outcome.repaint);
+    assert!(tab.project.paths.iter().any(|path| path.id == way_curved));
+    assert_eq!(tab.history.undo_len(), 0);
+    assert_eq!(tab.history.redo_len(), 1);
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl_shift(Key::Z));
+    assert!(outcome.repaint);
+    assert!(tab.project.paths.iter().all(|path| path.id != way_curved));
+    assert_eq!(tab.history.redo_len(), 0);
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::Z));
+    assert!(outcome.repaint);
+    assert!(tab.project.paths.iter().any(|path| path.id == way_curved));
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::Y));
+    assert!(outcome.repaint);
+    assert!(tab.project.paths.iter().all(|path| path.id != way_curved));
+
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    for key in [
+        CanvasKey::ctrl(Key::Z),
+        CanvasKey::ctrl_shift(Key::Z),
+        CanvasKey::ctrl(Key::Y),
+    ] {
+        let outcome = key_with_input(&mut tab, &mut state, key);
+        assert!(!outcome.repaint, "{key:?}");
+    }
+    assert_eq!(tab.history.undo_len(), 0);
+    assert_eq!(tab.history.redo_len(), 0);
+
+    // Ctrl+G groups the selected blocks; Ctrl+Shift+G ungroups them.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.select_blocks(
+        [
+            BlockRef::Location(loc_b.clone()),
+            BlockRef::Note(note_2.clone()),
+        ],
+        false,
+    );
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::G));
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("group toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(toast.message, "Блоки сгруппированы");
+    assert_eq!(tab.project.groups.len(), 2);
+    let new_group = tab
+        .project
+        .groups
+        .iter()
+        .find(|group| group.id != grp_1)
+        .expect("new group");
+    assert_eq!(new_group.name, "Группа 1");
+    assert_eq!(new_group.color, GroupColor::Mint);
+    assert_eq!(tab.selection, Selection::Group(new_group.id.clone()));
+    let new_group_id = new_group.id.clone();
+    assert_eq!(tab.history.undo_len(), 1);
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl_shift(Key::G));
+    assert!(outcome.repaint);
+    let toast = outcome.toast.expect("ungroup toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(toast.message, "Группа разгруппирована");
+    assert_eq!(tab.project.groups.len(), 1);
+    assert!(
+        tab.project
+            .groups
+            .iter()
+            .all(|group| group.id != new_group_id)
+    );
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(
+        tab.project
+            .locations
+            .iter()
+            .find(|location| location.id == loc_b)
+            .expect("loc-b")
+            .group_id,
+        None
+    );
+    assert_eq!(tab.history.undo_len(), 2);
+
+    // Grouping a single block fails with an alert toast and no history entry.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Location(loc_b.clone());
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::G));
+    assert!(!outcome.repaint);
+    let toast = outcome.toast.expect("group error toast");
+    assert_eq!(toast.kind, ToastKind::Alert);
+    assert_eq!(toast.message, "для группы нужно не менее двух блоков");
+    assert_eq!(tab.project.groups.len(), 1);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Ungrouping without a selected group is a no-op.
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl_shift(Key::G));
+    assert!(!outcome.repaint);
+    assert!(outcome.toast.is_none());
+
+    // ]/[ move one layer step; Ctrl+]/Ctrl+[ move to the top/bottom.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Note(note_1.clone());
+    let initial = actions::layer_order(&tab.project);
+    assert_eq!(
+        initial,
+        vec![
+            LayerRef::Location(loc_a.clone()),
+            LayerRef::Location(loc_b.clone()),
+            LayerRef::Note(note_1.clone()),
+            LayerRef::Note(note_2.clone()),
+            LayerRef::Path(way_curved.clone()),
+            LayerRef::Path(PathId::from("way-flex")),
+            LayerRef::Path(PathId::from("way-angular")),
+            LayerRef::Path(PathId::from("way-around")),
+        ]
+    );
+    let outcome = key_input(&mut tab, &mut state, Key::CloseBracket);
+    assert!(outcome.repaint);
+    let order = actions::layer_order(&tab.project);
+    assert_eq!(
+        order,
+        vec![
+            LayerRef::Location(loc_a.clone()),
+            LayerRef::Location(loc_b.clone()),
+            LayerRef::Note(note_2.clone()),
+            LayerRef::Note(note_1.clone()),
+            LayerRef::Path(way_curved.clone()),
+            LayerRef::Path(PathId::from("way-flex")),
+            LayerRef::Path(PathId::from("way-angular")),
+            LayerRef::Path(PathId::from("way-around")),
+        ]
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+    let outcome = key_input(&mut tab, &mut state, Key::OpenBracket);
+    assert!(outcome.repaint);
+    assert_eq!(actions::layer_order(&tab.project), initial);
+    assert_eq!(tab.history.undo_len(), 2);
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::CloseBracket));
+    assert!(outcome.repaint);
+    let order = actions::layer_order(&tab.project);
+    assert_eq!(order.last(), Some(&LayerRef::Note(note_1.clone())));
+    assert_eq!(tab.history.undo_len(), 3);
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::OpenBracket));
+    assert!(outcome.repaint);
+    let order = actions::layer_order(&tab.project);
+    assert_eq!(order.first(), Some(&LayerRef::Note(note_1.clone())));
+    assert_eq!(tab.history.undo_len(), 4);
+
+    // F fits the atlas into the viewport; a second press is a no-op.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.camera = Camera::new(50.0, 60.0, 0.8);
+    let mut expected = Camera::default();
+    expected.fit_view(
+        project_bounds(&tab.project).expect("demo bounds"),
+        [1440.0, 900.0],
+    );
+    let outcome = key_input(&mut tab, &mut state, Key::F);
+    assert!(outcome.repaint);
+    assert_eq!(tab.camera, expected);
+    let outcome = key_input(&mut tab, &mut state, Key::F);
+    assert!(!outcome.repaint);
+
+    // +/− (and =) zoom around the viewport centre.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let outcome = key_input(&mut tab, &mut state, Key::Plus);
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.15, 1e-5);
+    let outcome = key_input(&mut tab, &mut state, Key::Minus);
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.0, 1e-5);
+    let outcome = key_input(&mut tab, &mut state, Key::Equals);
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.15, 1e-5);
+    tab.camera.zoom = MAX_ZOOM;
+    let outcome = key_input(&mut tab, &mut state, Key::Plus);
+    assert!(!outcome.repaint, "zoom is clamped at MAX_ZOOM");
+    assert_eq!(tab.camera.zoom, MAX_ZOOM);
+
+    // Ctrl+S / Ctrl+O only report intents; the project and history stay untouched.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let before = tab.project.clone();
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::S));
+    assert!(outcome.save_requested);
+    assert!(!outcome.open_requested);
+    assert!(!outcome.repaint);
+    assert!(outcome.toast.is_none());
+    let outcome = key_with_input(&mut tab, &mut state, CanvasKey::ctrl(Key::O));
+    assert!(outcome.open_requested);
+    assert!(!outcome.save_requested);
+    assert!(!outcome.repaint);
+    assert_eq!(tab.project, before);
+    assert_eq!(tab.history.undo_len(), 0);
+    let captured = CanvasInput {
+        keys: vec![CanvasKey::ctrl(Key::S), CanvasKey::ctrl(Key::O)],
+        keyboard_captured: true,
+        ..CanvasInput::default()
+    };
+    let outcome = handle_canvas_input(&mut tab, &mut state, input_viewport(), &captured);
+    assert!(!outcome.save_requested);
+    assert!(!outcome.open_requested);
+    let alt_s = CanvasKey {
+        key: Key::S,
+        ctrl: true,
+        shift: false,
+        alt: true,
+    };
+    let outcome = key_with_input(&mut tab, &mut state, alt_s);
+    assert!(!outcome.save_requested);
+}
+
+#[test]
+fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
+    let loc_a = LocationId::from("loc-a");
+    let loc_b = LocationId::from("loc-b");
+    let note_2 = NoteId::from("note-2");
+    let pin_a = AnchorId::from("pin-a");
+    let way_around = PathId::from("way-around");
+    let way_flex = PathId::from("way-flex");
+    let grp_1 = GroupId::from("grp-1");
+
+    // Standalone location: selects it and opens its menu at the cursor.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let pointer = screen_at(&tab, [990.0, 320.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    let outcome = handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    let menu = state.context_menu.clone().expect("location menu");
+    assert_eq!(menu.target, ContextTarget::Location(loc_b.clone()));
+    assert_eq!(menu.kicker, "Локация");
+    assert_eq!(menu.screen_pos, pointer);
+    assert_eq!(menu.highlighted, Some(0));
+    assert!(menu.fresh);
+    assert_eq!(state.hover, CanvasHover::default());
+
+    // Note target.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let pointer = screen_at(&tab, [470.0, 380.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Note(note_2.clone()));
+    let menu = state.context_menu.clone().expect("note menu");
+    assert_eq!(menu.target, ContextTarget::Note(note_2.clone()));
+    assert_eq!(menu.kicker, "Заметка Мастера");
+
+    // Anchor target.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let pointer = screen_at(&tab, [60.0, 40.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
+    let menu = state.context_menu.clone().expect("anchor menu");
+    assert_eq!(menu.target, ContextTarget::Anchor(pin_a.clone()));
+    assert_eq!(menu.kicker, "Точка привязки");
+
+    // Path target (line midpoint).
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let midpoint = path_midpoint(&tab.project, &way_around);
+    let pointer = screen_at(&tab, midpoint);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Path(way_around.clone()));
+    let menu = state.context_menu.clone().expect("path menu");
+    assert_eq!(menu.target, ContextTarget::Path(way_around.clone()));
+    assert_eq!(menu.kicker, "Путь");
+
+    // Waypoint marker of the selected Flex path targets the path.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Path(way_flex.clone());
+    let a = anchor_world_pos_by_id(&tab.project, &AnchorId::from("pin-b")).expect("pin-b");
+    let b = anchor_world_pos_by_id(&tab.project, &AnchorId::from("pin-d")).expect("pin-d");
+    let waypoints = resolved_waypoint_positions(a, b, PathShape::Flex, &[]);
+    let pointer = screen_at(&tab, waypoints[0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Path(way_flex.clone()));
+    let menu = state.context_menu.clone().expect("waypoint path menu");
+    assert_eq!(menu.target, ContextTarget::Path(way_flex.clone()));
+
+    // Resize handle of the selected standalone location targets that location.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Location(loc_b.clone());
+    let pointer = screen_at(&tab, [1000.0, 240.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    let menu = state.context_menu.clone().expect("resize handle menu");
+    assert_eq!(menu.target, ContextTarget::Location(loc_b.clone()));
+    assert!(tab.drag.is_none());
+
+    // Group member selects the group; Alt selects the individual block.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let pointer = screen_at(&tab, [20.0, 250.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Group(grp_1.clone()));
+    let menu = state.context_menu.clone().expect("group menu");
+    assert_eq!(menu.target, ContextTarget::Group(grp_1.clone()));
+    assert_eq!(menu.kicker, "Группа");
+    assert_eq!(menu.name, "Северный путь");
+
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let pointer = screen_at(&tab, [20.0, 250.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::ALT);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Location(loc_a.clone()));
+    let menu = state.context_menu.clone().expect("alt location menu");
+    assert_eq!(menu.target, ContextTarget::Location(loc_a.clone()));
+
+    // Right-clicking a member of an existing multi selection keeps the multi menu.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.select_blocks(
+        [
+            BlockRef::Location(loc_b.clone()),
+            BlockRef::Note(note_2.clone()),
+        ],
+        false,
+    );
+    let selection = tab.selection.clone();
+    let pointer = screen_at(&tab, [990.0, 320.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, selection);
+    let menu = state.context_menu.clone().expect("multi menu");
+    assert_eq!(menu.kicker, "Выделение");
+    assert_eq!(menu.name, "2 блока");
+    assert!(matches!(menu.target, ContextTarget::Multi(_)));
+
+    // Empty canvas keeps the current selection and opens the canvas menu.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    tab.selection = Selection::Location(loc_b.clone());
+    let pointer = screen_at(&tab, [1300.0, 700.0]);
+    let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+    handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    let menu = state.context_menu.clone().expect("canvas menu");
+    assert_eq!(
+        menu.target,
+        ContextTarget::Canvas {
+            world: [1300.0, 700.0]
+        }
+    );
+    assert_eq!(menu.kicker, "Полотно");
+    assert!(menu.items.iter().any(|item| item.label == "Наверх"));
+    assert!(
+        menu.items
+            .iter()
+            .any(|item| item.label == "Создать заметку здесь")
+    );
+}
+
+#[test]
+fn input_context_menu_keyboard_navigation_and_command_execution() {
+    let loc_b = LocationId::from("loc-b");
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+
+    let open = |tab: &mut AtlasTab, state: &mut CanvasState, world: [f32; 2]| {
+        let pointer = screen_at(tab, world);
+        let input = CanvasInput::secondary_click(pointer, SelectModifiers::NONE);
+        handle_canvas_input(tab, state, input_viewport(), &input)
+    };
+    open(&mut tab, &mut state, [990.0, 320.0]);
+    assert_eq!(
+        state
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.highlighted),
+        Some(0)
+    );
+
+    // Arrow keys move the highlight and request a repaint.
+    let outcome = key_input(&mut tab, &mut state, Key::ArrowDown);
+    assert!(outcome.repaint);
+    let menu = state.context_menu.clone().expect("menu stays open");
+    assert_eq!(menu.highlighted, Some(1));
+    assert_eq!(
+        menu.highlighted_command(),
+        Some(&ContextCommand::RenameLocation(loc_b.clone()))
+    );
+    let outcome = key_input(&mut tab, &mut state, Key::End);
+    assert!(outcome.repaint);
+    let menu = state.context_menu.clone().expect("menu stays open");
+    assert_eq!(menu.highlighted, Some(10));
+    assert_eq!(
+        menu.highlighted_command(),
+        Some(&ContextCommand::DeleteLocation(loc_b.clone()))
+    );
+    key_input(&mut tab, &mut state, Key::Home);
+    assert_eq!(
+        state
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.highlighted),
+        Some(0)
+    );
+
+    // Pointer input on the canvas is ignored while the menu is open.
+    let outcome = click_world(&mut tab, &mut state, [20.0, 250.0], SelectModifiers::NONE);
+    assert_eq!(outcome, InputOutcome::default());
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    assert!(state.context_menu.is_some());
+
+    // Captured keyboard leaves the menu untouched.
+    let captured = CanvasInput {
+        keys: vec![
+            CanvasKey::plain(Key::ArrowDown),
+            CanvasKey::plain(Key::Escape),
+        ],
+        keyboard_captured: true,
+        ..CanvasInput::default()
+    };
+    let outcome = handle_canvas_input(&mut tab, &mut state, input_viewport(), &captured);
+    assert_eq!(outcome, InputOutcome::default());
+    assert_eq!(
+        state
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.highlighted),
+        Some(0)
+    );
+
+    // Enter executes the highlighted command through the shared actions.
+    let outcome = key_input(&mut tab, &mut state, Key::Enter);
+    assert!(outcome.repaint);
+    assert!(outcome.reveal_inspector);
+    assert!(state.context_menu.is_none());
+    assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Esc closes without executing anything.
+    open(&mut tab, &mut state, [990.0, 320.0]);
+    let outcome = key_input(&mut tab, &mut state, Key::Escape);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+    assert!(!outcome.reveal_inspector);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Tab closes the menu too.
+    open(&mut tab, &mut state, [990.0, 320.0]);
+    let outcome = key_input(&mut tab, &mut state, Key::Tab);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+
+    // Any other key closes the menu as well.
+    open(&mut tab, &mut state, [990.0, 320.0]);
+    let outcome = key_input(&mut tab, &mut state, Key::A);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+
+    // Canvas menu: Enter on "Создать заметку здесь" creates a note at the click point
+    // and opens the inline title editor.
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    open(&mut tab, &mut state, [1300.0, 700.0]);
+    let menu = state.context_menu.clone().expect("canvas menu");
+    assert_eq!(menu.kicker, "Полотно");
+    assert_eq!(
+        menu.highlighted_command(),
+        Some(&ContextCommand::CreateNoteAt {
+            world: [1300.0, 700.0]
+        })
+    );
+    let notes_before = tab.project.notes.len();
+    let outcome = key_input(&mut tab, &mut state, Key::Enter);
+    assert!(outcome.repaint);
+    assert_eq!(tab.project.notes.len(), notes_before + 1);
+    assert!(state.context_menu.is_none());
+    let toast = outcome.toast.expect("note toast");
+    assert_eq!(toast.kind, ToastKind::Success);
+    assert_eq!(
+        toast.message,
+        "Заметка добавлена — напишите заголовок и текст"
+    );
+    let edit = tab.inline_edit.clone().expect("note title editor");
+    let InlineTarget::NoteTitle(new_id) = edit.target.clone() else {
+        panic!("expected NoteTitle, got {:?}", edit.target);
+    };
+    assert_eq!(tab.selection, Selection::Note(new_id.clone()));
+    let note = tab
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == new_id)
+        .expect("new note");
+    assert_eq!((note.x, note.y), (1300.0, 700.0));
+}
+
+#[test]
+fn input_read_canvas_input_normalises_events_and_captures_keyboard_in_inline_edit() {
+    let ctx = Context::default();
+    let pointer = pos2(400.0, 300.0);
+    let raw = RawInput {
+        events: vec![
+            Event::PointerMoved(pointer),
+            Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, -24.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::V,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            },
+        ],
+        ..input()
+    };
+    let (allowed, blocked, captured) = run_ui_cleared(&ctx, raw, |ui| {
+        let allowed = ctx.input(|state| CanvasInput::from_input_state(state, true));
+        let blocked = ctx.input(|state| CanvasInput::from_input_state(state, false));
+        let mut tab = input_tab();
+        tab.inline_edit = Some(InlineEdit {
+            target: InlineTarget::LocationTitle(LocationId::from("loc-a")),
+            original: "Старый перевал".to_owned(),
+            text: "Черновик".to_owned(),
+        });
+        let captured = read_canvas_input(ui.ctx(), &tab, &CanvasState::new());
+        (allowed, blocked, captured)
+    });
+    assert_eq!(allowed.pointer, Some(pointer));
+    assert!(allowed.primary_pressed);
+    assert!(allowed.primary_down);
+    assert!(!allowed.primary_released);
+    assert!(
+        allowed.scroll_delta_y < 0.0,
+        "wheel up must arrive as a negative delta, got {}",
+        allowed.scroll_delta_y
+    );
+    assert_eq!(
+        allowed.keys,
+        vec![CanvasKey::plain(Key::V), CanvasKey::ctrl(Key::Z)]
+    );
+    assert!(!allowed.keyboard_captured);
+
+    assert!(blocked.pointer.is_none());
+    assert!(!blocked.primary_pressed);
+    assert!(!blocked.primary_down);
+    assert_eq!(blocked.scroll_delta_y, 0.0);
+    assert_eq!(blocked.keys, allowed.keys);
+
+    assert!(captured.keyboard_captured);
+    assert!(captured.keys.is_empty());
+    assert!(!captured.space_down);
+}
+
+// ----------------------------------------------------------------------
+// Task 10: панель инструментов (модель, раскладка, подсказки, headless-клики)
+// ----------------------------------------------------------------------
+
+fn click_ui_at(
+    ctx: &Context,
+    pointer: Pos2,
+    mut run: impl FnMut(&Context) -> InputOutcome,
+) -> InputOutcome {
+    let press = RawInput {
+        events: vec![
+            Event::PointerMoved(pointer),
+            Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..input()
+    };
+    let _ = run_ui_cleared(ctx, press, |ui| run(ui.ctx()));
+    let release = RawInput {
+        events: vec![Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..input()
+    };
+    run_ui_cleared(ctx, release, |ui| run(ui.ctx()))
+}
+
+#[test]
+fn tool_rail_buttons_and_hints_match_the_plan() {
+    assert_eq!(TOOL_BUTTONS.len(), 5);
+    let tools: Vec<Tool> = TOOL_BUTTONS.iter().map(|button| button.tool).collect();
+    assert_eq!(
+        tools,
+        vec![
+            Tool::Select,
+            Tool::Hand,
+            Tool::Point,
+            Tool::Road,
+            Tool::Note
+        ]
+    );
+    let labels: Vec<&str> = TOOL_BUTTONS.iter().map(|button| button.label).collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Выбор",
+            "Панорама",
+            "Точка привязки",
+            "Путь со стрелкой",
+            "Заметка Мастера",
+        ]
+    );
+    let shortcuts: Vec<&str> = TOOL_BUTTONS.iter().map(|button| button.shortcut).collect();
+    assert_eq!(shortcuts, vec!["V", "H", "P", "R", "T"]);
+
+    assert_eq!(
+        hint_text(Tool::Select, false, true),
+        "Тяните карточки · угол рамки — размер · Space — панорама"
+    );
+    assert_eq!(
+        hint_text(Tool::Hand, false, true),
+        "Тяните полотно · колесо мыши — масштаб"
+    );
+    assert_eq!(
+        hint_text(Tool::Point, false, true),
+        "Кликните по картинке, чтобы поставить точку · Esc — выйти"
+    );
+    assert_eq!(
+        hint_text(Tool::Road, true, true),
+        "Теперь выберите конечную точку на локации · Esc — отменить"
+    );
+    assert_eq!(
+        hint_text(Tool::Road, true, false),
+        "Теперь выберите конечную точку на локации · Esc — отменить"
+    );
+    assert_eq!(
+        hint_text(Tool::Road, false, false),
+        "Сначала добавьте локацию и поставьте на ней точку привязки"
+    );
+    assert_eq!(
+        hint_text(Tool::Road, false, true),
+        "Выберите начальную точку на локации · Esc — выйти"
+    );
+    assert_eq!(
+        hint_text(Tool::Note, false, true),
+        "Кликните по свободному месту полотна, чтобы добавить заметку · Esc — выйти"
+    );
+}
+
+#[test]
+fn tool_rail_layout_fits_wide_narrow_and_offset_viewports() {
+    let wide = tool_rail_layout(input_viewport());
+    assert_eq!(
+        wide.rail_rect,
+        Rect::from_min_size(pos2(16.0, 20.0), vec2(56.0, 297.0))
+    );
+    assert_eq!(
+        wide.zoom_rect,
+        Rect::from_min_size(pos2(88.0, 844.0), vec2(213.0, 38.0))
+    );
+    assert_eq!(
+        wide.hint_rect,
+        Some(Rect::from_min_size(pos2(440.0, 844.0), vec2(560.0, 38.0)))
+    );
+    let narrow = tool_rail_layout(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0)));
+    assert_eq!(
+        narrow.rail_rect,
+        Rect::from_min_size(pos2(12.0, 14.0), vec2(56.0, 297.0))
+    );
+    assert_eq!(
+        narrow.zoom_rect,
+        Rect::from_min_size(pos2(80.0, 450.0), vec2(213.0, 38.0))
+    );
+    assert!(narrow.hint_rect.is_none());
+
+    let offset = tool_rail_layout(Rect::from_min_size(pos2(100.0, 50.0), vec2(1200.0, 700.0)));
+    assert_eq!(
+        offset.rail_rect,
+        Rect::from_min_size(pos2(116.0, 70.0), vec2(56.0, 297.0))
+    );
+    assert_eq!(
+        offset.zoom_rect,
+        Rect::from_min_size(pos2(188.0, 694.0), vec2(213.0, 38.0))
+    );
+    assert_eq!(
+        offset.hint_rect,
+        Some(Rect::from_min_size(pos2(420.0, 694.0), vec2(560.0, 38.0)))
+    );
+
+    // The hint pill appears only from the minimum viewport width.
+    let threshold = tool_rail_layout(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
+    let hint = threshold.hint_rect.expect("hint at threshold width");
+    assert_eq!(hint.width(), 560.0);
+    assert_eq!(hint.height(), 38.0);
+    assert_eq!(hint.center(), pos2(500.0, 763.0));
+    let below = tool_rail_layout(Rect::from_min_size(Pos2::ZERO, vec2(999.0, 800.0)));
+    assert!(below.hint_rect.is_none());
+}
+
+#[test]
+fn show_tool_rail_headless_renders_and_handles_clicks() {
+    let ctx = headless_ctx();
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let viewport = input_viewport();
+
+    // Plain frame renders rail, zoom controls and hint without a panic.
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_tool_rail(ui.ctx(), &mut tab, &mut state, viewport)
+    });
+    assert_eq!(outcome, InputOutcome::default());
+    assert_eq!(tab.tool, Tool::Select);
+
+    // egui 0.38 needs a sizing pass for a new Area before it becomes interactive.
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_tool_rail(ui.ctx(), &mut tab, &mut state, viewport)
+    });
+    assert_eq!(outcome, InputOutcome::default());
+
+    // Tool buttons: content origin = rail min + 1 px stroke + 7 px padding.
+    let rail = tool_rail_layout(viewport).rail_rect;
+    let button_x = rail.left() + 1.0 + 7.0 + 21.0;
+    let button_y = |index: usize| rail.top() + 1.0 + 7.0 + 21.0 + index as f32 * 46.0;
+    for (index, tool) in [
+        (1usize, Tool::Hand),
+        (2, Tool::Point),
+        (3, Tool::Road),
+        (4, Tool::Note),
+        (0, Tool::Select),
+    ] {
+        let outcome = click_ui_at(&ctx, pos2(button_x, button_y(index)), |ctx| {
+            show_tool_rail(ctx, &mut tab, &mut state, viewport)
+        });
+        assert!(outcome.repaint, "button {index}");
+        assert_eq!(tab.tool, tool, "button {index}");
+    }
+    let outcome = click_ui_at(&ctx, pos2(button_x, button_y(0)), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(!outcome.repaint, "clicking the active tool is a no-op");
+    assert_eq!(tab.tool, Tool::Select);
+
+    // "Добавить изображение" only reports the intent.
+    let add_image_y = rail.top() + 1.0 + 7.0 + 5.0 * 42.0 + 6.0 * 4.0 + 7.0 + 21.0;
+    let outcome = click_ui_at(&ctx, pos2(button_x, add_image_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(outcome.add_image_requested);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Zoom controls: minus, percent reset, plus and fit.
+    let zoom = tool_rail_layout(viewport).zoom_rect;
+    let zoom_y = zoom.top() + 1.0 + 19.0;
+    let minus_x = zoom.left() + 1.0 + 5.0 + 14.5;
+    let label_x = minus_x + 14.5 + 2.0 + 24.0;
+    let plus_x = label_x + 24.0 + 2.0 + 14.5;
+    let fit_x = plus_x + 14.5 + 2.0 + 9.0 + 2.0 + 40.0;
+
+    let outcome = click_ui_at(&ctx, pos2(plus_x, zoom_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.15, 1e-4);
+    let outcome = click_ui_at(&ctx, pos2(label_x, zoom_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.0, 1e-4);
+    let outcome = click_ui_at(&ctx, pos2(minus_x, zoom_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.0 / 1.15, 1e-4);
+    let outcome = click_ui_at(&ctx, pos2(label_x, zoom_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.0, 1e-4);
+    let outcome = click_ui_at(&ctx, pos2(label_x, zoom_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(!outcome.repaint, "already at 100%");
+
+    let mut expected = Camera::default();
+    expected.fit_view(
+        project_bounds(&tab.project).expect("demo bounds"),
+        [1440.0, 900.0],
+    );
+    let outcome = click_ui_at(&ctx, pos2(fit_x, zoom_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(outcome.repaint);
+    assert_eq!(tab.camera, expected);
+    let outcome = click_ui_at(&ctx, pos2(fit_x, zoom_y), |ctx| {
+        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    });
+    assert!(!outcome.repaint, "already fitted");
+
+    // Narrow viewport with an active draft renders the draft hint without panicking.
+    tab.tool = Tool::Road;
+    state.draft = Some(DraftPath::to_cursor(
+        AnchorId::from("pin-a"),
+        [500.0, 300.0],
+    ));
+    state.ghost = Some(AnchorGhost {
+        location_id: LocationId::from("loc-a"),
+        u: 0.5,
+        v: 0.5,
+        world: [150.0, 100.0],
+    });
+    let narrow = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_tool_rail(ui.ctx(), &mut tab, &mut state, narrow)
+    });
+    assert_eq!(outcome, InputOutcome::default());
+    assert_eq!(tab.tool, Tool::Road);
+    assert!(state.draft.is_some());
+}
+
+// ----------------------------------------------------------------------
+// Task 10: inline-редактирование (правила клавиш, переходы, геометрия, headless)
+// ----------------------------------------------------------------------
+
+use crate::canvas::inline_edit::{
+    INLINE_BORDER, INLINE_PADDING, InlineEditOutcome, InlineKeyAction, apply_inline_key,
+    inline_editor_id, inline_editor_inset, inline_key_action, inline_target_at_world,
+    inline_target_at_world_measured, inline_text_origin, inline_text_rect, show_inline_editor,
+};
+
+fn inline_field(tab: &AtlasTab, target: &InlineTarget) -> String {
+    let value = match target {
+        InlineTarget::LocationTitle(id) => tab
+            .project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .map(|location| location.title.clone()),
+        InlineTarget::PathName(id) => tab
+            .project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .map(|path| path.name.clone()),
+        InlineTarget::PathDuration(id) => tab
+            .project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .map(|path| path.duration.clone()),
+        InlineTarget::NoteTitle(id) => tab
+            .project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .map(|note| note.title.clone()),
+        InlineTarget::NoteText(id) => tab
+            .project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .map(|note| note.text.clone()),
+    };
+    value.unwrap_or_default()
+}
+
+fn key_event(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn key_release_event(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn inline_key_action_rules_for_every_target() {
+    let targets = [
+        InlineTarget::LocationTitle(LocationId::from("loc-a")),
+        InlineTarget::PathName(PathId::from("way-curved")),
+        InlineTarget::PathDuration(PathId::from("way-curved")),
+        InlineTarget::NoteTitle(NoteId::from("note-1")),
+        InlineTarget::NoteText(NoteId::from("note-1")),
+    ];
+    for target in &targets {
+        let multiline = matches!(target, InlineTarget::NoteText(_));
+        assert_eq!(
+            inline_key_action(target, Key::Enter, false, false),
+            InlineKeyAction::Commit,
+            "{target:?}"
+        );
+        assert_eq!(
+            inline_key_action(target, Key::Enter, true, false),
+            if multiline {
+                InlineKeyAction::InsertNewline
+            } else {
+                InlineKeyAction::Commit
+            },
+            "{target:?}"
+        );
+        assert_eq!(
+            inline_key_action(target, Key::Escape, false, false),
+            InlineKeyAction::Cancel,
+            "{target:?}"
+        );
+        assert_eq!(
+            inline_key_action(target, Key::Escape, true, false),
+            InlineKeyAction::Cancel,
+            "{target:?}"
+        );
+        // Ctrl-modified shortcuts belong to the native TextEdit.
+        assert_eq!(
+            inline_key_action(target, Key::Enter, false, true),
+            InlineKeyAction::None,
+            "{target:?}"
+        );
+        assert_eq!(
+            inline_key_action(target, Key::Escape, false, true),
+            InlineKeyAction::None,
+            "{target:?}"
+        );
+        for key in [
+            Key::A,
+            Key::Backspace,
+            Key::Delete,
+            Key::Space,
+            Key::ArrowLeft,
+            Key::Tab,
+        ] {
+            assert_eq!(
+                inline_key_action(target, key, false, false),
+                InlineKeyAction::None,
+                "{target:?} {key:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_edit_transitions_commit_and_cancel_for_every_target() {
+    let cases = [
+        (
+            InlineTarget::LocationTitle(LocationId::from("loc-a")),
+            "Старый перевал",
+            "Новое имя",
+        ),
+        (
+            InlineTarget::PathName(PathId::from("way-curved")),
+            "Соляной тракт",
+            "Новый тракт",
+        ),
+        (
+            InlineTarget::PathDuration(PathId::from("way-curved")),
+            "2 дня",
+            "3 дня",
+        ),
+        (
+            InlineTarget::NoteTitle(NoteId::from("note-1")),
+            "Слух из таверны",
+            "Новый слух",
+        ),
+        (
+            InlineTarget::NoteText(NoteId::from("note-1")),
+            "На перевале снова видели огни.",
+            "Первая строка\nВторая строка",
+        ),
+    ];
+    for (target, original, updated) in cases {
+        let mut tab = input_tab();
+        assert!(
+            actions::begin_inline_edit(&mut tab, target.clone()),
+            "{target:?}"
+        );
+        let edit = tab.inline_edit.as_ref().expect("inline edit must start");
+        assert_eq!(edit.target, target);
+        assert_eq!(edit.original, original, "{target:?}");
+        assert_eq!(edit.text, original, "{target:?}");
+        assert_eq!(
+            edit.is_multiline(),
+            matches!(target, InlineTarget::NoteText(_)),
+            "{target:?}"
+        );
+        assert!(tab.history.in_transaction(), "{target:?}");
+        assert_eq!(inline_field(&tab, &target), original, "{target:?}");
+
+        assert!(actions::update_inline_edit(&mut tab, updated), "{target:?}");
+        assert_eq!(inline_field(&tab, &target), updated, "{target:?}");
+        assert_eq!(
+            tab.inline_edit.as_ref().expect("active").text,
+            updated,
+            "{target:?}"
+        );
+        assert_eq!(tab.history.undo_len(), 0, "{target:?}");
+        assert!(
+            !actions::update_inline_edit(&mut tab, updated),
+            "{target:?}"
+        );
+
+        let outcome = apply_inline_key(&mut tab, Key::Enter, false, false);
+        assert_eq!(
+            outcome,
+            InlineEditOutcome {
+                committed: true,
+                repaint: true,
+                ..InlineEditOutcome::default()
+            },
+            "{target:?}"
+        );
+        assert!(tab.inline_edit.is_none(), "{target:?}");
+        assert!(!tab.history.in_transaction(), "{target:?}");
+        assert_eq!(tab.history.undo_len(), 1, "{target:?}");
+        assert_eq!(inline_field(&tab, &target), updated, "{target:?}");
+        assert!(tab.undo(), "{target:?}");
+        assert_eq!(inline_field(&tab, &target), original, "{target:?}");
+        assert!(tab.redo(), "{target:?}");
+        assert_eq!(inline_field(&tab, &target), updated, "{target:?}");
+
+        // Esc restores the original text and leaves no history entry.
+        let mut tab = input_tab();
+        assert!(actions::begin_inline_edit(&mut tab, target.clone()));
+        assert!(actions::update_inline_edit(&mut tab, updated));
+        assert_eq!(inline_field(&tab, &target), updated, "{target:?}");
+        let outcome = apply_inline_key(&mut tab, Key::Escape, false, false);
+        assert_eq!(
+            outcome,
+            InlineEditOutcome {
+                cancelled: true,
+                repaint: true,
+                ..InlineEditOutcome::default()
+            },
+            "{target:?}"
+        );
+        assert!(tab.inline_edit.is_none(), "{target:?}");
+        assert!(!tab.history.in_transaction(), "{target:?}");
+        assert_eq!(tab.history.undo_len(), 0, "{target:?}");
+        assert_eq!(inline_field(&tab, &target), original, "{target:?}");
+    }
+}
+
+#[test]
+fn inline_apply_key_handles_multiline_newline_and_missing_edit() {
+    let mut tab = input_tab();
+    assert_eq!(
+        apply_inline_key(&mut tab, Key::Enter, false, false),
+        InlineEditOutcome::default(),
+        "no active edit is a no-op"
+    );
+    let note_1 = NoteId::from("note-1");
+    let target = InlineTarget::NoteText(note_1);
+    assert!(actions::begin_inline_edit(&mut tab, target.clone()));
+    assert!(actions::update_inline_edit(&mut tab, "Первая строка"));
+    let outcome = apply_inline_key(&mut tab, Key::Enter, true, false);
+    assert_eq!(
+        outcome,
+        InlineEditOutcome {
+            shown: true,
+            changed: true,
+            repaint: true,
+            ..InlineEditOutcome::default()
+        }
+    );
+    assert_eq!(inline_field(&tab, &target), "Первая строка\n");
+    assert_eq!(
+        tab.inline_edit.as_ref().expect("still editing").text,
+        "Первая строка\n"
+    );
+    assert_eq!(tab.history.undo_len(), 0);
+    let outcome = apply_inline_key(&mut tab, Key::Enter, true, false);
+    assert!(outcome.changed);
+    assert!(!outcome.committed);
+    assert_eq!(inline_field(&tab, &target), "Первая строка\n\n");
+
+    // Ordinary keys belong to the native TextEdit and keep the editor open.
+    let outcome = apply_inline_key(&mut tab, Key::A, false, false);
+    assert_eq!(
+        outcome,
+        InlineEditOutcome {
+            shown: true,
+            ..InlineEditOutcome::default()
+        }
+    );
+    assert!(tab.inline_edit.is_some());
+    let outcome = apply_inline_key(&mut tab, Key::Enter, false, false);
+    assert!(outcome.committed);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(inline_field(&tab, &target), "Первая строка\n\n");
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    assert_eq!(
+        inline_field(&tab, &target),
+        "На перевале снова видели огни."
+    );
+
+    // Shift+Enter commits single-line targets instead of inserting a newline.
+    let loc_a = LocationId::from("loc-a");
+    let title_target = InlineTarget::LocationTitle(loc_a);
+    assert!(actions::begin_inline_edit(&mut tab, title_target.clone()));
+    assert!(actions::update_inline_edit(&mut tab, "Новое имя"));
+    let outcome = apply_inline_key(&mut tab, Key::Enter, true, false);
+    assert!(outcome.committed);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(inline_field(&tab, &title_target), "Новое имя");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Ctrl+Enter is left to the TextEdit and does not commit.
+    let note_title = InlineTarget::NoteTitle(NoteId::from("note-2"));
+    assert!(actions::begin_inline_edit(&mut tab, note_title.clone()));
+    assert!(actions::update_inline_edit(&mut tab, "Заголовок"));
+    let outcome = apply_inline_key(&mut tab, Key::Enter, false, true);
+    assert_eq!(
+        outcome,
+        InlineEditOutcome {
+            shown: true,
+            ..InlineEditOutcome::default()
+        }
+    );
+    assert!(tab.inline_edit.is_some());
+    let outcome = apply_inline_key(&mut tab, Key::Escape, false, false);
+    assert!(outcome.cancelled);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(inline_field(&tab, &note_title), "Тайна обсерватории");
+
+    // Committing without changes clears the editor but records no history.
+    let mut tab = input_tab();
+    assert!(actions::begin_inline_edit(&mut tab, title_target));
+    let outcome = apply_inline_key(&mut tab, Key::Enter, false, false);
+    assert_eq!(
+        outcome,
+        InlineEditOutcome {
+            committed: true,
+            repaint: true,
+            ..InlineEditOutcome::default()
+        }
+    );
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn inline_target_at_world_maps_plaques_notes_and_path_labels() {
+    let project = demo_project();
+    let labels = layout_path_labels(&project);
+    let loc_a = LocationId::from("loc-a");
+    let note_2 = NoteId::from("note-2");
+    let way_around = PathId::from("way-around");
+
+    // The plaque title of loc-a sits below the image at y = 211..231.
+    assert_eq!(
+        inline_target_at_world(&project, [100.0, 220.0], &labels),
+        Some(InlineTarget::LocationTitle(loc_a))
+    );
+    assert_eq!(
+        inline_target_at_world(&project, [150.0, 180.0], &labels),
+        None,
+        "the image itself does not start title editing"
+    );
+
+    // Note-2 title (y = 371..393.6) and body (y = 395.6..477).
+    assert_eq!(
+        inline_target_at_world(&project, [500.0, 382.0], &labels),
+        Some(InlineTarget::NoteTitle(note_2.clone()))
+    );
+    assert_eq!(
+        inline_target_at_world(&project, [500.0, 430.0], &labels),
+        Some(InlineTarget::NoteText(note_2))
+    );
+    assert_eq!(
+        inline_target_at_world(&project, [425.0, 335.0], &labels),
+        None,
+        "note padding is not an editable field"
+    );
+
+    // Path label: the name field is on the left, the duration field on the right.
+    let label = labels
+        .iter()
+        .find(|label| label.path_id == way_around)
+        .expect("label for way-around");
+    let middle_y = label.rect.center()[1];
+    assert_eq!(
+        inline_target_at_world(&project, [label.rect.x + 38.0, middle_y], &labels),
+        Some(InlineTarget::PathName(way_around.clone()))
+    );
+    assert_eq!(
+        inline_target_at_world(&project, [label.rect.right() - 20.0, middle_y], &labels),
+        Some(InlineTarget::PathDuration(way_around.clone()))
+    );
+
+    // Path lines, anchors and empty canvas never start inline editing.
+    let line_point = path_geometry(
+        &project,
+        project
+            .paths
+            .iter()
+            .find(|path| path.id == way_around)
+            .expect("way-around"),
+    )
+    .expect("path geometry")
+    .point_at(0.05);
+    assert_eq!(inline_target_at_world(&project, line_point, &labels), None);
+    assert_eq!(
+        inline_target_at_world(&project, [60.0, 40.0], &labels),
+        None
+    );
+    assert_eq!(
+        inline_target_at_world(&project, [1300.0, 700.0], &labels),
+        None
+    );
+}
+
+#[test]
+fn inline_text_rect_tracks_target_geometry_and_zoom() {
+    let ctx = headless_ctx();
+    let project = demo_project();
+    let viewport = input_viewport();
+    let loc_a = LocationId::from("loc-a");
+    let note_2 = NoteId::from("note-2");
+    let way_around = PathId::from("way-around");
+    let note = project.notes[1].clone();
+    let path = project
+        .paths
+        .iter()
+        .find(|path| path.id == way_around)
+        .expect("way-around")
+        .clone();
+
+    // Inset contract: border + rounded padding, independent of the target.
+    assert_eq!(INLINE_BORDER, 1.0);
+    assert_eq!(INLINE_PADDING, 3.0);
+    assert_eq!(inline_editor_inset(1.0), 4.0);
+    assert_eq!(inline_editor_inset(2.0), 8.0);
+    assert_close(inline_editor_inset(2.2), 9.2, 1e-5);
+    assert_eq!(inline_editor_inset(0.0), 1.0);
+
+    let labels = layout_canvas_labels(&ctx, &project);
+    let label = labels
+        .iter()
+        .find(|label| label.path_id == way_around)
+        .expect("measured label for way-around");
+    let (name_width, duration_width) = crate::canvas::layout::label_part_widths(&ctx, &path);
+
+    for zoom in [1.0_f32, 2.2] {
+        let camera = Camera::new(0.0, 0.0, zoom);
+        let inset = inline_editor_inset(zoom);
+
+        // LocationTitle: origin = title_pos of the plaque; size = field + 2 * inset.
+        let title_target = InlineTarget::LocationTitle(loc_a.clone());
+        let origin = inline_text_origin(&ctx, &project, camera, viewport, &title_target)
+            .expect("location title origin");
+        let rect = inline_text_rect(&ctx, &project, camera, viewport, &title_target)
+            .expect("location title rect");
+        assert_close(origin.x, 41.0 * zoom, 1e-3);
+        assert_close(origin.y, 211.0 * zoom, 1e-3);
+        assert_close(rect.min.x + inset, origin.x, 1e-3);
+        assert_close(rect.min.y + inset, origin.y, 1e-3);
+        assert_close(rect.width(), (300.0 - 57.0) * zoom + 2.0 * inset, 1e-3);
+        let title_height = TextRole::LocationTitle.style().line_height_px(zoom);
+        assert_close(rect.height(), title_height + 2.0 * inset, 1e-3);
+
+        // NoteTitle: origin = title_pos of the note card; size = text field + 2 * inset.
+        let card = Rect::from_min_size(
+            pos2(note.x * zoom, note.y * zoom),
+            vec2(
+                crate::geometry::NOTE_WIDTH * zoom,
+                crate::canvas::layout::note_total_height(&ctx, &note, zoom),
+            ),
+        );
+        let note_title_target = InlineTarget::NoteTitle(note_2.clone());
+        let origin = inline_text_origin(&ctx, &project, camera, viewport, &note_title_target)
+            .expect("note title origin");
+        let rect = inline_text_rect(&ctx, &project, camera, viewport, &note_title_target)
+            .expect("note title rect");
+        let expected_origin = crate::canvas::layout::note_title_screen_pos(card, zoom);
+        assert_close(origin.x, expected_origin.x, 1e-3);
+        assert_close(origin.y, expected_origin.y, 1e-3);
+        assert_close(rect.min.x + inset, origin.x, 1e-3);
+        assert_close(rect.min.y + inset, origin.y, 1e-3);
+        assert_close(rect.width(), 208.0 * zoom + 2.0 * inset, 1e-3);
+        let note_title_height = crate::canvas::layout::note_title_box_height() * zoom;
+        assert_close(rect.height(), note_title_height + 2.0 * inset, 1e-3);
+
+        // NoteText: origin = body_pos of the note card; height covers the body box.
+        let note_text_target = InlineTarget::NoteText(note_2.clone());
+        let origin = inline_text_origin(&ctx, &project, camera, viewport, &note_text_target)
+            .expect("note text origin");
+        let rect = inline_text_rect(&ctx, &project, camera, viewport, &note_text_target)
+            .expect("note text rect");
+        let expected_origin = crate::canvas::layout::note_body_screen_pos(card, zoom);
+        assert_close(origin.x, expected_origin.x, 1e-3);
+        assert_close(origin.y, expected_origin.y, 1e-3);
+        assert_close(rect.min.x + inset, origin.x, 1e-3);
+        assert_close(rect.min.y + inset, origin.y, 1e-3);
+        assert_close(rect.width(), 208.0 * zoom + 2.0 * inset, 1e-3);
+        let body_box = crate::canvas::layout::note_body_box_height(&ctx, &note, zoom);
+        let expected_height =
+            body_box - 2.0 * crate::canvas::layout::NOTE_BODY_PAD_Y * zoom + 2.0 * inset;
+        assert_close(rect.height(), expected_height, 1e-3);
+        assert!(rect.bottom() <= card.bottom() + inset + 1e-3);
+
+        // PathName / PathDuration: origins = name_pos / duration_pos of the drawn label.
+        let center = pos2(label.center[0] * zoom, label.center[1] * zoom);
+        let label_rect =
+            Rect::from_center_size(center, vec2(label.size[0] * zoom, label.size[1] * zoom));
+        let name_target = InlineTarget::PathName(way_around.clone());
+        let name_origin = inline_text_origin(&ctx, &project, camera, viewport, &name_target)
+            .expect("path name origin");
+        let name_rect = inline_text_rect(&ctx, &project, camera, viewport, &name_target)
+            .expect("path name rect");
+        let name_field = (name_width - 14.0).max(8.0);
+        let name_galley = layout_text(
+            &ctx,
+            &path.name,
+            TextRole::PathName.style(),
+            zoom,
+            Color32::WHITE,
+            TextWrap {
+                max_width: name_field,
+                max_lines: Some(1),
+                break_anywhere: true,
+            },
+        );
+        let name_height = name_galley.size().y;
+        let expected_name =
+            crate::canvas::layout::path_label_name_pos(center, zoom, label.size, name_height);
+        assert_close(name_origin.x, expected_name.x, 1e-3);
+        assert_close(name_origin.y, expected_name.y, 1e-3);
+        assert_close(name_rect.min.x + inset, name_origin.x, 1e-3);
+        assert_close(name_rect.min.y + inset, name_origin.y, 1e-3);
+        assert_close(name_rect.width(), name_field * zoom + 2.0 * inset, 1e-3);
+        assert_close(
+            name_rect.height(),
+            TextRole::PathName.style().line_height_px(zoom) + 2.0 * inset,
+            1e-3,
+        );
+
+        let duration_target = InlineTarget::PathDuration(way_around.clone());
+        let duration_origin =
+            inline_text_origin(&ctx, &project, camera, viewport, &duration_target)
+                .expect("path duration origin");
+        let duration_rect = inline_text_rect(&ctx, &project, camera, viewport, &duration_target)
+            .expect("path duration rect");
+        let duration_field = (duration_width - 14.0).max(8.0);
+        let duration_galley = layout_text(
+            &ctx,
+            &path.duration,
+            TextRole::PathDuration.style(),
+            zoom,
+            Color32::WHITE,
+            TextWrap {
+                max_width: duration_field,
+                max_lines: Some(1),
+                break_anywhere: true,
+            },
+        );
+        let duration_height = duration_galley.size().y;
+        let expected_duration = crate::canvas::layout::path_label_duration_pos(
+            center,
+            zoom,
+            label.size,
+            name_width,
+            duration_height,
+        );
+        assert_close(duration_origin.x, expected_duration.x, 1e-3);
+        assert_close(duration_origin.y, expected_duration.y, 1e-3);
+        assert_close(duration_rect.min.x + inset, duration_origin.x, 1e-3);
+        assert_close(duration_rect.min.y + inset, duration_origin.y, 1e-3);
+        assert_close(
+            duration_rect.width(),
+            duration_field * zoom + 2.0 * inset,
+            1e-3,
+        );
+        assert_close(
+            duration_rect.height(),
+            TextRole::PathDuration.style().line_height_px(zoom) + 2.0 * inset,
+            1e-3,
+        );
+        assert!(duration_origin.x > name_origin.x + 20.0 * zoom);
+        assert!(name_origin.x >= label_rect.left() + 28.0 * zoom - 1e-3);
+        assert!(duration_origin.x <= label_rect.right() - 1e-3);
+        assert_close(name_origin.y, center.y - name_height * 0.5, 1e-3);
+        assert_close(duration_origin.y, center.y - duration_height * 0.5, 1e-3);
+    }
+
+    // Camera pan and viewport offset move origin and rect by the same screen delta.
+    let camera = Camera::default();
+    let title_target = InlineTarget::LocationTitle(loc_a);
+    let base_origin =
+        inline_text_origin(&ctx, &project, camera, viewport, &title_target).expect("base origin");
+    let base_rect =
+        inline_text_rect(&ctx, &project, camera, viewport, &title_target).expect("base rect");
+    let shifted_camera = Camera::new(100.0, 50.0, 1.0);
+    let shifted_origin =
+        inline_text_origin(&ctx, &project, shifted_camera, viewport, &title_target)
+            .expect("shifted origin");
+    let shifted_rect = inline_text_rect(&ctx, &project, shifted_camera, viewport, &title_target)
+        .expect("shifted rect");
+    assert_close(shifted_origin.x, base_origin.x + 100.0, 1e-3);
+    assert_close(shifted_origin.y, base_origin.y + 50.0, 1e-3);
+    assert_close(shifted_rect.min.x, base_rect.min.x + 100.0, 1e-3);
+    assert_close(shifted_rect.min.y, base_rect.min.y + 50.0, 1e-3);
+    let offset_viewport = Rect::from_min_size(pos2(20.0, 30.0), vec2(1200.0, 800.0));
+    let moved_origin = inline_text_origin(&ctx, &project, camera, offset_viewport, &title_target)
+        .expect("offset viewport origin");
+    let moved_rect = inline_text_rect(&ctx, &project, camera, offset_viewport, &title_target)
+        .expect("offset viewport rect");
+    assert_close(moved_origin.x, base_origin.x + 20.0, 1e-3);
+    assert_close(moved_origin.y, base_origin.y + 30.0, 1e-3);
+    assert_close(moved_rect.min.x, base_rect.min.x + 20.0, 1e-3);
+    assert_close(moved_rect.min.y, base_rect.min.y + 30.0, 1e-3);
+
+    // Missing objects have neither an origin nor an editor rect.
+    for target in [
+        InlineTarget::LocationTitle(LocationId::from("loc-missing")),
+        InlineTarget::PathName(PathId::from("way-missing")),
+        InlineTarget::PathDuration(PathId::from("way-missing")),
+        InlineTarget::NoteTitle(NoteId::from("note-missing")),
+        InlineTarget::NoteText(NoteId::from("note-missing")),
+    ] {
+        assert!(
+            inline_text_origin(&ctx, &project, camera, viewport, &target).is_none(),
+            "{target:?}"
+        );
+        assert!(
+            inline_text_rect(&ctx, &project, camera, viewport, &target).is_none(),
+            "{target:?}"
+        );
+    }
+}
+#[test]
+fn inline_editor_id_is_stable_and_target_specific() {
+    let loc_a = LocationId::from("loc-a");
+    let title = InlineTarget::LocationTitle(loc_a.clone());
+    assert_eq!(
+        inline_editor_id(&title),
+        inline_editor_id(&InlineTarget::LocationTitle(loc_a))
+    );
+    assert_ne!(
+        inline_editor_id(&title),
+        inline_editor_id(&InlineTarget::LocationTitle(LocationId::from("loc-b")))
+    );
+    assert_ne!(
+        inline_editor_id(&title),
+        inline_editor_id(&InlineTarget::NoteTitle(NoteId::from("note-1")))
+    );
+}
+
+#[test]
+fn show_inline_editor_headless_commits_on_enter_cancels_on_escape_and_blurs() {
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    let mut tab = input_tab();
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert_eq!(outcome, InlineEditOutcome::default());
+
+    // Enter commits the edited title and records one history entry.
+    let loc_a = LocationId::from("loc-a");
+    let title_target = InlineTarget::LocationTitle(loc_a);
+    assert!(actions::begin_inline_edit(&mut tab, title_target.clone()));
+    assert!(actions::update_inline_edit(&mut tab, "Новое имя"));
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, enter, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert_eq!(
+        outcome,
+        InlineEditOutcome {
+            committed: true,
+            repaint: true,
+            ..InlineEditOutcome::default()
+        }
+    );
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(inline_field(&tab, &title_target), "Новое имя");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Escape cancels and restores the original title without history.
+    let note_2 = NoteId::from("note-2");
+    let note_target = InlineTarget::NoteTitle(note_2.clone());
+    assert!(actions::begin_inline_edit(&mut tab, note_target.clone()));
+    assert!(actions::update_inline_edit(&mut tab, "Черновик"));
+    let escape = RawInput {
+        events: vec![key_event(Key::Escape, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, escape, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert_eq!(
+        outcome,
+        InlineEditOutcome {
+            cancelled: true,
+            repaint: true,
+            ..InlineEditOutcome::default()
+        }
+    );
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(inline_field(&tab, &note_target), "Тайна обсерватории");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Blur (focus lost) commits the edit.
+    let path_target = InlineTarget::PathName(PathId::from("way-curved"));
+    assert!(actions::begin_inline_edit(&mut tab, path_target.clone()));
+    assert!(actions::update_inline_edit(&mut tab, "Новый тракт"));
+    let first = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(first.shown);
+    assert!(first.repaint);
+    assert!(!first.committed);
+    assert!(tab.inline_edit.is_some());
+    let second = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(second.shown);
+    assert!(
+        !second.committed,
+        "a focused editor must not commit on the next frame"
+    );
+    assert!(tab.inline_edit.is_some());
+    ctx.memory_mut(|memory| {
+        memory.surrender_focus(inline_editor_id(&path_target));
+    });
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(outcome.committed, "blur must commit: {outcome:?}");
+    assert!(!outcome.shown);
+    assert!(outcome.repaint);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(inline_field(&tab, &path_target), "Новый тракт");
+    assert_eq!(tab.history.undo_len(), 2);
+
+    // An object that disappeared while editing cancels and restores the snapshot.
+    let note_target = InlineTarget::NoteTitle(note_2.clone());
+    assert!(actions::begin_inline_edit(&mut tab, note_target));
+    tab.project.notes.retain(|note| note.id != note_2);
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(outcome.cancelled);
+    assert!(outcome.repaint);
+    assert!(!outcome.shown);
+    assert!(tab.inline_edit.is_none());
+    assert!(
+        tab.project.notes.iter().any(|note| note.id == note_2),
+        "cancel restores the snapshot"
+    );
+}
+
+#[test]
+fn show_inline_editor_headless_accepts_cyrillic_typing_in_multiline_note() {
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    let mut tab = input_tab();
+    let note_1 = NoteId::from("note-1");
+    let body_target = InlineTarget::NoteText(note_1);
+    assert!(actions::begin_inline_edit(&mut tab, body_target.clone()));
+    let first = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(first.shown);
+    assert!(first.repaint);
+
+    // The first frame selects all text, so typing replaces the original body.
+    let typed = RawInput {
+        events: vec![Event::Text("Новая строка заметки".to_owned())],
+        ..input()
+    };
+    let second = run_ui_cleared(&ctx, typed, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(second.shown);
+    assert!(second.changed, "typing must update the note: {second:?}");
+    assert!(second.repaint);
+    assert!(!second.committed);
+    assert_eq!(inline_field(&tab, &body_target), "Новая строка заметки");
+    assert_eq!(tab.history.undo_len(), 0);
+    assert!(tab.inline_edit.is_some());
+
+    // The cursor stays at the end of the inserted text.
+    let more = RawInput {
+        events: vec![Event::Text("!".to_owned())],
+        ..input()
+    };
+    let third = run_ui_cleared(&ctx, more, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(third.changed, "cursor must stay at the end: {third:?}");
+    assert_eq!(inline_field(&tab, &body_target), "Новая строка заметки!");
+
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let fourth = run_ui_cleared(&ctx, enter, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(fourth.committed);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(inline_field(&tab, &body_target), "Новая строка заметки!");
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    assert_eq!(
+        inline_field(&tab, &body_target),
+        "На перевале снова видели огни."
+    );
+}
+
+#[test]
+fn show_inline_editor_headless_renders_every_target_at_extreme_zoom() {
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    let targets = [
+        InlineTarget::LocationTitle(LocationId::from("loc-a")),
+        InlineTarget::PathName(PathId::from("way-curved")),
+        InlineTarget::PathDuration(PathId::from("way-curved")),
+        InlineTarget::NoteTitle(NoteId::from("note-1")),
+        InlineTarget::NoteText(NoteId::from("note-1")),
+    ];
+    for zoom in [MIN_ZOOM, MAX_ZOOM] {
+        for target in &targets {
+            let mut tab = input_tab();
+            tab.camera = Camera::new(40.0, 30.0, zoom);
+            assert!(
+                actions::begin_inline_edit(&mut tab, target.clone()),
+                "{target:?} at {zoom}"
+            );
+            let outcome = run_ui_cleared(&ctx, input(), |ui| {
+                show_inline_editor(ui.ctx(), viewport, &mut tab)
+            });
+            assert!(outcome.shown, "{target:?} at {zoom}: {outcome:?}");
+            assert!(outcome.repaint, "{target:?} at {zoom}");
+            assert!(tab.inline_edit.is_some(), "{target:?} at {zoom}");
+            let enter = RawInput {
+                events: vec![key_event(Key::Enter, Modifiers::NONE)],
+                ..input()
+            };
+            let outcome = run_ui_cleared(&ctx, enter, |ui| {
+                show_inline_editor(ui.ctx(), viewport, &mut tab)
+            });
+            assert!(outcome.committed, "{target:?} at {zoom}: {outcome:?}");
+            assert!(tab.inline_edit.is_none(), "{target:?} at {zoom}");
+            // Release Enter so the next target/zoom gets repeat = false again.
+            let enter_release = RawInput {
+                events: vec![key_release_event(Key::Enter)],
+                ..input()
+            };
+            run_ui_cleared(&ctx, enter_release, |_ui| {});
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Task 10: headless-отрисовка контекстного меню и подтверждения удаления
+// ----------------------------------------------------------------------
+
+use crate::canvas::context_menu::show_context_menu;
+use crate::canvas::input::{
+    request_delete_anchor, request_delete_location, show_delete_confirmation,
+};
+
+fn pointer_press_events(pointer: Pos2) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pointer),
+        Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
+fn pointer_release_event(pointer: Pos2) -> Event {
+    Event::PointerButton {
+        pos: pointer,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn show_context_menu_headless_renders_clamps_and_closes_on_events() {
+    let ctx = headless_ctx();
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let viewport = input_viewport();
+    let open_menu = |tab: &AtlasTab, state: &mut CanvasState, screen_pos: Pos2| {
+        let model = context_menu_for(
+            &tab.project,
+            &ContextTarget::Canvas {
+                world: [50.0, 60.0],
+            },
+            &tab.selection,
+        );
+        state.context_menu = Some(ContextMenuState::open(model, screen_pos));
+    };
+    let frame = |raw: RawInput, tab: &mut AtlasTab, state: &mut CanvasState| {
+        run_ui_cleared(&ctx, raw, |ui| {
+            show_context_menu(ui.ctx(), tab, state, viewport)
+        })
+    };
+
+    // Without an open menu the call is a no-op.
+    let outcome = frame(input(), &mut tab, &mut state);
+    assert_eq!(outcome, InputOutcome::default());
+    assert!(state.context_menu.is_none());
+
+    // First frame renders the menu, clamps its position and stores its rect/bounds.
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    let outcome = frame(input(), &mut tab, &mut state);
+    assert_eq!(outcome, InputOutcome::default());
+    let menu = state.context_menu.clone().expect("menu must stay open");
+    assert!(!menu.fresh, "the fresh flag is consumed by the first frame");
+    assert_eq!(
+        menu.bounds,
+        Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0)))
+    );
+    let rect = menu.rect.expect("menu rect after rendering");
+    assert_close(rect.left(), 102.0, 2.0);
+    assert_close(rect.top(), 122.0, 2.0);
+    assert!(
+        (CONTEXT_MENU_WIDTH - 1.0..=CONTEXT_MENU_WIDTH + 4.0).contains(&rect.width()),
+        "unexpected menu width {}",
+        rect.width()
+    );
+    assert!(rect.right() <= 1440.0 - 4.0);
+    assert!(rect.bottom() <= 900.0 - 4.0);
+
+    // A second plain frame keeps the menu open and stable.
+    let outcome = frame(input(), &mut tab, &mut state);
+    assert_eq!(outcome, InputOutcome::default());
+    let again = state.context_menu.clone().expect("menu stays open");
+    assert_eq!(again.rect, Some(rect));
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Esc closes the menu.
+    let raw = RawInput {
+        events: vec![key_event(Key::Escape, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+
+    // Tab closes the menu too.
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    frame(input(), &mut tab, &mut state);
+    let raw = RawInput {
+        events: vec![key_event(Key::Tab, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+
+    // Enter is not handled by the rendering function: keyboard activation belongs
+    // to handle_canvas_input.
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    frame(input(), &mut tab, &mut state);
+    let raw = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert_eq!(outcome, InputOutcome::default());
+    assert!(state.context_menu.is_some());
+    assert_eq!(tab.project.notes.len(), 2);
+
+    // The mouse wheel closes the menu.
+    let raw = RawInput {
+        events: vec![Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, 12.0),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }],
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+
+    // Losing window focus closes the menu.
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    frame(input(), &mut tab, &mut state);
+    let raw = RawInput {
+        events: vec![Event::WindowFocused(false)],
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+
+    // Changing the window size closes the menu on the next frame.
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    frame(input(), &mut tab, &mut state);
+    let resized = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+        ..input()
+    };
+    let outcome = frame(resized, &mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+    // Restore the 1440x900 viewport for the remaining frames.
+    frame(input(), &mut tab, &mut state);
+
+    // A press on the fresh frame is ignored (the right-click release cannot close it).
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    let raw = RawInput {
+        events: pointer_press_events(pos2(1200.0, 800.0)),
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert_eq!(outcome, InputOutcome::default());
+    assert!(
+        state.context_menu.is_some(),
+        "fresh frame ignores outside press"
+    );
+    let raw = RawInput {
+        events: vec![pointer_release_event(pos2(1200.0, 800.0))],
+        ..input()
+    };
+    frame(raw, &mut tab, &mut state);
+
+    // A later click outside closes the menu.
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    frame(input(), &mut tab, &mut state);
+    assert!(state.context_menu.is_some());
+    let raw = RawInput {
+        events: pointer_press_events(pos2(1200.0, 800.0)),
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+    let raw = RawInput {
+        events: vec![pointer_release_event(pos2(1200.0, 800.0))],
+        ..input()
+    };
+    frame(raw, &mut tab, &mut state);
+
+    // A click inside the menu header does not close it.
+    open_menu(&tab, &mut state, pos2(100.0, 120.0));
+    frame(input(), &mut tab, &mut state);
+    let header_point = pos2(160.0, 140.0);
+    let raw = RawInput {
+        events: pointer_press_events(header_point),
+        ..input()
+    };
+    frame(raw, &mut tab, &mut state);
+    assert!(state.context_menu.is_some());
+    let raw = RawInput {
+        events: vec![pointer_release_event(header_point)],
+        ..input()
+    };
+    frame(raw, &mut tab, &mut state);
+    assert!(
+        state.context_menu.is_some(),
+        "clicking the header must not close the menu"
+    );
+
+    // A click on an item executes its command and closes the menu.
+    let menu_rect = state
+        .context_menu
+        .as_ref()
+        .and_then(|menu| menu.rect)
+        .expect("rect");
+    let add_image_point = pos2(
+        menu_rect.left() + 120.0,
+        menu_rect.top()
+            + 1.0
+            + CONTEXT_MENU_PADDING
+            + CONTEXT_HEADER_HEIGHT
+            + CONTEXT_ITEM_HEIGHT * 1.5,
+    );
+    let raw = RawInput {
+        events: pointer_press_events(add_image_point),
+        ..input()
+    };
+    frame(raw, &mut tab, &mut state);
+    assert!(
+        state.context_menu.is_some(),
+        "press alone does not activate an item"
+    );
+    let raw = RawInput {
+        events: vec![pointer_release_event(add_image_point)],
+        ..input()
+    };
+    let outcome = frame(raw, &mut tab, &mut state);
+    assert!(
+        outcome.add_image_requested,
+        "clicking «Добавить изображение» must report the intent"
+    );
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Near the window edge the rendered menu is pulled back inside the viewport.
+    open_menu(&tab, &mut state, pos2(1430.0, 890.0));
+    frame(input(), &mut tab, &mut state);
+    let rect = state
+        .context_menu
+        .as_ref()
+        .and_then(|menu| menu.rect)
+        .expect("clamped menu rect");
+    assert!(rect.left() >= 8.0);
+    assert!(rect.top() >= 8.0);
+    assert!(
+        rect.right() <= 1440.0 - 8.0 + 3.0,
+        "menu right edge {} exceeds the viewport margin",
+        rect.right()
+    );
+    assert!(
+        rect.bottom() <= 900.0 - 8.0 + 3.0,
+        "menu bottom edge {} exceeds the viewport margin",
+        rect.bottom()
+    );
+}
+
+#[test]
+fn show_delete_confirmation_headless_handles_escape_and_enter() {
+    let ctx = headless_ctx();
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let loc_a = LocationId::from("loc-a");
+    let pin_c = AnchorId::from("pin-c");
+
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_delete_confirmation(ui.ctx(), &mut tab, &mut state)
+    });
+    assert_eq!(outcome, InputOutcome::default());
+
+    // Render the confirmation modal without a panic; nothing is deleted yet.
+    let outcome = request_delete_location(&mut tab, &mut state, &loc_a);
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_some());
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_delete_confirmation(ui.ctx(), &mut tab, &mut state)
+    });
+    assert_eq!(outcome, InputOutcome::default());
+    assert!(state.pending_delete.is_some());
+    assert_eq!(tab.project.locations.len(), 2);
+
+    // Esc cancels the modal.
+    let escape = RawInput {
+        events: vec![key_event(Key::Escape, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, escape, |ui| {
+        show_delete_confirmation(ui.ctx(), &mut tab, &mut state)
+    });
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert_eq!(tab.project.locations.len(), 2);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Enter confirms the location cascade in one history entry.
+    request_delete_location(&mut tab, &mut state, &loc_a);
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, enter, |ui| {
+        show_delete_confirmation(ui.ctx(), &mut tab, &mut state)
+    });
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert!(
+        tab.project
+            .locations
+            .iter()
+            .all(|location| location.id != loc_a)
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+    let toast = outcome.toast.expect("delete toast");
+    assert_eq!(toast.message, "Локация удалена");
+    assert!(tab.undo());
+    assert_eq!(tab.project.locations.len(), 2);
+
+    // Space confirms the anchor cascade as well.
+    request_delete_anchor(&mut tab, &mut state, &pin_c);
+    assert!(state.pending_delete.is_some());
+    let space = RawInput {
+        events: vec![key_event(Key::Space, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, space, |ui| {
+        show_delete_confirmation(ui.ctx(), &mut tab, &mut state)
+    });
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert!(
+        tab.project
+            .locations
+            .iter()
+            .all(|location| location.anchors.iter().all(|anchor| anchor.id != pin_c))
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+// ----------------------------------------------------------------------
+// Task 10 QA-ревью: регрессии T10-QA-01, 02, 12 (кадровые цепочки egui)
+// ----------------------------------------------------------------------
+
+use crate::canvas::input::{handle_canvas_input_egui, handle_canvas_input_with_measured_labels};
+
+fn open_menu_with_highlight(
+    state: &mut CanvasState,
+    model: ContextMenuModel,
+    screen_pos: Pos2,
+    label: &str,
+) {
+    let mut menu = ContextMenuState::open(model, screen_pos);
+    let index = menu
+        .items
+        .iter()
+        .position(|item| item.label == label)
+        .unwrap_or_else(|| panic!("menu must contain {label:?}"));
+    assert!(
+        menu.items[index].is_actionable(),
+        "{label} must be actionable"
+    );
+    menu.highlighted = Some(index);
+    state.context_menu = Some(menu);
+}
+
+fn menu_item_center_y(menu: &ContextMenuState, label: &str) -> Option<f32> {
+    let rect = menu.rect?;
+    let mut y = rect.top() + 1.0 + CONTEXT_MENU_PADDING + CONTEXT_HEADER_HEIGHT;
+    for item in &menu.items {
+        let height = match item.kind {
+            ContextMenuItemKind::Section => CONTEXT_SECTION_HEIGHT,
+            ContextMenuItemKind::Separator => CONTEXT_SEPARATOR_HEIGHT,
+            _ => CONTEXT_ITEM_HEIGHT,
+        };
+        if item.label == label {
+            return Some(y + height * 0.5);
+        }
+        y += height;
+    }
+    None
+}
+
+#[test]
+fn regression_t10_qa01_menu_delete_enter_and_space_do_not_confirm_in_same_frame() {
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    let loc_b = LocationId::from("loc-b");
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Location(loc_b.clone()),
+        &Selection::None,
+    );
+    open_menu_with_highlight(&mut state, model, pos2(300.0, 200.0), "Удалить локацию");
+
+    // Enter activates «Удалить локацию»; the dialog rendered in the same frame
+    // must not consume the same key press as confirmation.
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let (input_outcome, dialog_outcome) = run_ui_cleared(&ctx, enter, |ui| {
+        let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state);
+        let dialog_outcome = show_delete_confirmation(ui.ctx(), &mut tab, &mut state);
+        (input_outcome, dialog_outcome)
+    });
+    assert!(input_outcome.repaint);
+    assert!(state.context_menu.is_none());
+    assert!(
+        state.pending_delete.is_some(),
+        "Enter must activate the delete menu item"
+    );
+    assert_eq!(
+        dialog_outcome,
+        InputOutcome::default(),
+        "the confirmation dialog must not confirm with the activation key press"
+    );
+    assert!(
+        tab.project
+            .locations
+            .iter()
+            .any(|location| location.id == loc_b),
+        "the project must stay untouched until confirmation"
+    );
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // egui reports a repeated press without a release as `repeat = true`;
+    // release Enter before the separate confirmation press.
+    let enter_release = RawInput {
+        events: vec![key_release_event(Key::Enter)],
+        ..input()
+    };
+    run_ui_cleared(&ctx, enter_release, |_ui| {});
+
+    // A separate Enter press confirms the pending deletion.
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let (_, dialog_outcome) = run_ui_cleared(&ctx, enter, |ui| {
+        let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state);
+        let dialog_outcome = show_delete_confirmation(ui.ctx(), &mut tab, &mut state);
+        (input_outcome, dialog_outcome)
+    });
+    assert!(dialog_outcome.repaint);
+    assert!(dialog_outcome.toast.is_some());
+    assert!(state.pending_delete.is_none());
+    assert!(
+        tab.project
+            .locations
+            .iter()
+            .all(|location| location.id != loc_b)
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Space behaves the same way for the anchor cascade confirmation.
+    let ctx = headless_ctx();
+    let pin_c = AnchorId::from("pin-c");
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Anchor(pin_c.clone()),
+        &Selection::None,
+    );
+    open_menu_with_highlight(&mut state, model, pos2(300.0, 200.0), "Удалить точку");
+    let space = RawInput {
+        events: vec![key_event(Key::Space, Modifiers::NONE)],
+        ..input()
+    };
+    let (input_outcome, dialog_outcome) = run_ui_cleared(&ctx, space, |ui| {
+        let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state);
+        let dialog_outcome = show_delete_confirmation(ui.ctx(), &mut tab, &mut state);
+        (input_outcome, dialog_outcome)
+    });
+    assert!(input_outcome.repaint);
+    assert_eq!(dialog_outcome, InputOutcome::default());
+    assert!(state.context_menu.is_none());
+    assert!(state.pending_delete.is_some());
+    assert!(matches!(
+        state.pending_delete.as_ref().map(|pending| &pending.action),
+        Some(DeleteAction::Anchor(id)) if id == &pin_c
+    ));
+    assert_eq!(tab.project.paths.len(), 4);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Release Space before the separate Enter confirmation press.
+    let space_release = RawInput {
+        events: vec![key_release_event(Key::Space)],
+        ..input()
+    };
+    run_ui_cleared(&ctx, space_release, |_ui| {});
+
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let (_, dialog_outcome) = run_ui_cleared(&ctx, enter, |ui| {
+        let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state);
+        let dialog_outcome = show_delete_confirmation(ui.ctx(), &mut tab, &mut state);
+        (input_outcome, dialog_outcome)
+    });
+    assert!(dialog_outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert!(
+        tab.project
+            .paths
+            .iter()
+            .all(|path| path.from != pin_c && path.to != pin_c)
+    );
+    assert_eq!(tab.project.paths.len(), 2);
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+#[test]
+fn regression_t10_qa01_mouse_click_on_delete_item_does_not_confirm_in_same_frame() {
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    let loc_b = LocationId::from("loc-b");
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Location(loc_b.clone()),
+        &Selection::None,
+    );
+    state.context_menu = Some(ContextMenuState::open(model, pos2(100.0, 120.0)));
+    let frame = |raw: RawInput, tab: &mut AtlasTab, state: &mut CanvasState| {
+        run_ui_cleared(&ctx, raw, |ui| {
+            let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, tab, state);
+            let menu_outcome = show_context_menu(ui.ctx(), tab, state, viewport);
+            let dialog_outcome = show_delete_confirmation(ui.ctx(), tab, state);
+            (input_outcome, menu_outcome, dialog_outcome)
+        })
+    };
+
+    let (_, _, dialog_outcome) = frame(input(), &mut tab, &mut state);
+    assert_eq!(dialog_outcome, InputOutcome::default());
+    // egui 0.38 needs a sizing pass for a new Area before it becomes interactive.
+    let (_, _, dialog_outcome) = frame(input(), &mut tab, &mut state);
+    assert_eq!(dialog_outcome, InputOutcome::default());
+    let menu = state.context_menu.clone().expect("menu must be open");
+    let rect = menu.rect.expect("menu rect after rendering");
+    let delete_y = menu_item_center_y(&menu, "Удалить локацию").expect("delete item");
+    let point = pos2(rect.left() + 120.0, delete_y);
+
+    let press = RawInput {
+        events: pointer_press_events(point),
+        ..input()
+    };
+    let (_, _, dialog_outcome) = frame(press, &mut tab, &mut state);
+    assert_eq!(dialog_outcome, InputOutcome::default());
+    assert!(
+        state.context_menu.is_some(),
+        "press must not activate the item"
+    );
+    assert!(state.pending_delete.is_none());
+
+    let release = RawInput {
+        events: vec![pointer_release_event(point)],
+        ..input()
+    };
+    let (_, menu_outcome, dialog_outcome) = frame(release, &mut tab, &mut state);
+    assert!(menu_outcome.repaint);
+    assert_eq!(
+        dialog_outcome,
+        InputOutcome::default(),
+        "a mouse click on «Удалить локацию» must not confirm the dialog in the same frame"
+    );
+    assert!(state.context_menu.is_none());
+    assert!(state.pending_delete.is_some());
+    assert!(
+        tab.project
+            .locations
+            .iter()
+            .any(|location| location.id == loc_b)
+    );
+    assert_eq!(tab.history.undo_len(), 0);
+
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let (_, _, dialog_outcome) = frame(enter, &mut tab, &mut state);
+    assert!(dialog_outcome.repaint);
+    assert!(state.pending_delete.is_none());
+    assert!(
+        tab.project
+            .locations
+            .iter()
+            .all(|location| location.id != loc_b)
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+#[test]
+fn regression_t10_qa02_menu_inline_commands_keep_editor_open_after_enter() {
+    let viewport = input_viewport();
+
+    // «Переименовать» location: Enter opens the inline editor and does not commit it.
+    let ctx = headless_ctx();
+    let loc_a = LocationId::from("loc-a");
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Location(loc_a.clone()),
+        &Selection::None,
+    );
+    open_menu_with_highlight(&mut state, model, pos2(300.0, 200.0), "Переименовать");
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let (input_outcome, edit_outcome) = run_ui_cleared(&ctx, enter, |ui| {
+        let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state);
+        let edit_outcome = show_inline_editor(ui.ctx(), viewport, &mut tab);
+        (input_outcome, edit_outcome)
+    });
+    assert!(input_outcome.repaint);
+    assert!(state.context_menu.is_none());
+    assert!(
+        edit_outcome.shown,
+        "editor must render in the activation frame"
+    );
+    assert!(!edit_outcome.committed);
+    assert!(!edit_outcome.cancelled);
+    let edit = tab.inline_edit.clone().expect("inline edit must stay open");
+    assert_eq!(edit.target, InlineTarget::LocationTitle(loc_a.clone()));
+    assert_eq!(edit.text, "Старый перевал");
+    assert!(tab.history.in_transaction());
+    let second = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(
+        second.shown && !second.committed && !second.cancelled,
+        "editor must remain open on the next frame: {second:?}"
+    );
+    assert!(tab.inline_edit.is_some());
+    assert!(ctx.memory(
+        |memory| memory.has_focus(inline_editor_id(&InlineTarget::LocationTitle(
+            loc_a.clone()
+        )))
+    ));
+    assert!(actions::update_inline_edit(&mut tab, "Новое имя"));
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, enter, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(outcome.committed);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(
+        tab.project
+            .locations
+            .iter()
+            .find(|location| location.id == loc_a)
+            .expect("loc-a")
+            .title,
+        "Новое имя"
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // «Редактировать заголовок» note: Enter opens the editor; Esc later cancels it.
+    let ctx = headless_ctx();
+    let note_2 = NoteId::from("note-2");
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Note(note_2.clone()),
+        &Selection::None,
+    );
+    open_menu_with_highlight(
+        &mut state,
+        model,
+        pos2(300.0, 200.0),
+        "Редактировать заголовок",
+    );
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let (_, edit_outcome) = run_ui_cleared(&ctx, enter, |ui| {
+        let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state);
+        let edit_outcome = show_inline_editor(ui.ctx(), viewport, &mut tab);
+        (input_outcome, edit_outcome)
+    });
+    assert!(edit_outcome.shown);
+    assert!(!edit_outcome.committed);
+    let edit = tab
+        .inline_edit
+        .clone()
+        .expect("note title editor must stay open");
+    assert_eq!(edit.target, InlineTarget::NoteTitle(note_2.clone()));
+    assert_eq!(edit.original, "Тайна обсерватории");
+    assert!(tab.history.in_transaction());
+    let second = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(
+        second.shown && !second.committed,
+        "note title editor must remain open: {second:?}"
+    );
+    assert!(tab.inline_edit.is_some());
+    let escape = RawInput {
+        events: vec![key_event(Key::Escape, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, escape, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(outcome.cancelled);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(
+        tab.project
+            .notes
+            .iter()
+            .find(|note| note.id == note_2)
+            .expect("note-2")
+            .title,
+        "Тайна обсерватории"
+    );
+
+    // «Создать заметку здесь»: the new note is created and its title editor stays open.
+    let ctx = headless_ctx();
+    let mut tab = input_tab();
+    let mut state = CanvasState::new();
+    let notes_before = tab.project.notes.len();
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Canvas {
+            world: [1000.0, 500.0],
+        },
+        &Selection::None,
+    );
+    open_menu_with_highlight(
+        &mut state,
+        model,
+        pos2(1000.0, 500.0),
+        "Создать заметку здесь",
+    );
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let (_, edit_outcome) = run_ui_cleared(&ctx, enter, |ui| {
+        let input_outcome = handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state);
+        let edit_outcome = show_inline_editor(ui.ctx(), viewport, &mut tab);
+        (input_outcome, edit_outcome)
+    });
+    assert!(edit_outcome.shown);
+    assert!(!edit_outcome.committed);
+    assert_eq!(tab.project.notes.len(), notes_before + 1);
+    let new_note = tab.project.notes.last().expect("new note").clone();
+    assert_eq!((new_note.x, new_note.y), (1000.0, 500.0));
+    let edit = tab.inline_edit.clone().expect("new note title editor");
+    assert_eq!(edit.target, InlineTarget::NoteTitle(new_note.id.clone()));
+    assert_eq!(edit.text, "Заметка Мастера");
+    assert!(tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 1);
+    let second = run_ui_cleared(&ctx, input(), |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(
+        second.shown && !second.committed,
+        "new note title editor must remain open: {second:?}"
+    );
+    assert!(tab.inline_edit.is_some());
+    assert!(actions::update_inline_edit(&mut tab, "Заметка у тракта"));
+    let enter = RawInput {
+        events: vec![key_event(Key::Enter, Modifiers::NONE)],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, enter, |ui| {
+        show_inline_editor(ui.ctx(), viewport, &mut tab)
+    });
+    assert!(outcome.committed);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(
+        tab.project
+            .notes
+            .iter()
+            .find(|note| note.id == new_note.id)
+            .expect("new note")
+            .title,
+        "Заметка у тракта"
+    );
+    assert_eq!(tab.history.undo_len(), 2);
+}
+
+fn qa12_shifted_label_project() -> Project {
+    let location = |id: &str, x: f32, anchor_id: &str, u: f32| Location {
+        id: LocationId::from(id),
+        title: "Локация".to_owned(),
+        description: String::new(),
+        image: AssetId::from("asset-shared"),
+        x,
+        y: 0.0,
+        width: 300.0,
+        aspect: 1.5,
+        anchors: vec![Anchor {
+            id: AnchorId::from(anchor_id),
+            name: "Точка".to_owned(),
+            u,
+            v: 0.5,
+        }],
+        z_index: 0,
+        group_id: None,
+    };
+    Project {
+        title: "Сдвинутая подпись".to_owned(),
+        locations: vec![
+            location("loc-a", 0.0, "pin-a", 0.9),
+            location("loc-b", 700.0, "pin-b", 0.2),
+        ],
+        paths: vec![Path {
+            id: PathId::from("way-1"),
+            from: AnchorId::from("pin-a"),
+            to: AnchorId::from("pin-b"),
+            name: "Прямой тракт".to_owned(),
+            duration: "2 дня".to_owned(),
+            travel_hours: 48.0,
+            kind: PathKind::Road,
+            shape: PathShape::Curved,
+            routing: PathRouting::Over,
+            bend: 0.0,
+            waypoints: Vec::new(),
+            description: String::new(),
+            z_index: DEFAULT_PATH_Z,
+        }],
+        notes: vec![Note {
+            id: NoteId::from("note-block"),
+            x: 480.0,
+            y: 60.0,
+            tone: NoteTone::Parchment,
+            title: "Заметка на пути".to_owned(),
+            text: "Закрывает середину пути.".to_owned(),
+            z_index: 0,
+            group_id: None,
+            attachment: None,
+        }],
+        groups: Vec::new(),
+    }
+}
+
+#[test]
+fn regression_t10_qa12_menu_reopen_hits_measured_shifted_path_label() {
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    let way = PathId::from("way-1");
+    let mut tab = menu_tab(qa12_shifted_label_project());
+    let mut state = CanvasState::new();
+    let labels = run_ui_cleared(&ctx, input(), |ui| {
+        layout_canvas_labels(ui.ctx(), &tab.project)
+    });
+    let label = labels
+        .iter()
+        .find(|label| label.path_id == way)
+        .expect("measured label for way-1");
+    let mid = path_geometry(&tab.project, &tab.project.paths[0])
+        .expect("geometry")
+        .midpoint();
+    let center = label.rect.center();
+    let offset = ((center[0] - mid[0]).powi(2) + (center[1] - mid[1]).powi(2)).sqrt();
+    assert!(
+        offset > 10.0,
+        "fixture must place the label away from the path midpoint, offset={offset}"
+    );
+    let label_pos = pos2(center[0], center[1]);
+    assert!(viewport.contains(label_pos));
+
+    // The menu is already open; a right click on the shifted label must reopen
+    // the Path menu (measured labels), not the canvas menu.
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Canvas {
+            world: [1200.0, 700.0],
+        },
+        &Selection::None,
+    );
+    state.context_menu = Some(ContextMenuState::open(model, pos2(1200.0, 700.0)));
+    let raw = RawInput {
+        events: vec![
+            Event::PointerMoved(label_pos),
+            Event::PointerButton {
+                pos: label_pos,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..input()
+    };
+    let outcome = run_ui_cleared(&ctx, raw, |ui| {
+        handle_canvas_input_egui(ui.ctx(), viewport, &mut tab, &mut state)
+    });
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::Path(way.clone()));
+    let menu = state.context_menu.clone().expect("path menu after reopen");
+    assert_eq!(menu.target, ContextTarget::Path(way.clone()));
+    assert_eq!(menu.kicker, "Путь");
+    assert_eq!(menu.highlighted, Some(0));
+}
+
+// ----------------------------------------------------------------------
+// Task 10 QA-ревью: регрессии T10-QA-03, 04, 11
+// ----------------------------------------------------------------------
+
+fn qa03_long_cyrillic_label_project() -> Project {
+    Project {
+        title: "Длинная подпись".to_owned(),
+        locations: vec![Location {
+            id: LocationId::from("loc-a"),
+            title: "Перевал".to_owned(),
+            description: String::new(),
+            image: AssetId::from("asset-a"),
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            aspect: 1.5,
+            anchors: vec![
+                Anchor {
+                    id: AnchorId::from("pin-a"),
+                    name: "Начало".to_owned(),
+                    u: 0.2,
+                    v: 0.2,
+                },
+                Anchor {
+                    id: AnchorId::from("pin-b"),
+                    name: "Конец".to_owned(),
+                    u: 0.8,
+                    v: 0.8,
+                },
+            ],
+            z_index: 0,
+            group_id: None,
+        }],
+        paths: vec![Path {
+            id: PathId::from("way-long"),
+            from: AnchorId::from("pin-a"),
+            to: AnchorId::from("pin-b"),
+            name: "Широкошумная жуть щели жмых мышь".to_owned(),
+            duration: "48 часов".to_owned(),
+            travel_hours: 48.0,
+            kind: PathKind::Road,
+            shape: PathShape::Curved,
+            routing: PathRouting::Over,
+            bend: 0.0,
+            waypoints: Vec::new(),
+            description: String::new(),
+            z_index: DEFAULT_PATH_Z,
+        }],
+        notes: Vec::new(),
+        groups: Vec::new(),
+    }
+}
+
+#[test]
+fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    // The fixture label sits above the origin; pan the camera so the drawn label
+    // (and the double-click points) are inside the viewport.
+    let camera = Camera::new(0.0, 100.0, 1.0);
+    let way = PathId::from("way-long");
+    let project = qa03_long_cyrillic_label_project();
+    let path = project.paths[0].clone();
+    let measured = crate::canvas::layout::label_part_widths(&ctx, &path);
+    let estimated = crate::canvas::layout::estimated_label_part_widths(&path);
+    assert!(
+        (measured.0 - estimated.0).abs() > 1.0,
+        "fixture must distinguish measured and estimated widths: {measured:?} vs {estimated:?}"
+    );
+    let labels = run_ui_cleared(&ctx, input(), |ui| layout_canvas_labels(ui.ctx(), &project));
+    let label = labels
+        .iter()
+        .find(|label| label.path_id == way)
+        .expect("measured label for way-long");
+    let inset = inline_editor_inset(1.0);
+    let name_target = InlineTarget::PathName(way.clone());
+    let duration_target = InlineTarget::PathDuration(way.clone());
+    let name_rect =
+        inline_text_rect(&ctx, &project, camera, viewport, &name_target).expect("name rect");
+    let duration_rect = inline_text_rect(&ctx, &project, camera, viewport, &duration_target)
+        .expect("duration rect");
+
+    // Right part of the drawn duration field must classify as PathDuration.
+    let duration_screen = pos2(
+        duration_rect.right() - inset - 3.0,
+        duration_rect.center().y,
+    );
+    assert!(duration_rect.contains(duration_screen));
+    assert!(viewport.contains(duration_screen));
+    let duration_world = camera.screen_to_world([duration_screen.x, duration_screen.y]);
+    assert!(
+        label.rect.contains(duration_world),
+        "duration point must lie inside the drawn measured label"
+    );
+    assert_eq!(
+        inline_target_at_world_measured(&ctx, &project, duration_world, &labels),
+        Some(duration_target.clone())
+    );
+
+    // Left part of the drawn name field.
+    let name_screen = pos2(name_rect.left() + inset + 5.0, name_rect.center().y);
+    assert!(name_rect.contains(name_screen));
+    assert!(viewport.contains(name_screen));
+    let name_world = camera.screen_to_world([name_screen.x, name_screen.y]);
+    assert!(label.rect.contains(name_world));
+    assert_eq!(
+        inline_target_at_world_measured(&ctx, &project, name_world, &labels),
+        Some(name_target.clone())
+    );
+    // Just left of the measured duration boundary the point still belongs to the
+    // name field; estimated widths would already classify it as duration.
+    let boundary_world = [
+        label.rect.x + 44.0 + measured.0 - 2.0,
+        label.rect.center()[1],
+    ];
+    assert!(label.rect.contains(boundary_world));
+    assert_eq!(
+        inline_target_at_world_measured(&ctx, &project, boundary_world, &labels),
+        Some(name_target.clone())
+    );
+
+    // Double click through the measured egui input path opens PathDuration...
+    let mut tab = menu_tab(project.clone());
+    tab.camera = camera;
+    let mut state = CanvasState::new();
+    let outcome = handle_canvas_input_with_measured_labels(
+        &ctx,
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::double_click(duration_screen, SelectModifiers::NONE),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+        Some(duration_target)
+    );
+
+    // ...and the name part opens PathName.
+    let mut tab = menu_tab(project);
+    tab.camera = camera;
+    let mut state = CanvasState::new();
+    let outcome = handle_canvas_input_with_measured_labels(
+        &ctx,
+        &mut tab,
+        &mut state,
+        viewport,
+        &CanvasInput::double_click(name_screen, SelectModifiers::NONE),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+        Some(name_target)
+    );
+}
+
+fn qa04_many_locations_project() -> Project {
+    let locations: Vec<Location> = (0..30)
+        .map(|index| Location {
+            id: LocationId::from(format!("loc-{index:02}")),
+            title: format!("Локация {index:02}"),
+            description: String::new(),
+            image: AssetId::from("asset-a"),
+            x: (index as f32) * 40.0,
+            y: (index as f32) * 30.0,
+            width: 300.0,
+            aspect: 1.5,
+            anchors: Vec::new(),
+            z_index: 0,
+            group_id: if index == 0 {
+                Some(GroupId::from("grp-1"))
+            } else {
+                None
+            },
+        })
+        .collect();
+    Project {
+        title: "Много локаций".to_owned(),
+        locations,
+        paths: Vec::new(),
+        notes: vec![Note {
+            id: NoteId::from("note-1"),
+            x: 50.0,
+            y: 50.0,
+            tone: NoteTone::Parchment,
+            title: "Заметка".to_owned(),
+            text: "Текст заметки.".to_owned(),
+            z_index: 0,
+            group_id: Some(GroupId::from("grp-1")),
+            attachment: None,
+        }],
+        groups: vec![Group {
+            id: GroupId::from("grp-1"),
+            name: "Группа 1".to_owned(),
+            color: GroupColor::Gold,
+        }],
+    }
+}
+
+#[test]
+fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
+    let project = qa04_many_locations_project();
+    let note_id = NoteId::from("note-1");
+    let model = context_menu_for(
+        &project,
+        &ContextTarget::Note(note_id.clone()),
+        &Selection::Note(note_id.clone()),
+    );
+    let labels: Vec<&str> = model.items.iter().map(|item| item.label.as_str()).collect();
+    for required in ["Прикрепить к…", "Слой", "Группа", "Удалить заметку"]
+    {
+        assert!(labels.contains(&required), "missing menu item {required}");
+    }
+    let attach_count = model
+        .items
+        .iter()
+        .filter(|item| {
+            item.command
+                .as_ref()
+                .is_some_and(|command| matches!(command, ContextCommand::AttachNote { .. }))
+        })
+        .count();
+    assert_eq!(attach_count, 30);
+    let full_height = context_menu_height(&model.items);
+    assert!(
+        full_height > 900.0,
+        "fixture must overflow the window, height={full_height}"
+    );
+
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
+    let max_height = bounds.height() - 2.0 * crate::canvas::context_menu::CONTEXT_MENU_EDGE_MARGIN;
+    let actionable = model.actionable_indices();
+    let mut state = ContextMenuState::open(model, pos2(300.0, 100.0));
+    assert_eq!(state.scroll_top, 0);
+    assert_eq!(state.highlighted, Some(actionable[0]));
+
+    // The visible window is limited by the window height and starts at the top.
+    let window = menu_window(
+        &state.items,
+        state.highlighted,
+        state.scroll_top,
+        max_height,
+    );
+    assert_eq!(window.start, 0);
+    assert!(window.end < state.items.len());
+    assert_eq!(window.hidden_above, 0);
+    assert!(window.hidden_below > 0);
+    assert_eq!(window.indicators_height, 21.0);
+    assert!(window.height() <= max_height + 1e-3);
+    let pos = clamp_menu_pos(
+        pos2(300.0, 100.0),
+        vec2(CONTEXT_MENU_WIDTH, window.height()),
+        bounds,
+    );
+    assert!(pos.y >= 8.0);
+    assert!(pos.y + window.height() <= bounds.bottom() - 8.0 + 1e-3);
+
+    // Keyboard walk visits every actionable item and keeps it inside the scroll window.
+    let mut visited = Vec::new();
+    for _ in 0..actionable.len() {
+        let index = state.highlighted.expect("highlighted item");
+        let window = menu_window(
+            &state.items,
+            state.highlighted,
+            state.scroll_top,
+            max_height,
+        );
+        assert!(
+            window.height() <= max_height + 1e-3,
+            "window overflows: {} > {max_height}",
+            window.height()
+        );
+        assert!(
+            (window.start..window.end).contains(&index),
+            "highlight {index} outside window {}..{}",
+            window.start,
+            window.end
+        );
+        visited.push(index);
+        assert_eq!(
+            menu_key_action(&mut state, Key::ArrowDown),
+            MenuKeyAction::MoveHighlight
+        );
+    }
+    visited.sort_unstable();
+    assert_eq!(visited, actionable);
+    let attach_visited = visited
+        .iter()
+        .filter(|&&index| {
+            state.items[index]
+                .command
+                .as_ref()
+                .is_some_and(|command| matches!(command, ContextCommand::AttachNote { .. }))
+        })
+        .count();
+    assert_eq!(attach_visited, 30);
+    for required in ["Наверх", "Разгруппировать", "Удалить заметку"]
+    {
+        assert!(
+            visited
+                .iter()
+                .any(|&index| state.items[index].label.as_str() == required),
+            "actionable item {required} must be reachable by keyboard"
+        );
+    }
+
+    // End/Home jump to the last/first actionable item and scroll the window with them.
+    assert_eq!(
+        menu_key_action(&mut state, Key::End),
+        MenuKeyAction::MoveHighlight
+    );
+    let last = state.highlighted.expect("last highlight");
+    assert_eq!(state.items[last].label, "Удалить заметку");
+    let window = menu_window(
+        &state.items,
+        state.highlighted,
+        state.scroll_top,
+        max_height,
+    );
+    assert!(window.start > 0);
+    assert_eq!(window.end, state.items.len());
+    assert!((window.start..window.end).contains(&last));
+    assert!(window.hidden_above > 0);
+    assert_eq!(window.hidden_below, 0);
+    assert!(window.height() <= max_height + 1e-3);
+    assert_eq!(
+        menu_key_action(&mut state, Key::Home),
+        MenuKeyAction::MoveHighlight
+    );
+    assert_eq!(state.highlighted, Some(actionable[0]));
+
+    // Headless render stays inside the viewport and scrolls to the highlighted end.
+    let ctx = headless_ctx();
+    let viewport = input_viewport();
+    let mut tab = menu_tab(qa04_many_locations_project());
+    let mut canvas_state = CanvasState::new();
+    let model = context_menu_for(
+        &tab.project,
+        &ContextTarget::Note(note_id.clone()),
+        &Selection::Note(note_id.clone()),
+    );
+    canvas_state.context_menu = Some(ContextMenuState::open(model, pos2(300.0, 100.0)));
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_context_menu(ui.ctx(), &mut tab, &mut canvas_state, viewport)
+    });
+    assert_eq!(outcome, InputOutcome::default());
+    let menu = canvas_state.context_menu.clone().expect("menu");
+    let rect = menu.rect.expect("menu rect");
+    assert!(rect.top() >= 8.0 - 3.0);
+    assert!(
+        rect.bottom() <= viewport.bottom() - 8.0 + 4.0,
+        "menu bottom {} exceeds the viewport",
+        rect.bottom()
+    );
+    assert!(rect.height() <= max_height + 4.0);
+    assert_eq!(menu.scroll_top, 0);
+
+    canvas_state
+        .context_menu
+        .as_mut()
+        .expect("menu")
+        .highlight_last();
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_context_menu(ui.ctx(), &mut tab, &mut canvas_state, viewport)
+    });
+    assert_eq!(outcome, InputOutcome::default());
+    let menu = canvas_state
+        .context_menu
+        .clone()
+        .expect("menu after scroll");
+    let rect = menu.rect.expect("menu rect after scroll");
+    assert!(
+        menu.scroll_top > 0,
+        "highlighting the last item must scroll the window"
+    );
+    assert!(rect.top() >= 8.0 - 3.0);
+    assert!(rect.bottom() <= viewport.bottom() - 8.0 + 4.0);
+    assert!(rect.height() <= max_height + 4.0);
+}
+
+#[test]
+fn regression_t10_qa11_inline_origin_matches_drawn_text_positions() {
+    let ctx = headless_ctx();
+    let project = demo_project();
+    let viewport = input_viewport();
+    let note = project.notes[1].clone();
+    let location = project.locations[0].clone();
+    for zoom in [1.0_f32, 2.2] {
+        let camera = Camera::new(0.0, 0.0, zoom);
+        let inset = inline_editor_inset(zoom);
+        assert_close(
+            inset,
+            INLINE_BORDER * zoom + (INLINE_PADDING * zoom).round().clamp(1.0, 12.0),
+            1e-6,
+        );
+        let card = Rect::from_min_size(
+            pos2(note.x * zoom, note.y * zoom),
+            vec2(
+                crate::geometry::NOTE_WIDTH * zoom,
+                crate::canvas::layout::note_total_height(&ctx, &note, zoom),
+            ),
+        );
+        let image = Rect::from_min_size(
+            pos2(location.x * zoom, location.y * zoom),
+            vec2(
+                location.width * zoom,
+                (location.width / location.aspect) * zoom,
+            ),
+        );
+        let cases = [
+            (
+                InlineTarget::NoteTitle(note.id.clone()),
+                crate::canvas::layout::note_title_screen_pos(card, zoom),
+                208.0,
+            ),
+            (
+                InlineTarget::NoteText(note.id.clone()),
+                crate::canvas::layout::note_body_screen_pos(card, zoom),
+                208.0,
+            ),
+            (
+                InlineTarget::LocationTitle(location.id.clone()),
+                crate::canvas::layout::location_title_screen_pos(image, zoom),
+                243.0,
+            ),
+        ];
+        for (target, drawn_pos, field_width) in cases {
+            let origin = inline_text_origin(&ctx, &project, camera, viewport, &target)
+                .expect("inline origin");
+            let rect =
+                inline_text_rect(&ctx, &project, camera, viewport, &target).expect("inline rect");
+            assert_close(origin.x, drawn_pos.x, 1e-3);
+            assert_close(origin.y, drawn_pos.y, 1e-3);
+            assert_close(rect.min.x + inset, origin.x, 1e-3);
+            assert_close(rect.min.y + inset, origin.y, 1e-3);
+            assert_close(rect.width(), field_width * zoom + 2.0 * inset, 1e-3);
+        }
+    }
+}

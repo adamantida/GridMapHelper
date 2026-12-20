@@ -3227,3 +3227,3121 @@ fn anchor_lookup_works_across_locations_for_paths_names_and_deletion() {
     assert!(path_opt(&tab, new_path.as_str()).is_none());
     assert!(path_opt(&tab, "way-1").is_none());
 }
+
+// ----------------------------------------------------------------------
+// Task 10: сквозные сценарии ввода полотна через handle_canvas_input/actions
+// ----------------------------------------------------------------------
+
+use crate::canvas::context_menu::{ContextCommand, apply_context_command};
+use crate::canvas::inline_edit::apply_inline_key;
+use crate::canvas::input::{
+    CanvasInput, CanvasKey, CanvasState, confirm_pending_delete, handle_canvas_input,
+};
+use egui::{Pos2, Rect, pos2, vec2};
+
+fn canvas_viewport() -> Rect {
+    Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))
+}
+
+fn canvas_hover(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    pointer: Pos2,
+) -> crate::canvas::input::InputOutcome {
+    handle_canvas_input(tab, state, canvas_viewport(), &CanvasInput::hover(pointer))
+}
+
+fn canvas_click(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    pointer: Pos2,
+    modifiers: SelectModifiers,
+) -> crate::canvas::input::InputOutcome {
+    handle_canvas_input(
+        tab,
+        state,
+        canvas_viewport(),
+        &CanvasInput::click(pointer, modifiers),
+    )
+}
+
+fn canvas_press(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    pointer: Pos2,
+    modifiers: SelectModifiers,
+) -> crate::canvas::input::InputOutcome {
+    handle_canvas_input(
+        tab,
+        state,
+        canvas_viewport(),
+        &CanvasInput::press(pointer, modifiers),
+    )
+}
+
+fn canvas_drag(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    pointer: Pos2,
+    modifiers: SelectModifiers,
+) -> crate::canvas::input::InputOutcome {
+    handle_canvas_input(
+        tab,
+        state,
+        canvas_viewport(),
+        &CanvasInput::drag(pointer, modifiers),
+    )
+}
+
+fn canvas_release(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    pointer: Pos2,
+    modifiers: SelectModifiers,
+) -> crate::canvas::input::InputOutcome {
+    handle_canvas_input(
+        tab,
+        state,
+        canvas_viewport(),
+        &CanvasInput::release(pointer, modifiers),
+    )
+}
+
+fn canvas_key(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    key: egui::Key,
+) -> crate::canvas::input::InputOutcome {
+    handle_canvas_input(tab, state, canvas_viewport(), &CanvasInput::key(key))
+}
+
+fn canvas_key_with(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    key: CanvasKey,
+) -> crate::canvas::input::InputOutcome {
+    handle_canvas_input(tab, state, canvas_viewport(), &CanvasInput::key_with(key))
+}
+
+#[test]
+fn canvas_input_point_and_path_creation_drive_app_history() {
+    let mut tab = tab();
+    let mut state = CanvasState::new();
+
+    // Point tool: a click on the image adds an anchor through app actions.
+    let outcome = canvas_key(&mut tab, &mut state, egui::Key::P);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Point);
+    let outcome = canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(150.0, 180.0),
+        SelectModifiers::NONE,
+    );
+    assert!(outcome.repaint);
+    assert!(outcome.toast.is_some());
+    let location = find_location(&tab, "loc-a");
+    assert_eq!(location.anchors.len(), 3);
+    let added = location.anchors.last().expect("new anchor").clone();
+    assert_eq!(added.name, "Точка 3");
+    assert_close(added.u, 0.5);
+    assert_close(added.v, 0.9);
+    assert_eq!(tab.selection, Selection::Anchor(added.id.clone()));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Ctrl+Z / Ctrl+Y undo and redo the input-driven anchor creation.
+    let outcome = canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert!(outcome.repaint);
+    assert_eq!(find_location(&tab, "loc-a").anchors.len(), 2);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert_eq!(tab.history.redo_len(), 1);
+    let outcome = canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Y));
+    assert!(outcome.repaint);
+    assert_eq!(find_location(&tab, "loc-a").anchors.len(), 3);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Road tool: Esc cancels the draft without creating a path.
+    let outcome = canvas_key(&mut tab, &mut state, egui::Key::R);
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Road);
+    canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(270.0, 100.0),
+        SelectModifiers::NONE,
+    );
+    assert!(state.draft.is_some());
+    let outcome = canvas_key(&mut tab, &mut state, egui::Key::Escape);
+    assert!(outcome.repaint);
+    assert!(state.draft.is_none());
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.project.paths.len(), 1);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Source -> preview -> target creates the path and focuses its name inline.
+    canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(270.0, 100.0),
+        SelectModifiers::NONE,
+    );
+    let draft = state.draft.clone().expect("draft");
+    assert_eq!(draft.from, pin("pin-b"));
+    canvas_hover(&mut tab, &mut state, pos2(600.0, 100.0));
+    let draft = state.draft.clone().expect("draft");
+    assert_eq!(draft.to_anchor, Some(pin("pin-c")));
+    let outcome = canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(600.0, 100.0),
+        SelectModifiers::NONE,
+    );
+    assert!(outcome.repaint);
+    assert!(state.draft.is_none());
+    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(tab.project.paths.len(), 2);
+    let edit = tab.inline_edit.clone().expect("autofocus on path name");
+    let InlineTarget::PathName(new_id) = edit.target.clone() else {
+        panic!("expected PathName, got {:?}", edit.target);
+    };
+    assert_eq!(edit.original, "Новый путь");
+    assert_eq!(tab.selection, Selection::Path(new_id.clone()));
+    let created = find_path(&tab, new_id.as_str());
+    assert_eq!(created.from, pin("pin-b"));
+    assert_eq!(created.to, pin("pin-c"));
+    assert_eq!(created.name, "Новый путь");
+    assert_eq!(created.shape, PathShape::Curved);
+    assert!(tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 2);
+
+    // Typing and Enter commit the inline rename as one more history entry.
+    assert!(update_inline_edit(&mut tab, "Тропа вдоль реки"));
+    assert_eq!(find_path(&tab, new_id.as_str()).name, "Тропа вдоль реки");
+    let outcome = apply_inline_key(&mut tab, egui::Key::Enter, false, false);
+    assert!(outcome.committed);
+    assert!(tab.inline_edit.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 3);
+
+    // Undo walks back rename, path creation and anchor creation; redo restores all.
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_eq!(find_path(&tab, new_id.as_str()).name, "Новый путь");
+    assert_eq!(tab.history.undo_len(), 2);
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert!(path_opt(&tab, new_id.as_str()).is_none());
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(tab.history.undo_len(), 1);
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_eq!(find_location(&tab, "loc-a").anchors.len(), 2);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    for _ in 0..3 {
+        canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl_shift(egui::Key::Z));
+    }
+    assert_eq!(find_location(&tab, "loc-a").anchors.len(), 3);
+    assert_eq!(tab.project.paths.len(), 2);
+    assert_eq!(find_path(&tab, new_id.as_str()).name, "Тропа вдоль реки");
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn canvas_input_marquee_shift_click_and_group_drag_commit_one_transaction() {
+    let mut tab = tab();
+    let mut state = CanvasState::new();
+    let shift = SelectModifiers::SHIFT;
+
+    // Shift+drag marquee selects the note intersecting the rectangle.
+    canvas_press(&mut tab, &mut state, pos2(750.0, 500.0), shift);
+    canvas_drag(&mut tab, &mut state, pos2(20.0, 310.0), shift);
+    assert!(state.marquee.is_some());
+    let outcome = canvas_release(&mut tab, &mut state, pos2(20.0, 310.0), shift);
+    assert!(outcome.repaint);
+    assert!(state.marquee.is_none());
+    assert_eq!(tab.selection, Selection::Note(note_id("note-2")));
+    assert_eq!(tab.history.undo_len(), 0);
+
+    // Shift+click adds the location block to the multi selection.
+    let outcome = canvas_click(&mut tab, &mut state, pos2(505.0, 280.0), shift);
+    assert!(outcome.repaint);
+    assert_eq!(
+        tab.selection,
+        Selection::Multi(HashSet::from([
+            BlockRef::Location(loc_id("loc-b")),
+            BlockRef::Note(note_id("note-2")),
+        ]))
+    );
+
+    // Ctrl+G groups the selected blocks through the shared action.
+    let outcome = canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::G));
+    assert!(outcome.repaint);
+    assert_eq!(tab.project.groups.len(), 1);
+    let group = tab.project.groups[0].clone();
+    assert_eq!(group.name, "Группа 1");
+    assert_eq!(tab.selection, Selection::Group(group.id.clone()));
+    assert_eq!(
+        find_location(&tab, "loc-b").group_id,
+        Some(group.id.clone())
+    );
+    assert_eq!(find_note(&tab, "note-2").group_id, Some(group.id.clone()));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Dragging any group member moves the whole group as one transaction.
+    canvas_press(
+        &mut tab,
+        &mut state,
+        pos2(500.0, 350.0),
+        SelectModifiers::NONE,
+    );
+    assert_eq!(tab.selection, Selection::Group(group.id.clone()));
+    assert!(tab.drag.is_some());
+    canvas_drag(
+        &mut tab,
+        &mut state,
+        pos2(540.0, 375.0),
+        SelectModifiers::NONE,
+    );
+    assert_close(find_location(&tab, "loc-b").x, 540.0);
+    assert_close(find_location(&tab, "loc-b").y, 25.0);
+    assert_close(find_note(&tab, "note-2").x, 440.0);
+    assert_close(find_note(&tab, "note-2").y, 325.0);
+    assert_eq!(
+        tab.history.undo_len(),
+        1,
+        "drag is not committed before release"
+    );
+    let outcome = canvas_release(
+        &mut tab,
+        &mut state,
+        pos2(540.0, 375.0),
+        SelectModifiers::NONE,
+    );
+    assert!(outcome.repaint);
+    assert!(tab.drag.is_none());
+    assert_eq!(tab.history.undo_len(), 2);
+
+    // Undo restores the drag, then the grouping; redo replays both.
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_close(find_location(&tab, "loc-b").x, 500.0);
+    assert_close(find_location(&tab, "loc-b").y, 0.0);
+    assert_close(find_note(&tab, "note-2").x, 400.0);
+    assert_close(find_note(&tab, "note-2").y, 300.0);
+    assert!(group_opt(&tab, group.id.as_str()).is_some());
+    assert_eq!(tab.history.undo_len(), 1);
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert!(tab.project.groups.is_empty());
+    assert_eq!(find_location(&tab, "loc-b").group_id, None);
+    assert_eq!(find_note(&tab, "note-2").group_id, None);
+    assert_eq!(tab.history.undo_len(), 0);
+    for _ in 0..2 {
+        canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl_shift(egui::Key::Z));
+    }
+    assert_close(find_location(&tab, "loc-b").x, 540.0);
+    assert_close(find_note(&tab, "note-2").x, 440.0);
+    assert_eq!(tab.project.groups.len(), 1);
+}
+
+#[test]
+fn canvas_input_drag_moves_location_with_attached_note_once_and_undo_restores() {
+    let mut tab = tab();
+    let mut state = CanvasState::new();
+    assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
+    tab.history.clear();
+
+    // (20, 250) is on loc-a's plaque, clear of the attached note and anchors.
+    canvas_press(
+        &mut tab,
+        &mut state,
+        pos2(20.0, 250.0),
+        SelectModifiers::NONE,
+    );
+    assert_eq!(tab.selection, Selection::Location(loc_id("loc-a")));
+    assert!(tab.drag.is_some());
+    canvas_drag(
+        &mut tab,
+        &mut state,
+        pos2(70.0, 280.0),
+        SelectModifiers::NONE,
+    );
+    assert_close(find_location(&tab, "loc-a").x, 50.0);
+    assert_close(find_location(&tab, "loc-a").y, 30.0);
+    let note = find_note(&tab, "note-1");
+    assert_close(note.x, 80.0);
+    assert_close(note.y, 50.0);
+    let attachment = note.attachment.clone().expect("note stays attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    let outcome = canvas_release(
+        &mut tab,
+        &mut state,
+        pos2(70.0, 280.0),
+        SelectModifiers::NONE,
+    );
+    assert!(outcome.repaint);
+    assert!(tab.drag.is_none());
+    assert_eq!(tab.history.undo_len(), 1);
+    assert_eq!(find_note(&tab, "note-2").x, 400.0);
+    assert_eq!(find_note(&tab, "note-2").y, 300.0);
+
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_close(find_location(&tab, "loc-a").x, 0.0);
+    assert_close(find_location(&tab, "loc-a").y, 0.0);
+    assert_close(find_note(&tab, "note-1").x, 30.0);
+    assert_close(find_note(&tab, "note-1").y, 20.0);
+    assert!(find_note(&tab, "note-1").attachment.is_some());
+    assert_eq!(tab.history.undo_len(), 0);
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Y));
+    assert_close(find_location(&tab, "loc-a").x, 50.0);
+    assert_close(find_note(&tab, "note-1").x, 80.0);
+    assert_close(find_note(&tab, "note-1").y, 50.0);
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+#[test]
+fn canvas_input_waypoint_drag_updates_waypoints_and_undo_redo() {
+    let mut tab = tab();
+    let mut state = CanvasState::new();
+    let way = path_id("way-1");
+    assert!(set_path_shape(&mut tab, &way, PathShape::Flex));
+    let stored = find_path(&tab, "way-1").waypoints.clone();
+    assert_eq!(stored.len(), 2);
+    tab.history.clear();
+
+    // Clicking the visible path line selects the path and exposes its waypoint markers.
+    let mid = path_geometry(&tab.project, &tab.project.paths[0])
+        .expect("geometry")
+        .midpoint();
+    canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(mid[0], mid[1]),
+        SelectModifiers::NONE,
+    );
+    assert_eq!(tab.selection, Selection::Path(way.clone()));
+    assert!(tab.drag.is_none());
+
+    let a = world(&tab, "pin-a");
+    let b = world(&tab, "pin-c");
+    let positions = resolved_waypoint_positions(a, b, PathShape::Flex, &stored);
+    assert_eq!(positions.len(), 2);
+    let origin = positions[0];
+    canvas_press(
+        &mut tab,
+        &mut state,
+        pos2(origin[0], origin[1]),
+        SelectModifiers::NONE,
+    );
+    let session = tab.drag.clone().expect("waypoint drag must start");
+    assert!(matches!(
+        session.kind,
+        DragKind::Waypoint { ref path_id, index: 0 } if path_id == &way
+    ));
+    canvas_drag(
+        &mut tab,
+        &mut state,
+        pos2(origin[0] + 25.0, origin[1] + 15.0),
+        SelectModifiers::NONE,
+    );
+    let expected = PathWaypoint::from_world(a, b, [origin[0] + 25.0, origin[1] + 15.0]);
+    let dragged = find_path(&tab, "way-1").waypoints.clone();
+    assert_eq!(dragged.len(), 2);
+    assert_close(dragged[0].along, expected.along);
+    assert_close(dragged[0].across, expected.across);
+    assert_close(dragged[1].along, stored[1].along);
+    assert_close(dragged[1].across, stored[1].across);
+    assert_eq!(tab.history.undo_len(), 0);
+    let outcome = canvas_release(
+        &mut tab,
+        &mut state,
+        pos2(origin[0] + 25.0, origin[1] + 15.0),
+        SelectModifiers::NONE,
+    );
+    assert!(outcome.repaint);
+    assert!(tab.drag.is_none());
+    assert_eq!(tab.history.undo_len(), 1);
+
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_eq!(find_path(&tab, "way-1").waypoints, stored);
+    assert_eq!(tab.history.undo_len(), 0);
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl_shift(egui::Key::Z));
+    let redone = find_path(&tab, "way-1").waypoints.clone();
+    assert_close(redone[0].along, expected.along);
+    assert_close(redone[0].across, expected.across);
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+#[test]
+fn context_menu_commands_execute_shared_actions_with_history() {
+    let mut tab = tab();
+    let mut state = CanvasState::new();
+    let viewport = canvas_viewport();
+    let way = path_id("way-1");
+    let loc_a = loc_id("loc-a");
+    let pin_c = pin("pin-c");
+    let a = world(&tab, "pin-a");
+    let b = world(&tab, "pin-c");
+    let flex_defaults = default_waypoints(a, b, PathShape::Flex);
+
+    // Path shape/routing/waypoints/direction commands call app::actions.
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::SetPathShape(way.clone(), PathShape::Flex),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(find_path(&tab, "way-1").shape, PathShape::Flex);
+    assert_eq!(find_path(&tab, "way-1").waypoints, flex_defaults);
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::AddWaypoint(way.clone()),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(find_path(&tab, "way-1").waypoints.len(), 3);
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::ResetWaypoints(way.clone()),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(find_path(&tab, "way-1").waypoints, flex_defaults);
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::SetPathRouting(way.clone(), PathRouting::Around),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(find_path(&tab, "way-1").routing, PathRouting::Around);
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::SwapPathDirection(way.clone()),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(find_path(&tab, "way-1").from, pin("pin-c"));
+    assert_eq!(find_path(&tab, "way-1").to, pin("pin-a"));
+    assert_eq!(tab.history.undo_len(), before + 1);
+    assert!(tab.undo());
+    assert_eq!(find_path(&tab, "way-1").from, pin("pin-a"));
+
+    // Note tone and attachment commands.
+    let note_1 = note_id("note-1");
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::SetNoteTone(note_1.clone(), NoteTone::Wine),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(find_note(&tab, "note-1").tone, NoteTone::Wine);
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::AttachNote {
+            note_id: note_1.clone(),
+            location_id: loc_a.clone(),
+        },
+    );
+    assert!(outcome.repaint);
+    let attachment = find_note(&tab, "note-1")
+        .attachment
+        .clone()
+        .expect("note must be attached");
+    assert_eq!(attachment.location_id, loc_a);
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::DetachNote(note_1.clone()),
+    );
+    assert!(outcome.repaint);
+    assert!(find_note(&tab, "note-1").attachment.is_none());
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    // Layer command applies to the current selection.
+    tab.selection = Selection::Note(note_1.clone());
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::ZOrder(ZOrderCommand::BringToFront),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(
+        layer_order(&tab.project).last(),
+        Some(&LayerRef::Note(note_1.clone()))
+    );
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    // Group/ungroup commands operate on the selected blocks.
+    tab.select_blocks(
+        [
+            BlockRef::Location(loc_id("loc-b")),
+            BlockRef::Note(note_id("note-2")),
+        ],
+        false,
+    );
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::GroupSelection,
+    );
+    assert!(outcome.repaint);
+    assert!(outcome.toast.is_some());
+    assert_eq!(tab.project.groups.len(), 1);
+    let group = tab.project.groups[0].clone();
+    assert_eq!(tab.selection, Selection::Group(group.id.clone()));
+    assert_eq!(tab.history.undo_len(), before + 1);
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::Ungroup(group.id.clone()),
+    );
+    assert!(outcome.repaint);
+    assert!(tab.project.groups.is_empty());
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(tab.history.undo_len(), before + 1);
+
+    // Inline commands open the inline editor on the same fields.
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::EditNoteTitle(note_1.clone()),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+        Some(InlineTarget::NoteTitle(note_1.clone()))
+    );
+    let _ = cancel_inline_edit(&mut tab);
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::RenameLocation(loc_a.clone()),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+        Some(InlineTarget::LocationTitle(loc_a.clone()))
+    );
+    let _ = cancel_inline_edit(&mut tab);
+
+    // Tool-switching commands reset transients and select the right object.
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::AddAnchorMode(loc_a.clone()),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Point);
+    assert_eq!(tab.selection, Selection::Location(loc_a.clone()));
+    assert!(outcome.toast.is_some());
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::StartPathFrom(pin("pin-b")),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.selection, Selection::Anchor(pin("pin-b")));
+    assert_eq!(
+        state.draft.as_ref().map(|draft| draft.from.clone()),
+        Some(pin("pin-b"))
+    );
+
+    // Create-note-at opens the inline title editor for the new note.
+    let notes_before = tab.project.notes.len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::CreateNoteAt {
+            world: [900.0, 500.0],
+        },
+    );
+    assert!(outcome.repaint);
+    assert_eq!(tab.project.notes.len(), notes_before + 1);
+    let new_note = tab.project.notes.last().expect("new note");
+    assert_eq!((new_note.x, new_note.y), (900.0, 500.0));
+    assert_eq!(
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+        Some(InlineTarget::NoteTitle(new_note.id.clone()))
+    );
+    let _ = cancel_inline_edit(&mut tab);
+
+    // File/view intents.
+    let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::AddImage);
+    assert!(outcome.add_image_requested);
+    assert!(outcome.repaint);
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::OpenProperties,
+    );
+    assert!(outcome.reveal_inspector);
+    assert!(outcome.repaint);
+    let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::FitAtlas);
+    assert!(outcome.repaint);
+    assert_ne!(tab.camera, Camera::default());
+    let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::FitAtlas);
+    assert!(!outcome.repaint);
+    let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::ZoomReset);
+    assert!(outcome.repaint);
+    assert_close(tab.camera.zoom, 1.0);
+    let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::ZoomReset);
+    assert!(!outcome.repaint);
+
+    // Delete commands go through confirmation or immediate deletion with history.
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::DeletePath(way.clone()),
+    );
+    assert!(outcome.repaint);
+    assert!(outcome.toast.is_some());
+    assert!(path_opt(&tab, "way-1").is_none());
+    assert_eq!(tab.history.undo_len(), before + 1);
+    assert!(tab.undo());
+    assert!(path_opt(&tab, "way-1").is_some());
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::DeleteNote(note_id("note-2")),
+    );
+    assert!(outcome.repaint);
+    assert!(outcome.toast.is_some());
+    assert!(note_opt(&tab, "note-2").is_none());
+    assert_eq!(tab.history.undo_len(), before + 1);
+    assert!(tab.undo());
+    assert!(note_opt(&tab, "note-2").is_some());
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::DeleteLocation(loc_a.clone()),
+    );
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_some());
+    assert_eq!(tab.project.locations.len(), 2);
+    let outcome = confirm_pending_delete(&mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(location_opt(&tab, "loc-a").is_none());
+    assert_eq!(tab.history.undo_len(), before + 1);
+    assert!(tab.undo());
+    assert!(location_opt(&tab, "loc-a").is_some());
+
+    let before = tab.history.undo_len();
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::DeleteAnchor(pin_c.clone()),
+    );
+    assert!(outcome.repaint);
+    assert!(state.pending_delete.is_some());
+    assert_eq!(
+        state
+            .pending_delete
+            .as_ref()
+            .map(|pending| pending.action.clone()),
+        Some(crate::canvas::input::DeleteAction::Anchor(pin_c.clone()))
+    );
+    let outcome = confirm_pending_delete(&mut tab, &mut state);
+    assert!(outcome.repaint);
+    assert!(path_opt(&tab, "way-1").is_none());
+    assert_eq!(tab.history.undo_len(), before + 1);
+    assert!(tab.undo());
+    assert!(path_opt(&tab, "way-1").is_some());
+}
+
+#[test]
+fn canvas_input_context_menu_keyboard_executes_shape_and_tone_commands() {
+    let mut tab = tab();
+    let mut state = CanvasState::new();
+    let way = path_id("way-1");
+    let mid = path_geometry(&tab.project, &tab.project.paths[0])
+        .expect("geometry")
+        .midpoint();
+
+    // Right-click on the visible path line selects the path and opens its menu.
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        canvas_viewport(),
+        &CanvasInput::secondary_click(pos2(mid[0], mid[1]), SelectModifiers::NONE),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::Path(way.clone()));
+    let menu = state.context_menu.clone().expect("path menu");
+    assert_eq!(menu.highlighted, Some(0));
+
+    // Down, Down reaches «Гибкая»; Enter applies the shape command and closes the menu.
+    canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
+    canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
+    let menu = state.context_menu.clone().expect("path menu");
+    assert_eq!(
+        menu.highlighted_command(),
+        Some(&ContextCommand::SetPathShape(way.clone(), PathShape::Flex))
+    );
+    let outcome = canvas_key(&mut tab, &mut state, egui::Key::Enter);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+    assert_eq!(find_path(&tab, "way-1").shape, PathShape::Flex);
+    let a = world(&tab, "pin-a");
+    let b = world(&tab, "pin-c");
+    assert_eq!(
+        find_path(&tab, "way-1").waypoints,
+        default_waypoints(a, b, PathShape::Flex)
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Right-click on the free note opens its menu; four downs reach «Печать».
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        canvas_viewport(),
+        &CanvasInput::secondary_click(pos2(450.0, 350.0), SelectModifiers::NONE),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(tab.selection, Selection::Note(note_id("note-2")));
+    assert!(state.context_menu.is_some());
+    for _ in 0..4 {
+        canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
+    }
+    let menu = state.context_menu.clone().expect("note menu");
+    assert_eq!(
+        menu.highlighted_command(),
+        Some(&ContextCommand::SetNoteTone(
+            note_id("note-2"),
+            NoteTone::Wine
+        ))
+    );
+    let outcome = canvas_key(&mut tab, &mut state, egui::Key::Enter);
+    assert!(outcome.repaint);
+    assert!(state.context_menu.is_none());
+    assert_eq!(find_note(&tab, "note-2").tone, NoteTone::Wine);
+    assert_eq!(tab.history.undo_len(), 2);
+
+    // Undo reverts the tone and then the path shape.
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_eq!(find_note(&tab, "note-2").tone, NoteTone::Ink);
+    assert_eq!(tab.history.undo_len(), 1);
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_eq!(find_path(&tab, "way-1").shape, PathShape::Curved);
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn canvas_input_double_click_opens_inline_editor_and_commit_cancel_update_history() {
+    let mut tab = tab();
+    let mut state = CanvasState::new();
+
+    // Double-click on the note title starts inline editing of NoteTitle.
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        canvas_viewport(),
+        &CanvasInput::double_click(pos2(500.0, 352.0), SelectModifiers::NONE),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+        Some(InlineTarget::NoteTitle(note_id("note-2")))
+    );
+    assert!(update_inline_edit(&mut tab, "Новый заголовок"));
+    assert_eq!(find_note(&tab, "note-2").title, "Новый заголовок");
+    let outcome = apply_inline_key(&mut tab, egui::Key::Enter, false, false);
+    assert!(outcome.committed);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Undo/redo through canvas input reverts and reapplies the committed title.
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
+    assert_eq!(find_note(&tab, "note-2").title, "Свободная заметка");
+    assert_eq!(tab.history.undo_len(), 0);
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Y));
+    assert_eq!(find_note(&tab, "note-2").title, "Новый заголовок");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Double-click on the location plaque edits the title; Esc cancels the edit.
+    let outcome = handle_canvas_input(
+        &mut tab,
+        &mut state,
+        canvas_viewport(),
+        &CanvasInput::double_click(pos2(100.0, 220.0), SelectModifiers::NONE),
+    );
+    assert!(outcome.repaint);
+    assert_eq!(
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+        Some(InlineTarget::LocationTitle(loc_id("loc-a")))
+    );
+    assert!(update_inline_edit(&mut tab, "Черновик имени"));
+    assert_eq!(find_location(&tab, "loc-a").title, "Черновик имени");
+    let outcome = apply_inline_key(&mut tab, egui::Key::Escape, false, false);
+    assert!(outcome.cancelled);
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(find_location(&tab, "loc-a").title, "Старый перевал");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    // Canvas input is frozen while the inline editor is active.
+    handle_canvas_input(
+        &mut tab,
+        &mut state,
+        canvas_viewport(),
+        &CanvasInput::double_click(pos2(500.0, 352.0), SelectModifiers::NONE),
+    );
+    assert!(tab.inline_edit.is_some());
+    let outcome = canvas_key(&mut tab, &mut state, egui::Key::Escape);
+    assert_eq!(outcome, crate::canvas::input::InputOutcome::default());
+    assert!(tab.inline_edit.is_some());
+    let _ = cancel_inline_edit(&mut tab);
+}
+
+// ======================================================================
+// Task 11 (QA): оконная оболочка, вкладки, сохранение, импорт и воркеры.
+// ======================================================================
+
+mod task11_app_tests {
+    use std::io::Cursor;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use egui::{Context, Pos2, Rect, vec2};
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+
+    use crate::app::{
+        AtlasTab, ConfirmAction, EncodingProgress, GridMapApp, SaveState, Selection, TabId, Toast,
+        ToastKind, request_inspector_delete, set_location_title, set_project_title,
+    };
+    use crate::assets::{
+        AssetStatus, AssetStore, asset_id_for_bytes, content_hash, encode_data_url,
+        insert_image_from_bytes,
+    };
+    use crate::canvas::{
+        CanvasState, DeleteAction, InputOutcome, ZOOM_BUTTON_FACTOR, cancel_pending_delete,
+        confirm_pending_delete,
+    };
+    use crate::demo::{DEMO_PASS_ID, DEMO_RUMOR_NOTE_ID, DEMO_SALT_ROAD_ID, DEMO_TITLE, demo_tab};
+    use crate::geometry::{Camera, DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM};
+    use crate::model::{
+        Anchor, AnchorId, AssetId, Location, LocationId, MAX_IMAGE_BYTES, MAX_LOCATIONS, PathId,
+        Project, Viewport,
+    };
+    use crate::persistence::{read_project_file, write_project_file};
+    use crate::ui::{
+        ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
+        SaveDialogAction, SaveMode, SaveTarget, plan_save, status_text, window_title,
+    };
+
+    fn task11_assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() <= 1.0e-3,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn task11_location<'a>(tab: &'a AtlasTab, id: &str) -> &'a Location {
+        tab.project
+            .locations
+            .iter()
+            .find(|location| location.id.as_str() == id)
+            .expect("location must exist")
+    }
+
+    fn task11_png_bytes() -> Vec<u8> {
+        let image = RgbaImage::from_pixel(4, 4, Rgba([210, 120, 60, 255]));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("PNG encoding must succeed");
+        cursor.into_inner()
+    }
+
+    fn task11_png_project(title: &str) -> (Project, AssetStore) {
+        let bytes = task11_png_bytes();
+        let data_url = encode_data_url("image/png", &bytes);
+        let mut assets = AssetStore::default();
+        let image = insert_image_from_bytes(&mut assets, &data_url, &bytes)
+            .expect("PNG must decode into the asset store");
+        let project = Project {
+            title: title.to_owned(),
+            locations: vec![Location {
+                id: LocationId::from("loc-task11"),
+                title: "Локация Task 11".to_owned(),
+                description: "Проверка открытия файла.".to_owned(),
+                image,
+                x: 10.0,
+                y: 20.0,
+                width: 300.0,
+                aspect: 1.0,
+                anchors: vec![Anchor {
+                    id: AnchorId::from("pin-task11"),
+                    name: "Вход".to_owned(),
+                    u: 0.5,
+                    v: 0.5,
+                }],
+                z_index: 0,
+                group_id: None,
+            }],
+            paths: Vec::new(),
+            notes: Vec::new(),
+            groups: Vec::new(),
+        };
+        (project, assets)
+    }
+
+    fn task11_write_project(dir: &Path, name: &str, title: &str) -> PathBuf {
+        let (project, assets) = task11_png_project(title);
+        let path = dir.join(name);
+        let viewport = Viewport {
+            x: 111.0,
+            y: 222.0,
+            zoom: 1.25,
+        };
+        write_project_file(&path, &project, &assets, Some(viewport))
+            .expect("project file must be written");
+        path
+    }
+
+    // ------------------------------------------------------------------
+    // new_headless / Default
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_new_headless_and_default_expose_demo_state() {
+        let app = GridMapApp::new_headless();
+        assert_eq!(app.tabs.len(), 1);
+        let active = app.tabs.active().expect("demo tab must be active");
+        assert_eq!(active.project.title, DEMO_TITLE);
+        assert_eq!(active.display_title(), DEMO_TITLE);
+        assert_eq!(active.project.locations.len(), 3);
+        assert_eq!(active.project.paths.len(), 3);
+        assert_eq!(active.project.notes.len(), 2);
+        assert_eq!(active.project.groups.len(), 1);
+        assert!(app.ui.inspector_open);
+        assert!(!app.ui.route_calculator_open);
+        assert!(!app.ui.shortcuts_open);
+        assert!(!app.ui.about_open);
+        assert!(!app.ui.maximized);
+        assert_eq!(app.ui.encoding, None);
+        assert!(app.route_dialog.is_none());
+        assert!(app.confirm.is_none());
+        assert!(app.error.is_none());
+        assert!(!app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, None);
+        assert!(app.toasts.is_empty());
+        assert!(!app.exit_requested);
+        assert!(app.pending_after_save.is_none());
+        assert!(app.recent_folders.is_empty());
+        assert!(app.encoding.is_empty());
+        assert_eq!(
+            window_title(&app.tabs),
+            format!("{DEMO_TITLE} — GridMapHelper")
+        );
+
+        let default_app = GridMapApp::default();
+        assert_eq!(default_app.tabs.len(), 1);
+        assert_eq!(
+            default_app
+                .tabs
+                .active()
+                .map(|tab| tab.project.title.as_str()),
+            Some(DEMO_TITLE)
+        );
+        assert!(default_app.ui.inspector_open);
+        assert!(default_app.save_dialog.tab_id.is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // apply_chrome_action
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_chrome_new_project_adds_empty_active_tab_and_activate_switches_back() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        app.apply_chrome_action(&ctx, ChromeAction::NewProject);
+        assert_eq!(app.tabs.len(), 2);
+        let new_id = app.tabs.active_id().expect("new tab must be active");
+        assert_ne!(new_id, demo_id);
+        let new_tab = app.tabs.get(new_id).expect("new tab");
+        assert_eq!(new_tab.project.title, "Новый атлас");
+        assert!(new_tab.project.locations.is_empty());
+        assert!(new_tab.project.paths.is_empty());
+        assert!(new_tab.project.notes.is_empty());
+        assert!(new_tab.project.groups.is_empty());
+        assert!(new_tab.assets.is_empty());
+        assert_eq!(new_tab.current_path, None);
+        assert!(app.ui.inspector_open);
+        assert!(app.toasts.is_empty());
+
+        app.apply_chrome_action(&ctx, ChromeAction::ActivateTab(demo_id));
+        assert_eq!(app.tabs.active_id(), Some(demo_id));
+        assert_eq!(
+            app.tabs.active().expect("demo tab").project.title,
+            DEMO_TITLE
+        );
+        app.apply_chrome_action(&ctx, ChromeAction::ActivateTab(TabId::new(9999)));
+        assert_eq!(app.tabs.active_id(), Some(demo_id));
+
+        // Closing a clean tab removes it immediately and keeps the other tab active.
+        app.apply_chrome_action(&ctx, ChromeAction::CloseTab(new_id));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs.active_id(), Some(demo_id));
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Info, "Вкладка закрыта"))
+        );
+
+        // Unknown ids are ignored.
+        let toast_count = app.toasts.len();
+        app.apply_chrome_action(&ctx, ChromeAction::CloseTab(TabId::new(9999)));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.toasts.len(), toast_count);
+
+        // Closing the last clean tab leaves an empty replacement tab.
+        app.apply_chrome_action(&ctx, ChromeAction::CloseTab(demo_id));
+        assert_eq!(app.tabs.len(), 1);
+        let replacement = app.tabs.active().expect("replacement tab");
+        assert_ne!(replacement.tab_id, demo_id);
+        assert_eq!(replacement.project.title, "Новый атлас");
+        assert!(replacement.project.locations.is_empty());
+        assert!(app.confirm.is_none());
+        assert!(!app.exit_requested);
+    }
+
+    #[test]
+    fn task11_chrome_toggle_inspector_and_route_calculator_flags_and_highlight() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(app.ui.inspector_open);
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleInspector);
+        assert!(!app.ui.inspector_open);
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleInspector);
+        assert!(app.ui.inspector_open);
+
+        let road = PathId::from(DEMO_SALT_ROAD_ID);
+        app.tabs
+            .active_mut()
+            .expect("demo tab")
+            .set_route_highlight([road.clone()]);
+        assert!(
+            app.tabs
+                .active()
+                .expect("demo tab")
+                .route_highlight
+                .as_ref()
+                .is_some_and(|highlight| highlight.contains(&road))
+        );
+        assert!(app.route_dialog.is_none());
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleRouteCalculator);
+        assert!(app.ui.route_calculator_open);
+        assert!(app.route_dialog.is_some());
+        assert!(
+            app.tabs
+                .active()
+                .expect("demo tab")
+                .route_highlight
+                .is_some()
+        );
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleRouteCalculator);
+        assert!(!app.ui.route_calculator_open);
+        assert!(app.route_dialog.is_none());
+        assert!(
+            app.tabs
+                .active()
+                .expect("demo tab")
+                .route_highlight
+                .is_none(),
+            "closing the calculator clears the highlight"
+        );
+
+        // A new project closes the floating calculator and resets canvas input state.
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleRouteCalculator);
+        assert!(app.route_dialog.is_some());
+        app.canvas.space_down = true;
+        app.apply_chrome_action(&ctx, ChromeAction::NewProject);
+        assert!(!app.ui.route_calculator_open);
+        assert!(app.route_dialog.is_none());
+        assert!(!app.canvas.space_down);
+        assert_eq!(app.tabs.len(), 2);
+        assert_ne!(app.tabs.active_id(), Some(demo_id));
+    }
+
+    #[test]
+    fn task11_chrome_zoom_actions_update_active_camera_and_empty_tabset_is_safe() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        app.last_viewport = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let initial = app.tabs.get(demo_id).expect("demo tab").camera;
+        assert!(initial.zoom.is_finite() && initial.zoom > 0.0);
+
+        app.apply_chrome_action(&ctx, ChromeAction::ZoomIn);
+        let zoomed_in = app.tabs.get(demo_id).expect("demo tab").camera;
+        assert!(zoomed_in.zoom > initial.zoom);
+        task11_assert_close(
+            zoomed_in.zoom,
+            (initial.zoom * ZOOM_BUTTON_FACTOR).min(MAX_ZOOM),
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").history.undo_len(),
+            0,
+            "zoom is not a project edit"
+        );
+
+        app.apply_chrome_action(&ctx, ChromeAction::ZoomOut);
+        let zoomed_out = app.tabs.get(demo_id).expect("demo tab").camera;
+        task11_assert_close(zoomed_out.zoom, initial.zoom);
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project.title,
+            DEMO_TITLE
+        );
+
+        for _ in 0..40 {
+            app.apply_chrome_action(&ctx, ChromeAction::ZoomIn);
+        }
+        task11_assert_close(
+            app.tabs.get(demo_id).expect("demo tab").camera.zoom,
+            MAX_ZOOM,
+        );
+        for _ in 0..80 {
+            app.apply_chrome_action(&ctx, ChromeAction::ZoomOut);
+        }
+        task11_assert_close(
+            app.tabs.get(demo_id).expect("demo tab").camera.zoom,
+            MIN_ZOOM,
+        );
+
+        // Fit is deterministic and idempotent; it differs from a forced extreme camera.
+        app.tabs.get_mut(demo_id).expect("demo tab").camera = Camera {
+            x: 0.0,
+            y: 0.0,
+            zoom: MAX_ZOOM,
+        };
+        app.apply_chrome_action(&ctx, ChromeAction::Fit);
+        let fitted = app.tabs.get(demo_id).expect("demo tab").camera;
+        assert_ne!(
+            fitted,
+            Camera {
+                x: 0.0,
+                y: 0.0,
+                zoom: MAX_ZOOM,
+            }
+        );
+        assert!((MIN_ZOOM..=MAX_ZOOM).contains(&fitted.zoom));
+        app.apply_chrome_action(&ctx, ChromeAction::Fit);
+        assert_eq!(app.tabs.get(demo_id).expect("demo tab").camera, fitted);
+
+        app.tabs.get_mut(demo_id).expect("demo tab").camera = Camera {
+            x: 12.0,
+            y: -34.0,
+            zoom: MAX_ZOOM,
+        };
+        app.apply_chrome_action(&ctx, ChromeAction::ResetZoom);
+        let reset = app.tabs.get(demo_id).expect("demo tab").camera;
+        task11_assert_close(reset.zoom, DEFAULT_ZOOM);
+        assert!(reset.x.is_finite() && reset.y.is_finite());
+        app.apply_chrome_action(&ctx, ChromeAction::ResetZoom);
+        let reset_again = app.tabs.get(demo_id).expect("demo tab").camera;
+        task11_assert_close(reset_again.zoom, DEFAULT_ZOOM);
+        task11_assert_close(reset_again.x, reset.x);
+        task11_assert_close(reset_again.y, reset.y);
+
+        // Actions with an empty tab set must not panic or create tabs.
+        assert!(app.tabs.force_close_tab(demo_id));
+        assert!(app.tabs.is_empty());
+        for action in [
+            ChromeAction::Undo,
+            ChromeAction::Redo,
+            ChromeAction::ZoomIn,
+            ChromeAction::ZoomOut,
+            ChromeAction::Fit,
+            ChromeAction::ResetZoom,
+            ChromeAction::ToggleInspector,
+            ChromeAction::ToggleRouteCalculator,
+            ChromeAction::ActivateTab(TabId::new(42)),
+            ChromeAction::CloseTab(TabId::new(42)),
+            ChromeAction::RevealCurrentFile,
+            ChromeAction::CopyPath,
+        ] {
+            app.apply_chrome_action(&ctx, action);
+        }
+        assert!(app.tabs.is_empty());
+        assert!(app.save_dialog.tab_id.is_none());
+        assert!(app.ui.route_calculator_open);
+        assert!(app.route_dialog.is_some());
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleRouteCalculator);
+        assert!(!app.ui.route_calculator_open);
+        assert!(app.route_dialog.is_none());
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleInspector);
+        assert!(app.ui.inspector_open);
+    }
+
+    #[test]
+    fn task11_chrome_undo_redo_restore_renames_reset_canvas_and_are_noops_on_empty_history() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        let original_project = app.tabs.get(demo_id).expect("demo tab").project.clone();
+        app.undo_active();
+        app.redo_active();
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project,
+            original_project
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").history.undo_len(),
+            0
+        );
+
+        app.canvas.space_down = true;
+        app.undo_active();
+        assert!(
+            app.canvas.space_down,
+            "a no-op undo must not reset canvas interaction state"
+        );
+        app.apply_chrome_action(&ctx, ChromeAction::Redo);
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project,
+            original_project
+        );
+
+        let pass_id = LocationId::from(DEMO_PASS_ID);
+        {
+            let tab = app.tabs.get_mut(demo_id).expect("demo tab");
+            assert!(set_location_title(tab, &pass_id, "Переименованный перевал"));
+        }
+        assert_eq!(
+            task11_location(app.tabs.get(demo_id).expect("demo tab"), DEMO_PASS_ID).title,
+            "Переименованный перевал"
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").history.undo_len(),
+            1
+        );
+
+        app.apply_chrome_action(&ctx, ChromeAction::Undo);
+        assert_eq!(
+            task11_location(app.tabs.get(demo_id).expect("demo tab"), DEMO_PASS_ID).title,
+            "Старый перевал"
+        );
+        assert!(
+            !app.canvas.space_down,
+            "a successful undo resets canvas interaction state"
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").history.redo_len(),
+            1
+        );
+        app.undo_active();
+        assert_eq!(
+            task11_location(app.tabs.get(demo_id).expect("demo tab"), DEMO_PASS_ID).title,
+            "Старый перевал"
+        );
+        app.apply_chrome_action(&ctx, ChromeAction::Redo);
+        assert_eq!(
+            task11_location(app.tabs.get(demo_id).expect("demo tab"), DEMO_PASS_ID).title,
+            "Переименованный перевал"
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").history.undo_len(),
+            1
+        );
+
+        {
+            let tab = app.tabs.get_mut(demo_id).expect("demo tab");
+            assert!(set_project_title(tab, "Новое имя"));
+        }
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project.title,
+            "Новое имя"
+        );
+        app.undo_active();
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project.title,
+            DEMO_TITLE
+        );
+        app.redo_active();
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project.title,
+            "Новое имя"
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").history.undo_len(),
+            2
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").history.redo_len(),
+            0
+        );
+    }
+
+    #[test]
+    fn task11_chrome_minimize_maximize_and_help_flags() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        app.apply_chrome_action(&ctx, ChromeAction::Minimize);
+        assert!(!app.ui.maximized);
+        assert!(!app.exit_requested);
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleMaximize);
+        assert!(app.ui.maximized);
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleMaximize);
+        assert!(!app.ui.maximized);
+        assert!(!app.ui.shortcuts_open);
+        assert!(!app.ui.about_open);
+        app.apply_chrome_action(&ctx, ChromeAction::Shortcuts);
+        assert!(app.ui.shortcuts_open);
+        assert!(!app.ui.about_open);
+        app.apply_chrome_action(&ctx, ChromeAction::About);
+        assert!(app.ui.about_open);
+        app.apply_chrome_action(&ctx, ChromeAction::None);
+        assert!(app.ui.shortcuts_open);
+        assert!(app.ui.about_open);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn task11_chrome_repository_actions_report_missing_file_or_copy_path() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+
+        app.apply_chrome_action(&ctx, ChromeAction::RevealCurrentFile);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Alert, "Атлас ещё не сохранён в файл"))
+        );
+        assert!(app.error.is_none());
+
+        app.toasts.clear();
+        app.apply_chrome_action(&ctx, ChromeAction::CopyPath);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Alert, "Атлас ещё не сохранён в файл"))
+        );
+        assert!(app.error.is_none());
+
+        app.toasts.clear();
+        let saved_path = dir.path().join("atlas.gridmap");
+        app.tabs.get_mut(demo_id).expect("demo tab").current_path = Some(saved_path.clone());
+        app.apply_chrome_action(&ctx, ChromeAction::CopyPath);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Путь к файлу скопирован"))
+        );
+        assert!(app.error.is_none());
+
+        // A missing current file only reports a toast; existing files are not opened here.
+        app.toasts.clear();
+        let missing_path = dir.path().join("missing.gridmap");
+        app.tabs.get_mut(demo_id).expect("demo tab").current_path = Some(missing_path);
+        app.apply_chrome_action(&ctx, ChromeAction::RevealCurrentFile);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Alert, "Файл атласа не найден на диске"))
+        );
+        assert!(app.error.is_none());
+        assert_eq!(
+            app.tabs
+                .get(demo_id)
+                .expect("demo tab")
+                .current_path
+                .as_ref(),
+            Some(&dir.path().join("missing.gridmap"))
+        );
+
+        app.toasts.clear();
+        app.apply_chrome_action(&ctx, ChromeAction::OpenGithub);
+        if GITHUB_URL.is_some_and(|url| !url.trim().is_empty()) {
+            assert!(app.toasts.is_empty());
+        } else {
+            assert_eq!(
+                app.toasts
+                    .last()
+                    .map(|toast| (toast.kind, toast.message.as_str())),
+                Some((ToastKind::Info, "Репозиторий GitHub пока не настроен"))
+            );
+        }
+        assert!(app.error.is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // Закрытие вкладок
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_close_dirty_tab_confirm_cancel_and_confirm_without_save() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Грязный атлас"
+        ));
+        app.request_close_tab(&ctx, demo_id);
+        let dialog = app
+            .confirm
+            .clone()
+            .expect("dirty tab must request confirmation");
+        assert_eq!(dialog.action, ConfirmAction::CloseTab(demo_id));
+        assert_eq!(dialog.title, "Закрыть вкладку «Грязный атлас»?");
+        assert!(dialog.message.contains("Грязный атлас"));
+        assert!(dialog.message.contains("несохранённые изменения"));
+        assert_eq!(dialog.save_label.as_deref(), Some("Сохранить…"));
+        assert_eq!(dialog.confirm_label, "Закрыть без сохранения");
+        assert_eq!(dialog.cancel_label, "Отмена");
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project.title,
+            "Грязный атлас"
+        );
+        assert!(app.toasts.is_empty());
+        assert!(!app.exit_requested);
+
+        app.resolve_confirm(&ctx, ConfirmChoice::Cancel);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs.active_id(), Some(demo_id));
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").project.title,
+            "Грязный атлас"
+        );
+        assert!(app.tabs.get(demo_id).expect("demo tab").dirty());
+        assert!(app.toasts.is_empty());
+
+        // Resolving without a dialog is a no-op.
+        app.resolve_confirm(&ctx, ConfirmChoice::Cancel);
+        app.request_close_tab(&ctx, demo_id);
+        assert!(app.confirm.is_some());
+        app.resolve_confirm(&ctx, ConfirmChoice::Confirm);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.tabs.len(), 1);
+        let replacement = app.tabs.active().expect("replacement tab");
+        assert_ne!(replacement.tab_id, demo_id);
+        assert_eq!(replacement.project.title, "Новый атлас");
+        assert!(!app.exit_requested);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Info, "Вкладка закрыта"))
+        );
+    }
+
+    #[test]
+    fn task11_close_dirty_tab_save_retries_after_error_and_closes_after_success() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Закрываемый атлас"
+        ));
+        app.request_close_tab(&ctx, demo_id);
+        let dialog = app.confirm.clone().expect("dirty tab must ask");
+        assert_eq!(dialog.action, ConfirmAction::CloseTab(demo_id));
+        assert_eq!(dialog.save_label.as_deref(), Some("Сохранить…"));
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs.get(demo_id).expect("demo tab").dirty());
+
+        app.resolve_confirm(&ctx, ConfirmChoice::Save);
+        assert!(app.confirm.is_none());
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, Some(demo_id));
+        assert_eq!(app.save_dialog.title, "Закрываемый атлас");
+        assert_eq!(app.save_dialog.mode, SaveMode::NewFile);
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseTab(demo_id))
+        );
+        assert!(app.tabs.get(demo_id).is_some());
+        assert!(!app.exit_requested);
+
+        let bad_target = SaveTarget {
+            path: dir.path().join("missing").join("closed.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "closed.gridmap".to_owned(),
+        };
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: demo_id,
+                target: bad_target,
+                title: "Закрываемый атлас".to_owned(),
+            },
+        );
+        assert!(app.save_dialog.open);
+        assert!(
+            app.save_dialog
+                .error
+                .as_deref()
+                .is_some_and(|message| message.starts_with("Не удалось сохранить атлас:"))
+        );
+        assert!(!app.save_dialog.overwrite_pending);
+        assert_eq!(app.save_dialog.tab_id, Some(demo_id));
+        assert!(
+            app.tabs.get(demo_id).is_some(),
+            "failed save must not close the tab"
+        );
+        assert!(app.tabs.get(demo_id).expect("demo tab").dirty());
+        assert_eq!(app.tabs.get(demo_id).expect("demo tab").current_path, None);
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseTab(demo_id))
+        );
+        assert!(app.toasts.is_empty());
+        assert!(app.error.is_none());
+
+        let good_target = SaveTarget {
+            path: dir.path().join("closed.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "closed.gridmap".to_owned(),
+        };
+        let saved_path = good_target.path.clone();
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: demo_id,
+                target: good_target,
+                title: "Закрываемый атлас".to_owned(),
+            },
+        );
+        assert!(!app.save_dialog.open);
+        assert_eq!(app.save_dialog.error, None);
+        assert!(app.pending_after_save.is_none());
+        assert!(app.tabs.get(demo_id).is_none());
+        assert_eq!(app.tabs.len(), 1);
+        let replacement = app.tabs.active().expect("replacement tab");
+        assert_ne!(replacement.tab_id, demo_id);
+        assert_eq!(replacement.project.title, "Новый атлас");
+        assert!(replacement.project.locations.is_empty());
+        assert!(!app.exit_requested);
+        assert!(saved_path.is_file());
+        let loaded = read_project_file(&saved_path).expect("saved atlas must load");
+        assert_eq!(loaded.project.title, "Закрываемый атлас");
+        assert_eq!(loaded.project.locations.len(), 3);
+        assert!(app.recent_folders.contains(&dir.path().to_path_buf()));
+        let messages: Vec<&str> = app
+            .toasts
+            .iter()
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert!(messages.contains(&"Атлас сохранён: closed.gridmap"));
+        assert!(messages.contains(&"Вкладка закрыта"));
+    }
+
+    #[test]
+    fn task11_close_dirty_background_tab_with_save_activates_it_first() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        app.new_tab();
+        let dirty_id = app.tabs.active_id().expect("second tab");
+        assert_ne!(dirty_id, demo_id);
+        assert!(set_project_title(
+            app.tabs.get_mut(dirty_id).expect("second tab"),
+            "Фоновая вкладка"
+        ));
+        assert!(app.tabs.activate(demo_id));
+        app.request_close_tab(&ctx, dirty_id);
+        let dialog = app.confirm.clone().expect("dirty background tab must ask");
+        assert_eq!(dialog.action, ConfirmAction::CloseTab(dirty_id));
+        assert!(dialog.title.contains("Фоновая вкладка"));
+        app.resolve_confirm(&ctx, ConfirmChoice::Save);
+        assert!(app.confirm.is_none());
+        assert_eq!(
+            app.tabs.active_id(),
+            Some(dirty_id),
+            "saving a background tab activates it"
+        );
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, Some(dirty_id));
+        assert_eq!(app.save_dialog.title, "Фоновая вкладка");
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseTab(dirty_id))
+        );
+
+        let target = SaveTarget {
+            path: dir.path().join("background.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "background.gridmap".to_owned(),
+        };
+        let saved_path = target.path.clone();
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: dirty_id,
+                target,
+                title: "Фоновая вкладка".to_owned(),
+            },
+        );
+        assert!(saved_path.is_file());
+        assert!(app.tabs.get(dirty_id).is_none());
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs.active_id(), Some(demo_id));
+        assert_eq!(
+            app.tabs.active().expect("demo tab").project.title,
+            DEMO_TITLE
+        );
+        assert!(!app.save_dialog.open);
+        assert!(app.pending_after_save.is_none());
+        assert!(!app.exit_requested);
+    }
+
+    // ------------------------------------------------------------------
+    // Выход из приложения
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_request_exit_without_dirty_tabs_marks_exit_and_clears_state() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        app.open_save_dialog();
+        assert!(app.save_dialog.open);
+        app.encoding.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 1,
+                total: 2,
+            },
+        );
+        app.request_exit(&ctx);
+        assert!(app.exit_requested);
+        assert!(app.confirm.is_none());
+        assert!(app.encoding.is_empty());
+        assert!(!app.save_dialog.open);
+        assert_eq!(app.tabs.len(), 1);
+        app.request_exit(&ctx);
+        assert!(app.exit_requested);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn task11_request_exit_lists_dirty_tabs_active_first_and_cancel_keeps_state() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Первый"
+        ));
+        app.new_tab();
+        let second_id = app.tabs.active_id().expect("second tab");
+        assert_ne!(second_id, demo_id);
+        assert!(set_project_title(
+            app.tabs.get_mut(second_id).expect("second tab"),
+            "Второй"
+        ));
+
+        app.request_exit(&ctx);
+        let dialog = app
+            .confirm
+            .clone()
+            .expect("dirty tabs must request confirmation");
+        assert_eq!(
+            dialog.action,
+            ConfirmAction::CloseWindow {
+                dirty_titles: vec!["Второй".to_owned(), "Первый".to_owned()],
+            }
+        );
+        assert_eq!(dialog.title, "Закрыть окно с несохранёнными изменениями?");
+        assert_eq!(dialog.save_label.as_deref(), Some("Сохранить активную…"));
+        assert_eq!(dialog.confirm_label, "Закрыть без сохранения");
+        assert_eq!(dialog.cancel_label, "Отмена");
+        let second_pos = dialog
+            .message
+            .find("Второй")
+            .expect("message must list the active tab");
+        let first_pos = dialog
+            .message
+            .find("Первый")
+            .expect("message must list the other dirty tab");
+        assert!(
+            second_pos < first_pos,
+            "active dirty tab must be listed first"
+        );
+        assert!(!app.exit_requested);
+        assert_eq!(app.tabs.len(), 2);
+
+        app.resolve_confirm(&ctx, ConfirmChoice::Cancel);
+        assert!(app.confirm.is_none());
+        assert!(!app.exit_requested);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs.active_id(), Some(second_id));
+
+        // Activating another dirty tab changes the order in the dialog.
+        assert!(app.tabs.activate(demo_id));
+        app.request_exit(&ctx);
+        let dialog = app.confirm.clone().expect("dirty tabs must ask again");
+        assert_eq!(
+            dialog.action,
+            ConfirmAction::CloseWindow {
+                dirty_titles: vec!["Первый".to_owned(), "Второй".to_owned()],
+            }
+        );
+        assert!(!app.exit_requested);
+    }
+
+    #[test]
+    fn task11_request_exit_confirm_closes_without_saving_and_blocks_reentry() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Несохранённый"
+        ));
+        app.request_exit(&ctx);
+        let dialog = app.confirm.clone().expect("dirty tab must ask");
+        assert_eq!(
+            dialog.action,
+            ConfirmAction::CloseWindow {
+                dirty_titles: vec!["Несохранённый".to_owned()],
+            }
+        );
+        assert_eq!(
+            app.tabs.get(demo_id).expect("demo tab").saved_snapshot,
+            None
+        );
+        app.resolve_confirm(&ctx, ConfirmChoice::Confirm);
+        assert!(app.confirm.is_none());
+        assert!(app.exit_requested);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs.get(demo_id).expect("demo tab").dirty());
+        // A second exit request while exiting is a no-op.
+        app.request_exit(&ctx);
+        assert!(app.exit_requested);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn task11_request_exit_save_active_then_exit_after_success_and_error_keeps_dialog() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Перед выходом"
+        ));
+        app.request_exit(&ctx);
+        assert!(app.confirm.is_some());
+        app.resolve_confirm(&ctx, ConfirmChoice::Save);
+        assert!(app.confirm.is_none());
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, Some(demo_id));
+        assert_eq!(app.save_dialog.title, "Перед выходом");
+        assert_eq!(app.save_dialog.mode, SaveMode::NewFile);
+        assert_eq!(app.tabs.active_id(), Some(demo_id));
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseWindow {
+                dirty_titles: vec!["Перед выходом".to_owned()],
+            })
+        );
+        assert!(!app.exit_requested);
+
+        let bad_target = SaveTarget {
+            path: dir.path().join("no-such").join("before-exit.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "before-exit.gridmap".to_owned(),
+        };
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: demo_id,
+                target: bad_target,
+                title: "Перед выходом".to_owned(),
+            },
+        );
+        assert!(!app.exit_requested);
+        assert!(app.save_dialog.open);
+        assert!(app.save_dialog.error.is_some());
+        assert!(app.pending_after_save.is_some());
+        assert!(app.tabs.get(demo_id).expect("demo tab").dirty());
+
+        let good_target = SaveTarget {
+            path: dir.path().join("before-exit.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "before-exit.gridmap".to_owned(),
+        };
+        let saved_path = good_target.path.clone();
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: demo_id,
+                target: good_target,
+                title: "Перед выходом".to_owned(),
+            },
+        );
+        assert!(app.exit_requested);
+        assert!(!app.save_dialog.open);
+        assert_eq!(app.save_dialog.error, None);
+        assert!(app.pending_after_save.is_none());
+        assert_eq!(app.tabs.len(), 1, "exit does not remove tabs from the set");
+        assert!(saved_path.is_file());
+        let loaded = read_project_file(&saved_path).expect("saved atlas must load");
+        assert_eq!(loaded.project.title, "Перед выходом");
+        assert_eq!(loaded.project.locations.len(), 3);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Атлас сохранён: before-exit.gridmap"))
+        );
+        assert!(app.encoding.is_empty());
+    }
+
+    #[test]
+    fn task11_request_exit_save_switches_from_clean_active_to_first_dirty_tab() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Грязный демо"
+        ));
+        app.new_tab();
+        let clean_id = app.tabs.active_id().expect("clean tab");
+        assert_ne!(clean_id, demo_id);
+        assert!(!app.tabs.get(clean_id).expect("clean tab").dirty());
+        app.request_exit(&ctx);
+        let dialog = app.confirm.clone().expect("dirty tab must ask");
+        assert_eq!(
+            dialog.action,
+            ConfirmAction::CloseWindow {
+                dirty_titles: vec!["Грязный демо".to_owned()],
+            }
+        );
+        app.resolve_confirm(&ctx, ConfirmChoice::Save);
+        assert_eq!(
+            app.tabs.active_id(),
+            Some(demo_id),
+            "save must switch to the first dirty tab"
+        );
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, Some(demo_id));
+        assert_eq!(app.save_dialog.title, "Грязный демо");
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseWindow {
+                dirty_titles: vec!["Грязный демо".to_owned()],
+            })
+        );
+
+        let target = SaveTarget {
+            path: dir.path().join("dirty-demo.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "dirty-demo.gridmap".to_owned(),
+        };
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: demo_id,
+                target,
+                title: "Грязный демо".to_owned(),
+            },
+        );
+        assert!(app.exit_requested);
+        assert!(!app.save_dialog.open);
+        assert!(app.pending_after_save.is_none());
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs.active_id(), Some(demo_id));
+    }
+
+    // ------------------------------------------------------------------
+    // Открытие файлов
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_open_project_from_path_adds_tab_restores_state_and_activates_existing() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first_path = task11_write_project(dir.path(), "first.gridmap", "Первый атлас");
+        let second_path = task11_write_project(dir.path(), "second.gridmap", "Второй атлас");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        let first_id = app
+            .open_project_from_path(&ctx, first_path.clone())
+            .expect("valid project must open");
+        assert_ne!(first_id, demo_id);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs.active_id(), Some(first_id));
+        let expected_viewport = Viewport {
+            x: 111.0,
+            y: 222.0,
+            zoom: 1.25,
+        };
+        {
+            let tab = app.tabs.get(first_id).expect("opened tab");
+            assert_eq!(tab.project.title, "Первый атлас");
+            assert_eq!(tab.project.locations.len(), 1);
+            assert_eq!(tab.project.locations[0].title, "Локация Task 11");
+            assert!(tab.project.paths.is_empty());
+            assert!(tab.project.notes.is_empty());
+            assert_eq!(tab.current_path, Some(first_path.clone()));
+            assert_eq!(tab.saved_snapshot, Some(tab.project.clone()));
+            assert_eq!(tab.save_state(), SaveState::Saved);
+            assert!(!tab.dirty());
+            assert_eq!(status_text(tab), "Сохранено");
+            assert_eq!(tab.assets.len(), 1);
+            assert_eq!(tab.camera, Camera::from_viewport(&expected_viewport));
+            assert_eq!(tab.history.undo_len(), 0);
+        }
+        assert_eq!(window_title(&app.tabs), "Первый атлас — GridMapHelper");
+        assert!(app.error.is_none());
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Атлас «Первый атлас» открыт"))
+        );
+
+        let second_id = app
+            .open_project_from_path(&ctx, second_path.clone())
+            .expect("second project must open");
+        assert_ne!(second_id, first_id);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs.active_id(), Some(second_id));
+
+        // Reopening the first file activates the existing tab instead of adding one.
+        let reopened = app
+            .open_project_from_path(&ctx, first_path.clone())
+            .expect("existing tab must be activated");
+        assert_eq!(reopened, first_id);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs.active_id(), Some(first_id));
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Info, "Вкладка уже открыта"))
+        );
+
+        // An equivalent path with a "." segment resolves to the same open tab.
+        let detour = dir.path().join(".").join("first.gridmap");
+        let reopened_detour = app
+            .open_project_from_path(&ctx, detour)
+            .expect("canonical path must match the open tab");
+        assert_eq!(reopened_detour, first_id);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs.active_id(), Some(first_id));
+        assert_eq!(
+            app.tabs.get(first_id).expect("opened tab").current_path,
+            Some(first_path)
+        );
+    }
+
+    #[test]
+    fn task11_open_project_from_path_errors_leave_tabs_unchanged() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Грязный демо"
+        ));
+        let titles_before: Vec<String> = app
+            .tabs
+            .tabs()
+            .iter()
+            .map(|tab| tab.display_title().to_owned())
+            .collect();
+        let projects_before: Vec<Project> = app
+            .tabs
+            .tabs()
+            .iter()
+            .map(|tab| tab.project.clone())
+            .collect();
+        let active_before = app.tabs.active_id();
+
+        let missing = dir.path().join("missing.gridmap");
+        let error = app
+            .open_project_from_path(&ctx, missing.clone())
+            .expect_err("missing file must fail");
+        assert!(error.contains("Не удалось открыть атлас"));
+        assert!(error.contains("missing.gridmap"));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs.active_id(), active_before);
+        assert_eq!(
+            app.tabs
+                .tabs()
+                .iter()
+                .map(|tab| tab.display_title().to_owned())
+                .collect::<Vec<_>>(),
+            titles_before
+        );
+        assert_eq!(
+            app.tabs
+                .tabs()
+                .iter()
+                .map(|tab| tab.project.clone())
+                .collect::<Vec<_>>(),
+            projects_before
+        );
+        let dialog = app
+            .error
+            .as_ref()
+            .expect("open failure must set the error dialog");
+        assert_eq!(dialog.title, "Не удалось открыть атлас");
+        assert!(dialog.message.contains("Открытые вкладки не изменены"));
+        assert!(
+            dialog
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains("missing.gridmap"))
+        );
+        assert!(app.toasts.is_empty());
+
+        app.error = None;
+        let corrupt = dir.path().join("corrupt.gridmap");
+        std::fs::write(&corrupt, "{ not valid json").expect("corrupt file must be written");
+        let error = app
+            .open_project_from_path(&ctx, corrupt)
+            .expect_err("corrupt file must fail");
+        assert!(error.contains("Не удалось открыть атлас"));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs.active_id(), active_before);
+        assert!(app.tabs.get(demo_id).expect("demo tab").dirty());
+        let dialog = app
+            .error
+            .as_ref()
+            .expect("corrupt file must set the error dialog");
+        assert_eq!(dialog.title, "Не удалось открыть атлас");
+        assert!(dialog.details.is_some());
+        assert!(app.toasts.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // Окно сохранения и handle_save_action
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_open_save_dialog_prefills_title_mode_folder_and_progress() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Атлас Мастера"
+        ));
+        app.open_save_dialog();
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, Some(demo_id));
+        assert_eq!(app.save_dialog.title, "Атлас Мастера");
+        assert_eq!(app.save_dialog.mode, SaveMode::NewFile);
+        assert_eq!(app.save_dialog.folder, None);
+        assert_eq!(app.save_dialog.file_name, "atlas-mastera");
+        assert!(!app.save_dialog.name_edited);
+        assert!(!app.save_dialog.overwrite_pending);
+        assert_eq!(app.save_dialog.error, None);
+        assert_eq!(
+            (
+                app.save_dialog.encoding_completed,
+                app.save_dialog.encoding_total
+            ),
+            (0, 0)
+        );
+        assert!(app.save_dialog.recent_folders.is_empty());
+        // Encoding progress and recent folders are passed into the dialog.
+        app.recent_folders = vec![dir.path().join("missing-recent"), dir.path().to_path_buf()];
+        app.encoding.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 1,
+                total: 3,
+            },
+        );
+        app.tabs
+            .get_mut(demo_id)
+            .expect("demo tab")
+            .assets
+            .values_mut()
+            .next()
+            .expect("demo asset")
+            .status = AssetStatus::Encoding;
+        app.open_save_dialog();
+        assert_eq!(
+            app.save_dialog.folder.as_deref(),
+            Some(dir.path()),
+            "non-existent recent folders are skipped"
+        );
+        assert_eq!(
+            (
+                app.save_dialog.encoding_completed,
+                app.save_dialog.encoding_total
+            ),
+            (1, 3)
+        );
+        assert_eq!(app.save_dialog.recent_folders, app.recent_folders);
+        assert_eq!(app.ui.encoding, None);
+        app.handle_save_action(&ctx, SaveDialogAction::Cancel);
+        assert!(!app.save_dialog.open);
+    }
+
+    #[test]
+    fn task11_handle_save_action_success_updates_tab_history_recent_and_toast() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Исходное имя"
+        ));
+        app.recent_folders = vec![dir.path().to_path_buf()];
+        app.open_save_dialog();
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, Some(demo_id));
+        assert_eq!(app.save_dialog.title, "Исходное имя");
+        assert_eq!(app.save_dialog.mode, SaveMode::NewFile);
+        assert_eq!(app.save_dialog.folder.as_deref(), Some(dir.path()));
+        assert_eq!(app.save_dialog.file_name, "ishodnoe-imya");
+        assert_eq!(
+            app.save_dialog.recent_folders,
+            vec![dir.path().to_path_buf()]
+        );
+        let target = plan_save(&app.save_dialog, app.tabs.active().expect("demo tab"))
+            .expect("valid save plan");
+        assert_eq!(target.path, dir.path().join("ishodnoe-imya.gridmap"));
+        let saved_path = target.path.clone();
+        // The dialog title is applied to the project only when saving succeeds.
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: demo_id,
+                target,
+                title: "Новое имя атласа".to_owned(),
+            },
+        );
+        assert!(!app.save_dialog.open);
+        assert_eq!(app.save_dialog.error, None);
+        assert!(app.pending_after_save.is_none());
+        assert!(app.error.is_none());
+        assert!(!app.exit_requested);
+
+        let camera = app.tabs.get(demo_id).expect("demo tab").camera;
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project.title, "Новое имя атласа");
+            assert_eq!(tab.current_path, Some(saved_path.clone()));
+            assert_eq!(tab.saved_snapshot, Some(tab.project.clone()));
+            assert_eq!(tab.save_state(), SaveState::Saved);
+            assert!(!tab.dirty());
+            assert_eq!(status_text(tab), "Сохранено");
+            assert_eq!(tab.history.undo_len(), 2);
+        }
+        assert_eq!(window_title(&app.tabs), "Новое имя атласа — GridMapHelper");
+        let loaded = read_project_file(&saved_path).expect("saved file must load");
+        assert_eq!(
+            loaded.project,
+            app.tabs.get(demo_id).expect("demo tab").project
+        );
+        assert_eq!(loaded.viewport, Some(camera.to_viewport()));
+        assert_eq!(loaded.assets.len(), 3);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Атлас сохранён: ishodnoe-imya.gridmap"))
+        );
+        assert_eq!(app.recent_folders.first(), Some(&dir.path().to_path_buf()));
+
+        // Undo reverts the title rename and makes the saved tab dirty; redo returns to Saved.
+        app.undo_active();
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project.title, "Исходное имя");
+            assert_eq!(tab.save_state(), SaveState::Dirty);
+            assert!(tab.dirty());
+            assert_eq!(status_text(tab), "Есть несохранённые изменения");
+        }
+        assert_eq!(window_title(&app.tabs), "Исходное имя • — GridMapHelper");
+        app.redo_active();
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project.title, "Новое имя атласа");
+            assert_eq!(tab.save_state(), SaveState::Saved);
+            assert!(!tab.dirty());
+        }
+
+        // A second open now defaults to Current mode with the saved folder pre-filled.
+        app.open_save_dialog();
+        assert_eq!(app.save_dialog.mode, SaveMode::Current);
+        assert_eq!(app.save_dialog.folder.as_deref(), Some(dir.path()));
+        assert!(app.save_dialog.open);
+        app.handle_save_action(&ctx, SaveDialogAction::Cancel);
+        assert!(!app.save_dialog.open);
+    }
+
+    #[test]
+    fn task11_handle_save_action_write_error_keeps_dialog_and_tab() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Черновик с ошибкой"
+        ));
+        app.open_save_dialog();
+        app.save_dialog.folder = Some(dir.path().to_path_buf());
+        app.save_dialog.file_name = "atlas".to_owned();
+        let project_before = app.tabs.get(demo_id).expect("demo tab").project.clone();
+        let camera_before = app.tabs.get(demo_id).expect("demo tab").camera;
+        let target = SaveTarget {
+            path: dir.path().join("no-such").join("atlas.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "atlas.gridmap".to_owned(),
+        };
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id: demo_id,
+                target,
+                title: "Другое имя".to_owned(),
+            },
+        );
+        assert!(app.save_dialog.open);
+        assert!(!app.save_dialog.overwrite_pending);
+        let error = app.save_dialog.error.clone().expect("inline save error");
+        assert!(
+            error.starts_with("Не удалось сохранить атлас:"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(app.pending_after_save, None);
+        assert!(app.toasts.is_empty());
+        assert!(app.error.is_none());
+        assert_eq!(app.save_dialog.tab_id, Some(demo_id));
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project, project_before);
+            assert_eq!(tab.current_path, None);
+            assert_eq!(tab.saved_snapshot, None);
+            assert_eq!(tab.camera, camera_before);
+            assert_eq!(tab.save_state(), SaveState::Draft);
+            assert!(tab.dirty());
+            assert_eq!(tab.history.undo_len(), 1);
+        }
+        assert!(!dir.path().join("no-such").exists());
+        assert!(!dir.path().join("atlas.gridmap").exists());
+    }
+
+    #[test]
+    fn task11_handle_save_action_cancel_and_none_do_not_touch_project() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        assert!(set_project_title(
+            app.tabs.get_mut(demo_id).expect("demo tab"),
+            "Черновик для отмены"
+        ));
+        let project_before = app.tabs.get(demo_id).expect("demo tab").project.clone();
+        app.recent_folders = vec![dir.path().to_path_buf()];
+        app.open_save_dialog();
+        assert!(app.save_dialog.open);
+        app.save_dialog.file_name = "cancelled".to_owned();
+        app.save_dialog.overwrite_pending = true;
+        app.save_dialog.error = Some("старая ошибка".to_owned());
+        app.save_dialog.name_edited = true;
+        app.pending_after_save = Some(ConfirmAction::CloseTab(demo_id));
+        app.handle_save_action(&ctx, SaveDialogAction::None);
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.error.as_deref(), Some("старая ошибка"));
+        assert!(app.save_dialog.overwrite_pending);
+        assert_eq!(
+            app.pending_after_save,
+            Some(ConfirmAction::CloseTab(demo_id))
+        );
+        app.handle_save_action(&ctx, SaveDialogAction::Cancel);
+        assert!(!app.save_dialog.open);
+        assert_eq!(app.save_dialog.error, None);
+        assert!(!app.save_dialog.overwrite_pending);
+        assert!(!app.save_dialog.name_edited);
+        assert!(app.pending_after_save.is_none());
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project, project_before);
+            assert_eq!(tab.current_path, None);
+            assert_eq!(tab.saved_snapshot, None);
+            assert!(tab.dirty());
+        }
+        assert!(!dir.path().join("cancelled.gridmap").exists());
+        assert!(app.recent_folders.contains(&dir.path().to_path_buf()));
+    }
+
+    // ------------------------------------------------------------------
+    // Импорт изображений
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_import_png_adds_location_asset_history_and_completes_avif_encoding() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        let project_before = app.tabs.get(demo_id).expect("demo tab").project.clone();
+        let camera_before = app.tabs.get(demo_id).expect("demo tab").camera;
+        let world_center = camera_before.screen_to_world([550.0, 350.0]);
+        // last_viewport is 1100x700, three demo locations → cascade (3 % 6) * 28.
+        let expected_x = world_center[0] - 170.0 + 84.0;
+        let expected_y = world_center[1] - 170.0 + 84.0;
+        let bytes = task11_png_bytes();
+        let data_url = encode_data_url("image/png", &bytes);
+        let asset_id = asset_id_for_bytes(&bytes);
+
+        let location_id = app
+            .import_image_bytes(&bytes, "Новая карта")
+            .expect("PNG import must succeed");
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project.locations.len(), 4);
+            let location = tab.project.locations.last().expect("new location");
+            assert_eq!(location.id, location_id);
+            assert_eq!(location.title, "Новая карта");
+            assert_eq!(location.image, asset_id);
+            assert_eq!(location.description, "");
+            assert!(location.anchors.is_empty());
+            assert_eq!(location.z_index, 0);
+            assert_eq!(location.group_id, None);
+            task11_assert_close(location.width, 340.0);
+            task11_assert_close(location.aspect, 1.0);
+            task11_assert_close(location.x, expected_x);
+            task11_assert_close(location.y, expected_y);
+            assert_eq!(tab.selection, Selection::Location(location_id.clone()));
+            assert_eq!(tab.history.undo_len(), 1);
+            assert_eq!(tab.history.redo_len(), 0);
+            assert_eq!(tab.assets.len(), 4);
+            let asset = tab.assets.get(&asset_id).expect("imported asset");
+            assert_eq!(asset.id, asset_id);
+            assert_eq!(asset.content_hash, content_hash(&bytes));
+            assert_eq!(asset.original_data_url, data_url);
+            assert_eq!(asset.avif_data_url, None);
+            assert_eq!((asset.width, asset.height), (4, 4));
+            assert_eq!(asset.thumbnail, None);
+            assert_eq!(asset.status, AssetStatus::Encoding);
+        }
+        assert_eq!(app.active_encoding(), Some((0, 1)));
+
+        assert!(
+            app.worker_pool.wait_idle(Duration::from_secs(30)),
+            "AVIF encoding must finish"
+        );
+        app.poll_worker_events(&ctx);
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            let encoded = tab.assets.get(&asset_id).expect("encoded asset");
+            assert_eq!(encoded.status, AssetStatus::Ready);
+            let avif_url = encoded
+                .avif_data_url
+                .as_deref()
+                .expect("AVIF data URL must be set");
+            assert!(avif_url.starts_with("data:image/avif;base64,"));
+            let thumbnail = encoded
+                .thumbnail
+                .as_ref()
+                .expect("thumbnail must be produced");
+            assert_eq!((thumbnail.width, thumbnail.height), (4, 4));
+            assert_eq!(encoded.original_data_url, data_url);
+        }
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(
+            app.encoding.get(&demo_id),
+            Some(&EncodingProgress {
+                completed: 1,
+                total: 1,
+            })
+        );
+        assert!(app.toasts.is_empty(), "successful encoding pushes no toast");
+
+        // Undo removes the location but keeps the asset for redo while the tab is open.
+        app.undo_active();
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project, project_before);
+            assert_eq!(tab.history.undo_len(), 0);
+            assert_eq!(tab.history.redo_len(), 1);
+            let kept = tab
+                .assets
+                .get(&asset_id)
+                .expect("asset stays in the store after undo");
+            assert_eq!(kept.status, AssetStatus::Ready);
+        }
+        app.redo_active();
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project.locations.len(), 4);
+            assert!(
+                tab.project
+                    .locations
+                    .iter()
+                    .any(|location| location.id == location_id)
+            );
+            assert_eq!(tab.history.undo_len(), 1);
+            assert_eq!(tab.history.redo_len(), 0);
+        }
+    }
+
+    #[test]
+    fn task11_import_image_bytes_rejects_empty_oversized_and_corrupt_without_changes() {
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        let project_before = app.tabs.get(demo_id).expect("demo tab").project.clone();
+
+        let error = app
+            .import_image_bytes(&[], "Пусто")
+            .expect_err("empty bytes must be rejected");
+        assert_eq!(error, "файл пуст");
+
+        let huge = vec![0u8; MAX_IMAGE_BYTES + 1];
+        let error = app
+            .import_image_bytes(&huge, "Гигант")
+            .expect_err("oversized bytes must be rejected");
+        drop(huge);
+        assert!(error.contains("превышает лимит"));
+        assert!(error.contains(&MAX_IMAGE_BYTES.to_string()));
+
+        let error = app
+            .import_image_bytes(b"not an image", "Мусор")
+            .expect_err("unknown format must be rejected");
+        assert!(error.contains("неподдерживаемый формат"));
+
+        let mut truncated = task11_png_bytes();
+        truncated.truncate(24);
+        let error = app
+            .import_image_bytes(&truncated, "Битый PNG")
+            .expect_err("corrupt PNG must be rejected");
+        assert!(error.contains("не удалось декодировать изображение"));
+
+        {
+            let tab = app.tabs.get(demo_id).expect("demo tab");
+            assert_eq!(tab.project, project_before);
+            assert_eq!(tab.assets.len(), 3);
+            assert_eq!(tab.history.undo_len(), 0);
+            assert_eq!(tab.history.redo_len(), 0);
+        }
+        assert!(app.toasts.is_empty());
+        assert!(app.error.is_none());
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(app.worker_pool.active_jobs(), 0);
+
+        // No open tab is also an error, not a panic.
+        assert!(app.tabs.force_close_tab(demo_id));
+        assert!(app.tabs.is_empty());
+        let error = app
+            .import_image_bytes(&task11_png_bytes(), "Без вкладки")
+            .expect_err("import without a tab must fail");
+        assert_eq!(error, "нет открытой вкладки");
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn task11_import_image_bytes_deduplicates_bytes_and_uses_default_title() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        let bytes = task11_png_bytes();
+        let asset_id = asset_id_for_bytes(&bytes);
+        let first_id = app
+            .import_image_bytes(&bytes, "Первая карта")
+            .expect("first import must succeed");
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+
+        let second_id = app
+            .import_image_bytes(&bytes, "   ")
+            .expect("duplicate import must reuse the existing asset");
+        assert_ne!(first_id, second_id);
+        let tab = app.tabs.get(demo_id).expect("demo tab");
+        assert_eq!(tab.project.locations.len(), 5);
+        let first = tab
+            .project
+            .locations
+            .iter()
+            .find(|location| location.id == first_id)
+            .expect("first location");
+        let second = tab
+            .project
+            .locations
+            .iter()
+            .find(|location| location.id == second_id)
+            .expect("second location");
+        assert_eq!(first.title, "Первая карта");
+        assert_eq!(second.title, "Новая локация");
+        assert_eq!(first.image, asset_id);
+        assert_eq!(second.image, asset_id);
+        assert_eq!(
+            tab.assets.len(),
+            4,
+            "identical bytes must not create a second asset"
+        );
+        assert_eq!(tab.history.undo_len(), 2);
+        let asset = tab.assets.get(&asset_id).expect("deduplicated asset");
+        assert_eq!(asset.status, AssetStatus::Ready);
+        assert!(asset.avif_data_url.is_some());
+        assert_eq!(app.worker_pool.active_jobs(), 0);
+        assert_eq!(app.active_encoding(), None);
+        assert!(app.toasts.is_empty());
+    }
+
+    #[test]
+    fn task11_import_image_bytes_at_location_limit_rolls_back_asset() {
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        let project = Project {
+            title: "Лимит локаций".to_owned(),
+            locations: (0..MAX_LOCATIONS)
+                .map(|index| Location {
+                    id: LocationId::from(format!("loc-limit-{index}")),
+                    title: format!("Локация {index}"),
+                    description: String::new(),
+                    image: AssetId::from("asset-limit"),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    aspect: 1.0,
+                    anchors: Vec::new(),
+                    z_index: 0,
+                    group_id: None,
+                })
+                .collect(),
+            paths: Vec::new(),
+            notes: Vec::new(),
+            groups: Vec::new(),
+        };
+        *app.tabs.active_mut().expect("demo tab") = AtlasTab::with_project(tab_id, project);
+
+        let error = app
+            .import_image_bytes(&task11_png_bytes(), "Сверх лимита")
+            .expect_err("location limit must reject the import");
+        assert!(error.contains("Достигнут лимит локаций"));
+        assert!(error.contains(&MAX_LOCATIONS.to_string()));
+        {
+            let tab = app.tabs.get(tab_id).expect("demo tab");
+            assert_eq!(tab.project.locations.len(), MAX_LOCATIONS);
+            assert!(
+                tab.assets.is_empty(),
+                "unused asset must be rolled back on limit failure"
+            );
+            assert_eq!(tab.history.undo_len(), 0);
+        }
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(app.worker_pool.active_jobs(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // poll_worker_events
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_poll_worker_events_applies_to_owning_tab_not_active_tab() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let first_id = app.tabs.active_id().expect("demo tab");
+        let bytes = task11_png_bytes();
+        let data_url = encode_data_url("image/png", &bytes);
+        let asset_id = {
+            let tab = app.tabs.active_mut().expect("demo tab");
+            insert_image_from_bytes(&mut tab.assets, &data_url, &bytes).expect("PNG must decode")
+        };
+        let token = {
+            let tab = app.tabs.active_mut().expect("demo tab");
+            app.worker_pool
+                .enqueue_encode_asset(first_id, &asset_id, &mut tab.assets)
+                .expect("pending asset must be enqueued")
+        };
+        assert_eq!(token.tab_id, first_id);
+        assert_eq!(
+            app.tabs
+                .active()
+                .expect("demo tab")
+                .assets
+                .get(&asset_id)
+                .expect("asset")
+                .status,
+            AssetStatus::Encoding
+        );
+        assert_eq!(app.active_encoding(), Some((0, 1)));
+
+        app.new_tab();
+        let second_id = app.tabs.active_id().expect("second tab");
+        assert_ne!(first_id, second_id);
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        {
+            let first = app.tabs.get(first_id).expect("first tab");
+            let encoded = first.assets.get(&asset_id).expect("encoded asset");
+            assert_eq!(encoded.status, AssetStatus::Ready);
+            assert!(
+                encoded
+                    .avif_data_url
+                    .as_deref()
+                    .is_some_and(|url| url.starts_with("data:image/avif;base64,"))
+            );
+            assert!(encoded.thumbnail.is_some());
+            let second = app.tabs.get(second_id).expect("second tab");
+            assert!(second.assets.is_empty());
+        }
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(
+            app.encoding.get(&first_id),
+            Some(&EncodingProgress {
+                completed: 1,
+                total: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn task11_poll_worker_events_marks_failed_asset_and_warns() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        let (asset_id, original_url) = {
+            let tab = app.tabs.active_mut().expect("demo tab");
+            let (id, asset) = tab.assets.iter_mut().next().expect("demo asset");
+            asset.status = AssetStatus::Encoding;
+            asset.avif_data_url = None;
+            (id.clone(), asset.original_data_url.clone())
+        };
+        let job =
+            app.worker_pool
+                .enqueue_encode(tab_id, asset_id.clone(), "data:image/png;base64,AAAA");
+        assert_eq!(job.tab_id, tab_id);
+        assert_eq!(app.active_encoding(), Some((0, 1)));
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+
+        let asset = app
+            .tabs
+            .get(tab_id)
+            .expect("demo tab")
+            .assets
+            .get(&asset_id)
+            .expect("asset");
+        assert_eq!(asset.status, AssetStatus::Failed);
+        assert_eq!(asset.avif_data_url, None);
+        assert_eq!(asset.original_data_url, original_url);
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(
+            app.encoding.get(&tab_id),
+            Some(&EncodingProgress {
+                completed: 1,
+                total: 1,
+            })
+        );
+        let toast = app.toasts.last().expect("failed encode must show a toast");
+        assert_eq!(toast.kind, ToastKind::Alert);
+        assert!(
+            toast
+                .message
+                .contains("Не удалось преобразовать изображение в AVIF")
+        );
+        assert!(toast.message.contains("исходный формат"));
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn task11_poll_worker_events_ignores_stale_generation_without_panic() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        let bytes = task11_png_bytes();
+        let data_url = encode_data_url("image/png", &bytes);
+        let asset_id = {
+            let tab = app.tabs.active_mut().expect("demo tab");
+            insert_image_from_bytes(&mut tab.assets, &data_url, &bytes).expect("PNG must decode")
+        };
+        {
+            let tab = app.tabs.active_mut().expect("demo tab");
+            app.worker_pool
+                .enqueue_encode_asset(tab_id, &asset_id, &mut tab.assets)
+                .expect("pending asset must be enqueued");
+        }
+        let new_generation = app.worker_pool.cancel_tab(tab_id);
+        assert!(!app.worker_pool.is_current(tab_id, new_generation - 1));
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        {
+            let asset = app
+                .tabs
+                .get(tab_id)
+                .expect("demo tab")
+                .assets
+                .get(&asset_id)
+                .expect("asset");
+            assert_eq!(
+                asset.status,
+                AssetStatus::Encoding,
+                "stale result must not be applied"
+            );
+            assert_eq!(asset.avif_data_url, None);
+        }
+        assert!(app.toasts.is_empty());
+        assert!(app.encoding.is_empty());
+        assert_eq!(app.worker_pool.active_jobs(), 0);
+        // Polling with no pending events is a safe no-op.
+        app.poll_worker_events(&ctx);
+        assert!(app.toasts.is_empty());
+        assert!(app.encoding.is_empty());
+    }
+
+    // ------------------------------------------------------------------
+    // handle_input_outcome и удаление из инспектора
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_handle_input_outcome_sets_flags_toast_and_respects_open_modal() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        app.ui.inspector_open = false;
+        let outcome = InputOutcome {
+            reveal_inspector: true,
+            toast: Some(Toast::info("Проверка тоста")),
+            repaint: true,
+            ..InputOutcome::default()
+        };
+        app.handle_input_outcome(&ctx, outcome);
+        assert!(app.ui.inspector_open);
+        assert!(!app.save_dialog.open);
+        assert_eq!(
+            app.toasts
+                .last()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Info, "Проверка тоста"))
+        );
+        assert_eq!(app.toasts.len(), 1);
+        app.handle_input_outcome(&ctx, InputOutcome::default());
+        assert_eq!(app.toasts.len(), 1);
+
+        // With a modal open, save/open/add-image requests are ignored (no rfd dialog opens).
+        app.open_save_dialog();
+        assert!(app.save_dialog.open);
+        app.save_dialog.error = Some("сохранённая ошибка".to_owned());
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                save_requested: true,
+                open_requested: true,
+                add_image_requested: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.error.as_deref(), Some("сохранённая ошибка"));
+        assert_eq!(app.toasts.len(), 1);
+
+        // Without a modal, save_requested opens the save dialog.
+        app.handle_save_action(&ctx, SaveDialogAction::Cancel);
+        assert!(!app.save_dialog.open);
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                save_requested: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.error, None);
+        assert_eq!(app.save_dialog.tab_id, app.tabs.active_id());
+
+        // An open error modal also blocks open/add-image requests.
+        app.handle_save_action(&ctx, SaveDialogAction::Cancel);
+        app.error = Some(ErrorDialog::new("Ошибка", "Текст ошибки"));
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                open_requested: true,
+                add_image_requested: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert!(!app.save_dialog.open);
+        assert!(app.error.is_some());
+        assert_eq!(app.tabs.len(), 1);
+    }
+
+    #[test]
+    fn task11_request_inspector_delete_location_and_anchor_use_confirmation_then_apply() {
+        let mut tab = super::tab();
+        let mut state = CanvasState::new();
+        let location_id = super::loc_id("loc-a");
+        let before = tab.project.clone();
+        let outcome = request_inspector_delete(
+            &mut tab,
+            &mut state,
+            InspectorDeleteRequest::Location(location_id.clone()),
+        );
+        assert!(outcome.repaint);
+        assert!(outcome.toast.is_none());
+        assert_eq!(
+            tab.project, before,
+            "request must not delete before confirmation"
+        );
+        assert_eq!(tab.history.undo_len(), 0);
+        let pending = state
+            .pending_delete
+            .clone()
+            .expect("location deletion must ask for confirmation");
+        assert_eq!(pending.action, DeleteAction::Location(location_id.clone()));
+        assert_eq!(pending.title, "Удалить локацию «Старый перевал»?");
+        assert_eq!(pending.confirm_label, "Удалить локацию");
+        assert_eq!(pending.cancel_label, "Отмена");
+        assert!(pending.message.contains("2 точки"));
+        assert!(pending.message.contains("1 путь"));
+        assert!(pending.message.contains("отменить"));
+
+        let cancel = cancel_pending_delete(&mut state);
+        assert!(cancel.repaint);
+        assert!(state.pending_delete.is_none());
+        assert_eq!(tab.project, before);
+        assert_eq!(tab.history.undo_len(), 0);
+
+        let again = request_inspector_delete(
+            &mut tab,
+            &mut state,
+            InspectorDeleteRequest::Location(location_id.clone()),
+        );
+        assert!(again.repaint);
+        assert!(state.pending_delete.is_some());
+        let confirmed = confirm_pending_delete(&mut tab, &mut state);
+        assert!(confirmed.repaint);
+        assert_eq!(
+            confirmed
+                .toast
+                .as_ref()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Локация удалена"))
+        );
+        assert!(state.pending_delete.is_none());
+        assert!(
+            tab.project
+                .locations
+                .iter()
+                .all(|location| location.id != location_id)
+        );
+        assert_eq!(tab.project.locations.len(), 1);
+        assert!(tab.project.paths.is_empty());
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(tab.project.locations.len(), 2);
+        assert_eq!(tab.project.paths.len(), 1);
+
+        // Anchor with an attached path asks; anchor without paths deletes immediately.
+        let mut tab = super::tab();
+        let mut state = CanvasState::new();
+        let anchor_id = super::pin("pin-a");
+        let before = tab.project.clone();
+        let outcome = request_inspector_delete(
+            &mut tab,
+            &mut state,
+            InspectorDeleteRequest::Anchor(anchor_id.clone()),
+        );
+        assert!(outcome.repaint);
+        assert_eq!(tab.project, before);
+        let pending = state
+            .pending_delete
+            .clone()
+            .expect("attached path requires confirmation");
+        assert_eq!(pending.action, DeleteAction::Anchor(anchor_id.clone()));
+        assert_eq!(pending.title, "Удалить точку привязки?");
+        assert!(pending.message.contains("Северные ворота"));
+        assert!(pending.message.contains("1 путь"));
+        let confirmed = confirm_pending_delete(&mut tab, &mut state);
+        assert!(confirmed.repaint);
+        assert_eq!(
+            confirmed.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("Точка и связанные пути удалены")
+        );
+        assert!(
+            tab.project
+                .locations
+                .iter()
+                .flat_map(|location| location.anchors.iter())
+                .all(|anchor| anchor.id != anchor_id)
+        );
+        assert!(tab.project.paths.is_empty());
+        assert_eq!(tab.history.undo_len(), 1);
+
+        let mut tab = super::tab();
+        let mut state = CanvasState::new();
+        let free_anchor = super::pin("pin-b");
+        let outcome = request_inspector_delete(
+            &mut tab,
+            &mut state,
+            InspectorDeleteRequest::Anchor(free_anchor.clone()),
+        );
+        assert!(outcome.repaint);
+        assert!(state.pending_delete.is_none());
+        assert_eq!(
+            outcome
+                .toast
+                .as_ref()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Точка удалена"))
+        );
+        assert!(
+            tab.project
+                .locations
+                .iter()
+                .flat_map(|location| location.anchors.iter())
+                .all(|anchor| anchor.id != free_anchor)
+        );
+        assert_eq!(tab.history.undo_len(), 1);
+        assert_eq!(tab.project.paths.len(), 1, "unrelated path stays");
+
+        // Deleting a location with an attached note detaches the note.
+        let mut demo = demo_tab(TabId::new(7));
+        let mut demo_state = CanvasState::new();
+        let pass_id = LocationId::from(DEMO_PASS_ID);
+        let outcome = request_inspector_delete(
+            &mut demo,
+            &mut demo_state,
+            InspectorDeleteRequest::Location(pass_id.clone()),
+        );
+        assert!(outcome.repaint);
+        assert!(demo_state.pending_delete.is_some());
+        let confirmed = confirm_pending_delete(&mut demo, &mut demo_state);
+        assert!(confirmed.repaint);
+        assert!(
+            demo.project
+                .locations
+                .iter()
+                .all(|location| location.id != pass_id)
+        );
+        let rumor = demo
+            .project
+            .notes
+            .iter()
+            .find(|note| note.id.as_str() == DEMO_RUMOR_NOTE_ID)
+            .expect("attached note must remain after deleting its location");
+        assert!(rumor.attachment.is_none());
+    }
+
+    #[test]
+    fn task11_request_inspector_delete_path_note_and_unknown_are_immediate_or_noops() {
+        let mut tab = super::tab();
+        let mut state = CanvasState::new();
+        let path = super::path_id("way-1");
+        let outcome =
+            request_inspector_delete(&mut tab, &mut state, InspectorDeleteRequest::Path(path));
+        assert!(outcome.repaint);
+        assert!(state.pending_delete.is_none());
+        assert_eq!(
+            outcome
+                .toast
+                .as_ref()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Путь удалён"))
+        );
+        assert!(tab.project.paths.is_empty());
+        assert_eq!(tab.history.undo_len(), 1);
+
+        let mut tab = super::tab();
+        let mut state = CanvasState::new();
+        let note = super::note_id("note-1");
+        let outcome =
+            request_inspector_delete(&mut tab, &mut state, InspectorDeleteRequest::Note(note));
+        assert!(outcome.repaint);
+        assert!(state.pending_delete.is_none());
+        assert_eq!(
+            outcome
+                .toast
+                .as_ref()
+                .map(|toast| (toast.kind, toast.message.as_str())),
+            Some((ToastKind::Success, "Заметка удалена"))
+        );
+        assert_eq!(tab.project.notes.len(), 1);
+        assert_eq!(tab.history.undo_len(), 1);
+
+        let mut tab = super::tab();
+        let mut state = CanvasState::new();
+        let before = tab.project.clone();
+        for request in [
+            InspectorDeleteRequest::Location(super::loc_id("missing")),
+            InspectorDeleteRequest::Anchor(super::pin("missing")),
+            InspectorDeleteRequest::Path(super::path_id("missing")),
+            InspectorDeleteRequest::Note(super::note_id("missing")),
+        ] {
+            let outcome = request_inspector_delete(&mut tab, &mut state, request);
+            assert_eq!(outcome, InputOutcome::default());
+            assert!(state.pending_delete.is_none());
+        }
+        assert_eq!(tab.project, before);
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+}

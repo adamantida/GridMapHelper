@@ -21,15 +21,14 @@ use crate::assets::AssetStore;
 use crate::canvas::text::{self, TextRole, TextWrap};
 use crate::canvas::texture_cache::{TextureCache, VISIBILITY_MARGIN_WORLD};
 use crate::geometry::base::{
-    DEFAULT_BEND, NOTE_MIN_TEXT_HEIGHT, NOTE_WIDTH, Rect as WorldRect, anchor_world_pos,
-    anchor_world_pos_by_id, cubic_curve, location_card_rect, location_frame_rect,
-    location_image_rect, resize_handle_center,
+    DEFAULT_BEND, NOTE_WIDTH, Rect as WorldRect, anchor_world_pos, anchor_world_pos_by_id,
+    cubic_curve, location_card_rect, location_frame_rect, location_image_rect,
+    resize_handle_center,
 };
 use crate::geometry::camera::Camera;
 use crate::geometry::labels::{
-    LABEL_DURATION_MAX_WIDTH, LABEL_DURATION_MIN_WIDTH, LABEL_DURATION_PLACEHOLDER,
-    LABEL_EXTRA_WIDTH, LABEL_HEIGHT, LABEL_NAME_MAX_WIDTH, LABEL_NAME_MIN_WIDTH,
-    LABEL_NAME_PLACEHOLDER, LABEL_PADDING, PathLabel, choose_label_pos,
+    LABEL_DURATION_PLACEHOLDER, LABEL_EXTRA_WIDTH, LABEL_HEIGHT, LABEL_NAME_PLACEHOLDER,
+    LABEL_PADDING, PathLabel, choose_label_pos,
 };
 use crate::geometry::path::{PathGeometry, path_geometry, resolved_waypoint_positions};
 use crate::model::{
@@ -40,6 +39,13 @@ use crate::theme::palette::{
     self, ANCHOR_DOT_RADIUS, ANCHOR_RADIUS, ATLAS_MASTER, DOT_GRID_SPACING, FRAME_INNER_RADIUS,
     FRAME_MEDIA_RADIUS, FRAME_RADIUS, GROUP_FRAME_PAD, GROUP_FRAME_RADIUS, NOTE_RADIUS,
     PLAQUE_MARK_RADIUS, PLAQUE_RADIUS, RESIZE_HANDLE_RADIUS, WAYPOINT_RADIUS, with_alpha,
+};
+
+use super::layout::{
+    self, LOCATION_TITLE_PLACEHOLDER, NOTE_BODY_PLACEHOLDER, NOTE_FOOTER_BORDER,
+    NOTE_FOOTER_MARGIN_TOP, NOTE_FOOTER_PAD_TOP, NOTE_HEAD_HEIGHT, NOTE_PAD_TOP, NOTE_PAD_X,
+    NOTE_TEXT_WIDTH, NOTE_TITLE_PLACEHOLDER, label_part_widths, note_body_box_height,
+    note_total_height,
 };
 
 // ----------------------------------------------------------------------
@@ -550,38 +556,6 @@ fn union_opt(current: Option<Rect>, rect: Rect) -> Option<Rect> {
 // ----------------------------------------------------------------------
 // Подписи путей
 // ----------------------------------------------------------------------
-
-/// Ширины полей названия и времени подписи в базовых точках (zoom = 1).
-fn label_part_widths(ctx: &Context, path: &Path) -> (f32, f32) {
-    let name = if path.name.is_empty() {
-        LABEL_NAME_PLACEHOLDER
-    } else {
-        path.name.as_str()
-    };
-    let duration = if path.duration.is_empty() {
-        LABEL_DURATION_PLACEHOLDER
-    } else {
-        path.duration.as_str()
-    };
-    let name_width =
-        (text::measure_text(ctx, name, TextRole::PathName.style(), 1.0, TextWrap::none())
-            .x
-            .ceil()
-            + LABEL_PADDING)
-            .clamp(LABEL_NAME_MIN_WIDTH, LABEL_NAME_MAX_WIDTH);
-    let duration_width = (text::measure_text(
-        ctx,
-        duration,
-        TextRole::PathDuration.style(),
-        1.0,
-        TextWrap::none(),
-    )
-    .x
-    .ceil()
-        + LABEL_PADDING)
-        .clamp(LABEL_DURATION_MIN_WIDTH, LABEL_DURATION_MAX_WIDTH);
-    (name_width, duration_width)
-}
 
 fn measured_label_size(ctx: &Context, path: &Path) -> [f32; 2] {
     let (name_width, duration_width) = label_part_widths(ctx, path);
@@ -1241,15 +1215,15 @@ fn location_plaque_layout(
 ) -> PlaqueLayout {
     let p = &ATLAS_MASTER;
     let zoom = view.zoom();
-    let plaque_left = image.left() + 4.0 * zoom;
-    let plaque_width = (image.width() - 8.0 * zoom).max(1.0);
-    let plaque_top = image.bottom() + 2.0 * zoom;
-    let text_width_base = (location.width - 57.0).max(24.0);
+    let plaque_left = image.left() + layout::PLAQUE_PAD_X * zoom;
+    let plaque_width = (image.width() - 2.0 * layout::PLAQUE_PAD_X * zoom).max(1.0);
+    let plaque_top = image.bottom() + layout::PLAQUE_TOP_GAP * zoom;
+    let text_width_base = (location.width - layout::PLAQUE_TEXT_SIDE_INSET).max(24.0);
 
     let title_style = TextRole::LocationTitle.style();
     let title_empty = location.title.is_empty();
     let title_text = if title_empty {
-        "Название локации…"
+        LOCATION_TITLE_PLACEHOLDER
     } else {
         location.title.as_str()
     };
@@ -1277,7 +1251,7 @@ fn location_plaque_layout(
         ))
     };
 
-    let pad_top = 9.0 * zoom;
+    let pad_top = layout::PLAQUE_TEXT_TOP * zoom;
     let title_height = title.size().y;
     let desc_height = desc
         .as_ref()
@@ -1287,7 +1261,7 @@ fn location_plaque_layout(
         pos2(plaque_left, plaque_top),
         vec2(plaque_width, plaque_height),
     );
-    let title_pos = pos2(rect.left() + 37.0 * zoom, rect.top() + pad_top);
+    let title_pos = layout::location_title_screen_pos(image, zoom);
     let desc_pos = pos2(title_pos.x, title_pos.y + title_height + 2.0 * zoom);
     let mark = Rect::from_min_size(
         pos2(rect.left() + 11.0 * zoom, rect.top() + 12.0 * zoom),
@@ -1562,59 +1536,6 @@ fn draw_frame_corners(painter: &Painter, frame: Rect, zoom: f32) {
 // Заметки
 // ----------------------------------------------------------------------
 
-const NOTE_PAD_X: f32 = 14.0;
-const NOTE_PAD_TOP: f32 = 12.0;
-const NOTE_PAD_BOTTOM: f32 = 10.0;
-const NOTE_HEAD_HEIGHT: f32 = 24.0;
-const NOTE_HEAD_GAP: f32 = 5.0;
-const NOTE_TITLE_PAD_Y: f32 = 1.0;
-const NOTE_TITLE_MARGIN_BOTTOM: f32 = 2.0;
-const NOTE_BODY_PAD_Y: f32 = 3.0;
-const NOTE_FOOTER_MARGIN_TOP: f32 = 8.0;
-const NOTE_FOOTER_PAD_TOP: f32 = 7.0;
-const NOTE_FOOTER_BORDER: f32 = 1.0;
-const NOTE_TEXT_WIDTH: f32 = NOTE_WIDTH - NOTE_PAD_X * 2.0;
-
-fn note_body_box_height(ctx: &Context, note: &Note, zoom: f32) -> f32 {
-    if note.text.is_empty() {
-        return NOTE_MIN_TEXT_HEIGHT * zoom;
-    }
-    let galley = text::layout_text(
-        ctx,
-        &note.text,
-        TextRole::NoteBody.style(),
-        zoom,
-        Color32::WHITE,
-        TextWrap {
-            max_width: NOTE_TEXT_WIDTH,
-            max_lines: None,
-            break_anywhere: true,
-        },
-    );
-    (galley.size().y + 2.0 * NOTE_BODY_PAD_Y * zoom).max(NOTE_MIN_TEXT_HEIGHT * zoom)
-}
-
-fn note_chrome_height() -> f32 {
-    let title = TextRole::NoteTitle.style();
-    let footer = TextRole::NoteFooter.style();
-    let title_box = title.base_size * title.line_height + 2.0 * NOTE_TITLE_PAD_Y;
-    let footer_line = footer.base_size * footer.line_height;
-    NOTE_PAD_TOP
-        + NOTE_HEAD_HEIGHT
-        + NOTE_HEAD_GAP
-        + title_box
-        + NOTE_TITLE_MARGIN_BOTTOM
-        + NOTE_FOOTER_MARGIN_TOP
-        + NOTE_FOOTER_BORDER
-        + NOTE_FOOTER_PAD_TOP
-        + footer_line
-        + NOTE_PAD_BOTTOM
-}
-
-fn note_total_height(ctx: &Context, note: &Note, zoom: f32) -> f32 {
-    note_chrome_height() * zoom + note_body_box_height(ctx, note, zoom)
-}
-
 fn note_card_screen_rect(ctx: &Context, view: ViewTransform, note: &Note) -> Rect {
     let height = note_total_height(ctx, note, view.zoom());
     Rect::from_min_size(
@@ -1720,13 +1641,10 @@ fn draw_note(
 
     // Заголовок (одна строка с многоточием).
     let title_style = TextRole::NoteTitle.style();
-    let title_box_top = head_top + (NOTE_HEAD_HEIGHT + NOTE_HEAD_GAP) * zoom;
-    let title_box_height =
-        (title_style.base_size * title_style.line_height + 2.0 * NOTE_TITLE_PAD_Y) * zoom;
-    let title_pos = pos2(content_left, title_box_top + NOTE_TITLE_PAD_Y * zoom);
+    let title_pos = layout::note_title_screen_pos(rect, zoom);
     let title_empty = note.title.is_empty();
     let title_text = if title_empty {
-        "Заголовок заметки…"
+        NOTE_TITLE_PLACEHOLDER
     } else {
         note.title.as_str()
     };
@@ -1750,14 +1668,14 @@ fn draw_note(
     painter.galley(title_pos, title, title_color);
 
     // Текст заметки (автовысота, минимум 44 px в базовых точках).
-    let body_top = title_box_top + title_box_height + NOTE_TITLE_MARGIN_BOTTOM * zoom;
+    let body_top = rect.top() + layout::note_body_top_offset() * zoom;
     let body_box_height = note_body_box_height(ctx, note, zoom);
-    let body_pos = pos2(content_left, body_top + NOTE_BODY_PAD_Y * zoom);
+    let body_pos = layout::note_body_screen_pos(rect, zoom);
     if note.text.is_empty() {
         let placeholder_color = colors.muted.gamma_multiply(0.8);
         let placeholder = text::layout_text(
             ctx,
-            "Добавьте описание…",
+            NOTE_BODY_PLACEHOLDER,
             TextRole::NoteBody.style(),
             zoom,
             placeholder_color,
@@ -1998,7 +1916,7 @@ fn draw_path_label(
     let width = label.size[0] * zoom;
     let height = label.size[1] * zoom;
     let center = view.pos(label.center);
-    let rect = Rect::from_center_size(center, vec2(width, height));
+    let rect = layout::path_label_rect(center, zoom, label.size);
     let radius = height * 0.5;
     if width <= 0.0 || height <= 0.0 {
         return;
@@ -2088,7 +2006,7 @@ fn draw_path_label(
             break_anywhere: true,
         },
     );
-    let name_pos = pos2(left + 28.0 * zoom, middle_y - name_galley.size().y * 0.5);
+    let name_pos = layout::path_label_name_pos(center, zoom, label.size, name_galley.size().y);
     painter.galley(name_pos, name_galley, name_color);
 
     // Разделитель «·».
@@ -2132,9 +2050,12 @@ fn draw_path_label(
             break_anywhere: true,
         },
     );
-    let duration_pos = pos2(
-        left + (44.0 + name_width) * zoom,
-        middle_y - duration_galley.size().y * 0.5,
+    let duration_pos = layout::path_label_duration_pos(
+        center,
+        zoom,
+        label.size,
+        name_width,
+        duration_galley.size().y,
     );
     painter.galley(duration_pos, duration_galley, duration_color);
 }
