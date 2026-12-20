@@ -7,67 +7,9 @@ use std::time::{Duration, Instant};
 use gridmap_helper::model::*;
 use gridmap_helper::routes::*;
 
-const EPS: f32 = 1.0e-3;
+mod support;
 
-fn assert_close(actual: f32, expected: f32, eps: f32, context: &str) {
-    assert!(
-        (actual - expected).abs() <= eps,
-        "{context}: expected {expected}, got {actual} (tolerance {eps})"
-    );
-}
-
-fn anchor(id: &str, u: f32, v: f32) -> Anchor {
-    Anchor {
-        id: AnchorId::from(id),
-        name: id.to_owned(),
-        u,
-        v,
-    }
-}
-
-fn location(id: &str, x: f32, y: f32, width: f32, aspect: f32, anchors: Vec<Anchor>) -> Location {
-    Location {
-        id: LocationId::from(id),
-        title: id.to_owned(),
-        description: String::new(),
-        image: AssetId::from(format!("asset-{id}")),
-        x,
-        y,
-        width,
-        aspect,
-        anchors,
-        z_index: DEFAULT_BLOCK_Z,
-        group_id: None,
-    }
-}
-
-fn path(id: &str, from: &str, to: &str, travel_hours: f32) -> Path {
-    Path {
-        id: PathId::from(id),
-        from: AnchorId::from(from),
-        to: AnchorId::from(to),
-        name: id.to_owned(),
-        duration: String::new(),
-        travel_hours,
-        kind: PathKind::Road,
-        shape: PathShape::Curved,
-        routing: PathRouting::Over,
-        bend: 0.0,
-        waypoints: Vec::new(),
-        description: String::new(),
-        z_index: DEFAULT_PATH_Z,
-    }
-}
-
-fn project(title: &str, locations: Vec<Location>, paths: Vec<Path>, notes: Vec<Note>) -> Project {
-    Project {
-        title: title.to_owned(),
-        locations,
-        paths,
-        notes,
-        groups: Vec::new(),
-    }
-}
+use support::*;
 
 fn loc(id: &str) -> LocationId {
     LocationId::from(id)
@@ -468,6 +410,64 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
     assert_eq!(long.legs.len(), 149);
     assert_eq!(long.legs[0].path_id, way("way-chain-000"));
     assert_eq!(long.legs[148].path_id, way("way-chain-148"));
+
+    // F-04: полный прогон Йена на длинной цепочке 0 → 149 (5 альтернатив).
+    let long_started = Instant::now();
+    let long_alternatives = alternative_routes(&graph, &loc("loc-000"), &loc("loc-149"))
+        .expect("long alternatives exist");
+    let long_elapsed = long_started.elapsed();
+    assert_eq!(long_alternatives.len(), MAX_ROUTE_ALTERNATIVES);
+    assert_close(
+        long_alternatives[0].total_hours,
+        chain_cost(0, 149),
+        EPS,
+        "first long alternative is the full chain",
+    );
+    assert_eq!(long_alternatives[0].legs.len(), 149);
+    assert_eq!(
+        long_alternatives[0].path_ids(),
+        (0..149)
+            .map(|index| PathId::from(format!("way-chain-{index:03}")))
+            .collect::<Vec<_>>()
+    );
+    let mut long_sequences = HashSet::new();
+    let mut previous_long_total = 0.0f32;
+    for route in &long_alternatives {
+        assert_eq!(route.from, loc("loc-000"));
+        assert_eq!(route.to, loc("loc-149"));
+        assert!(
+            route.total_hours >= previous_long_total - EPS,
+            "long alternatives are sorted by non-decreasing cost"
+        );
+        previous_long_total = route.total_hours;
+        assert!(
+            route.total_hours >= chain_cost(0, 149) - EPS,
+            "heavier shortcuts never beat the chain"
+        );
+        for pair in route.legs.windows(2) {
+            assert_eq!(
+                pair[0].to_location, pair[1].from_location,
+                "long legs form a contiguous path"
+            );
+        }
+        assert_eq!(route.legs[0].from_location, loc("loc-000"));
+        assert_eq!(route.legs[route.legs.len() - 1].to_location, loc("loc-149"));
+        assert_close(
+            route.legs.iter().map(|leg| leg.hours).sum::<f32>(),
+            route.total_hours,
+            EPS,
+            "long route total equals the sum of legs",
+        );
+        assert!(
+            long_sequences.insert(route.path_ids()),
+            "long route sequences must be unique"
+        );
+    }
+    assert_eq!(long_sequences.len(), long_alternatives.len());
+    assert!(
+        long_elapsed < Duration::from_secs(5),
+        "alternative_routes 0 → 149 on 150 locations / 400 paths took {long_elapsed:?}"
+    );
 
     let matrix = CostMatrix::from_project(&project);
     assert_eq!(matrix.size(), 150);

@@ -6,67 +6,9 @@ use std::time::{Duration, Instant};
 use gridmap_helper::geometry::*;
 use gridmap_helper::model::*;
 
-const EPS: f32 = 1.0e-3;
+mod support;
 
-fn assert_close(actual: f32, expected: f32, eps: f32, context: &str) {
-    assert!(
-        (actual - expected).abs() <= eps,
-        "{context}: expected {expected}, got {actual} (tolerance {eps})"
-    );
-}
-
-fn anchor(id: &str, u: f32, v: f32) -> Anchor {
-    Anchor {
-        id: AnchorId::from(id),
-        name: id.to_owned(),
-        u,
-        v,
-    }
-}
-
-fn location(id: &str, x: f32, y: f32, width: f32, aspect: f32, anchors: Vec<Anchor>) -> Location {
-    Location {
-        id: LocationId::from(id),
-        title: id.to_owned(),
-        description: String::new(),
-        image: AssetId::from(format!("asset-{id}")),
-        x,
-        y,
-        width,
-        aspect,
-        anchors,
-        z_index: DEFAULT_BLOCK_Z,
-        group_id: None,
-    }
-}
-
-fn path(id: &str, from: &str, to: &str, travel_hours: f32) -> Path {
-    Path {
-        id: PathId::from(id),
-        from: AnchorId::from(from),
-        to: AnchorId::from(to),
-        name: id.to_owned(),
-        duration: String::new(),
-        travel_hours,
-        kind: PathKind::Road,
-        shape: PathShape::Curved,
-        routing: PathRouting::Over,
-        bend: 0.0,
-        waypoints: Vec::new(),
-        description: String::new(),
-        z_index: DEFAULT_PATH_Z,
-    }
-}
-
-fn project(title: &str, locations: Vec<Location>, paths: Vec<Path>, notes: Vec<Note>) -> Project {
-    Project {
-        title: title.to_owned(),
-        locations,
-        paths,
-        notes,
-        groups: Vec::new(),
-    }
-}
+use support::*;
 
 fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
@@ -522,6 +464,71 @@ fn around_ignores_bend_and_waypoints_and_tip_stays_fourteen_pixels_from_target()
             assert_close(dir_len, 1.0, 1.0e-2, "arrow direction is a unit vector");
             assert_eq!(geometry.arrow_core()[0], geometry.tip);
             assert_eq!(geometry.arrow_casing()[0], geometry.tip);
+        }
+    }
+}
+
+#[test]
+fn around_short_chord_keeps_fourteen_pixel_tip_gap_for_all_shapes() {
+    // F-01: якоря на расстоянии 12 px (< ARROW_GAP = 14), но чужое препятствие
+    // в стороне включает режим Around. Кончик обязан быть ровно в 14 px от цели.
+    let atlas = project(
+        "Короткая хорда",
+        vec![
+            location(
+                "loc-source",
+                0.0,
+                0.0,
+                12.0,
+                1.0,
+                vec![anchor("pin-source", 1.0, 0.5)],
+            ),
+            location(
+                "loc-target",
+                24.0,
+                0.0,
+                12.0,
+                1.0,
+                vec![anchor("pin-target", 0.0, 0.5)],
+            ),
+            location(
+                "loc-far",
+                200.0,
+                200.0,
+                60.0,
+                1.0,
+                vec![anchor("pin-far", 0.5, 0.5)],
+            ),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let a = [12.0, 6.0];
+    let b = [24.0, 6.0];
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let mut way = path("way-short", "pin-source", "pin-target", 24.0);
+        way.shape = shape;
+        way.routing = PathRouting::Around;
+        let geometry = path_geometry(&atlas, &way).expect("anchors exist");
+        assert_eq!(geometry.start, a);
+        assert_eq!(geometry.target, b);
+        assert_close(
+            dist(geometry.tip, geometry.target),
+            ARROW_GAP,
+            EPS,
+            "tip is exactly ARROW_GAP from target on a short chord",
+        );
+        assert_eq!(geometry.end(), geometry.tip, "{shape:?} ends at tip");
+        if geometry.routing == PathRouting::Over {
+            let mut over = way.clone();
+            over.routing = PathRouting::Over;
+            let expected = path_geometry(&atlas, &over).expect("Over geometry exists");
+            assert_eq!(
+                geometry, expected,
+                "short-chord fallback equals Over geometry ({shape:?})"
+            );
+        } else {
+            assert_eq!(geometry.routing, PathRouting::Around);
         }
     }
 }

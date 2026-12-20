@@ -361,7 +361,8 @@ pub fn path_geometry_with_obstacles(
 
 /// Строит итоговую геометрию по параметрам пути.
 ///
-/// Для `Around` без препятствий или без найденного пути детерминированно возвращается
+/// Для `Around` без препятствий, без найденного пути или если маршрут целиком короче
+/// `ARROW_GAP` (кончик за 14 px до B недостижим отсечкой) детерминированно возвращается
 /// геометрия `Over` той же формы (с её `bend`/`waypoints`).
 pub fn build_path_geometry(
     a: [f32; 2],
@@ -589,7 +590,10 @@ fn build_around(
         shape,
         routing: PathRouting::Around,
     };
-    trim_path_end(full, ARROW_GAP)
+    match trim_path_end(full, ARROW_GAP) {
+        Some(trimmed) => trimmed,
+        None => build_over(a, b, shape, bend, waypoints),
+    }
 }
 
 fn expanded_obstacles(obstacles: &[Rect], extra_margin: f32) -> Vec<Rect> {
@@ -937,9 +941,12 @@ fn bisect_distance_parameter(
 /// Поиск идёт от конца пути назад: для прямого последнего участка кончик совпадает
 /// с `B - dir*gap`; если последний прямой участок короче `gap`, точка отсечения
 /// находится на предыдущем (скруглённом) сегменте, а касательная берётся в этой точке.
-fn trim_path_end(geometry: PathGeometry, gap: f32) -> PathGeometry {
+///
+/// `None`, если маршрут целиком короче `gap` (точки отсечения нет) — тогда
+/// вызывающий код детерминированно переходит на `Over`-геометрию той же формы.
+fn trim_path_end(geometry: PathGeometry, gap: f32) -> Option<PathGeometry> {
     if geometry.segments.is_empty() || !gap.is_finite() || gap <= 0.0 {
-        return geometry;
+        return None;
     }
     let target = geometry.target;
     let count = geometry.segments.len();
@@ -978,9 +985,7 @@ fn trim_path_end(geometry: PathGeometry, gap: f32) -> PathGeometry {
         }
         end_point = start;
     }
-    let Some((index, t)) = cut else {
-        return geometry;
-    };
+    let (index, t) = cut?;
 
     let start = starts[index];
     let t = t.clamp(0.0, 1.0);
@@ -1007,7 +1012,7 @@ fn trim_path_end(geometry: PathGeometry, gap: f32) -> PathGeometry {
     }
     let tip = trimmed.last().map_or(start, PathSegment::end);
     let dir = segments_end_dir(geometry.start, &trimmed);
-    PathGeometry {
+    Some(PathGeometry {
         start: geometry.start,
         segments: trimmed,
         tip,
@@ -1015,7 +1020,7 @@ fn trim_path_end(geometry: PathGeometry, gap: f32) -> PathGeometry {
         target: geometry.target,
         shape: geometry.shape,
         routing: geometry.routing,
-    }
+    })
 }
 
 fn point_at_length(points: &[[f32; 2]], cumulative: &[f32], target: f32) -> [f32; 2] {

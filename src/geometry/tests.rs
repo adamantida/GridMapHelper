@@ -1666,6 +1666,43 @@ fn around_without_obstacles_equals_over_geometry() {
 }
 
 #[test]
+fn around_short_chord_keeps_euclidean_tip_gap_of_fourteen_pixels() {
+    // F-01: |AB| = 12 < ARROW_GAP = 14, но чужое препятствие включает режим Around.
+    let a = [0.0, 0.0];
+    let b = [12.0, 0.0];
+    let obstacle = [Rect::new(100.0, 100.0, 50.0, 50.0)];
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let around = build_path_geometry(
+            a,
+            b,
+            shape,
+            PathRouting::Around,
+            DEFAULT_BEND,
+            &[],
+            &obstacle,
+        );
+        assert_close(
+            dist(around.tip, b),
+            ARROW_GAP,
+            EPS,
+            "tip stays exactly ARROW_GAP (Euclidean) from target when |AB| < ARROW_GAP",
+        );
+        assert_eq!(around.end(), around.tip, "{shape:?} geometry ends at tip");
+        assert_eq!(around.target, b);
+        assert_eq!(around.shape, shape);
+        if around.routing == PathRouting::Over {
+            let over = build_path_geometry(a, b, shape, PathRouting::Over, DEFAULT_BEND, &[], &[]);
+            assert_eq!(
+                around, over,
+                "short-chord fallback must equal the Over geometry ({shape:?})"
+            );
+        } else {
+            assert_eq!(around.routing, PathRouting::Around);
+        }
+    }
+}
+
+#[test]
 fn path_geometry_returns_none_when_anchor_is_missing() {
     let atlas = project(
         vec![location(
@@ -2346,5 +2383,376 @@ fn hit_test_path_handles_all_shapes_and_tolerance() {
         hit_test_path(&straight, [300.0, 160.5], PATH_HIT_TOLERANCE),
         None,
         "10.5 px off the line is outside the 10 px tolerance"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Z-order подписей и hit_test_with_labels (F-02, F-05)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn label_z_order_lets_higher_block_cover_prepared_label() {
+    let base = z_project();
+    let labels = layout_path_labels(&base);
+    assert_eq!(labels.len(), 1);
+    let label = &labels[0];
+    let point = label.center;
+    let line_id = PathId::from("way-line");
+    assert_eq!(
+        hit_test_with_labels(&base, point, None, None, &labels),
+        Some(HitTarget::PathLabel {
+            path_id: line_id.clone(),
+        }),
+        "label is hit above its own line when nothing covers it"
+    );
+
+    // Заметка с z_index выше пути перекрывает подпись.
+    let mut note_above = base.clone();
+    let note_cover = note(
+        "note-cover",
+        point[0] - 100.0,
+        point[1] - 40.0,
+        "Перекрывает подпись",
+        10,
+    );
+    note_above.notes.push(note_cover);
+    assert_eq!(
+        hit_test_with_labels(&note_above, point, None, None, &labels),
+        Some(HitTarget::Note {
+            note_id: NoteId::from("note-cover"),
+        }),
+        "note with z_index 10 above path z_index 5 must win over the label"
+    );
+    note_above.notes[1].z_index = 0;
+    assert_eq!(
+        hit_test_with_labels(&note_above, point, None, None, &labels),
+        Some(HitTarget::PathLabel {
+            path_id: line_id.clone(),
+        }),
+        "label inherits path z_index 5 and beats a z_index 0 note"
+    );
+    note_above.notes[1].z_index = 5;
+    assert_eq!(
+        hit_test_with_labels(&note_above, point, None, None, &labels),
+        Some(HitTarget::PathLabel {
+            path_id: line_id.clone(),
+        }),
+        "at equal z_index the path label beats the note"
+    );
+    note_above.notes[1].z_index = 6;
+    assert_eq!(
+        hit_test_with_labels(&note_above, point, None, None, &labels),
+        Some(HitTarget::Note {
+            note_id: NoteId::from("note-cover"),
+        }),
+        "note with z_index 6 above path z_index 5 wins"
+    );
+
+    // Локация с z_index выше пути перекрывает подпись.
+    let mut location_above = base.clone();
+    location_above.locations.push(location(
+        "loc-cover",
+        point[0] - 130.0,
+        point[1] - 40.0,
+        200.0,
+        2.0,
+        Vec::new(),
+    ));
+    location_above.locations[2].z_index = 10;
+    assert_eq!(
+        hit_test_with_labels(&location_above, point, None, None, &labels),
+        Some(HitTarget::Location {
+            location_id: LocationId::from("loc-cover"),
+        }),
+        "location with z_index 10 above path z_index 5 must win over the label"
+    );
+    location_above.locations[2].z_index = 0;
+    assert_eq!(
+        hit_test_with_labels(&location_above, point, None, None, &labels),
+        Some(HitTarget::PathLabel {
+            path_id: line_id.clone(),
+        }),
+        "label with path z_index 5 beats a z_index 0 location"
+    );
+    location_above.paths[0].z_index = 0;
+    assert_eq!(
+        hit_test_with_labels(&location_above, point, None, None, &labels),
+        Some(HitTarget::PathLabel {
+            path_id: line_id.clone(),
+        }),
+        "at equal z_index the path label beats the location"
+    );
+    location_above.locations[2].z_index = 1;
+    assert_eq!(
+        hit_test_with_labels(&location_above, point, None, None, &labels),
+        Some(HitTarget::Location {
+            location_id: LocationId::from("loc-cover"),
+        }),
+        "location with z_index 1 above path z_index 0 wins"
+    );
+}
+
+#[test]
+fn overlapping_labels_follow_path_z_index_and_array_order() {
+    let mut atlas = project(
+        vec![
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-a", 0.5, 0.5)],
+            ),
+            location(
+                "loc-b",
+                400.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-b", 0.5, 0.5)],
+            ),
+        ],
+        vec![
+            shaped_path(
+                "way-first",
+                "pin-a",
+                "pin-b",
+                PathShape::Angular,
+                PathRouting::Over,
+            ),
+            shaped_path(
+                "way-second",
+                "pin-a",
+                "pin-b",
+                PathShape::Angular,
+                PathRouting::Over,
+            ),
+        ],
+        Vec::new(),
+    );
+    let point = [350.0, 50.0];
+    let make_label = |id: &str| PathLabel {
+        path_id: PathId::from(id),
+        center: point,
+        rect: Rect::from_center(point, [80.0, 28.0]),
+        size: [80.0, 28.0],
+        overlap_area: 0.0,
+    };
+    let first = make_label("way-first");
+    let second = make_label("way-second");
+    let second_first = [second.clone(), first.clone()];
+
+    assert_eq!(
+        hit_test_path_labels(&second_first, point),
+        Some(PathId::from("way-first")),
+        "list-only helper keeps reverse label order"
+    );
+    assert_eq!(
+        hit_test_path_labels_in_project(&atlas, &second_first, point),
+        Some(PathId::from("way-second")),
+        "project-aware label hit ranks equal z_index by later path in the array"
+    );
+    // Равный z_index: побеждает путь, расположенный позже в массиве (way-second).
+    assert_eq!(
+        hit_test_with_labels(&atlas, point, None, None, &second_first),
+        Some(HitTarget::PathLabel {
+            path_id: PathId::from("way-second"),
+        }),
+        "equal z_index: later path in the array wins regardless of label list order"
+    );
+    // Больший z_index пути way-first важнее порядка массива и порядка подписей.
+    atlas.paths[0].z_index = 10;
+    assert_eq!(
+        hit_test_with_labels(&atlas, point, None, None, &second_first),
+        Some(HitTarget::PathLabel {
+            path_id: PathId::from("way-first"),
+        }),
+        "higher path z_index wins over later array position"
+    );
+    atlas.paths[1].z_index = 10;
+    assert_eq!(
+        hit_test_with_labels(&atlas, point, None, None, &[first.clone(), second.clone()]),
+        Some(HitTarget::PathLabel {
+            path_id: PathId::from("way-second"),
+        }),
+        "equal z_index again prefers the later array item"
+    );
+    atlas.paths[1].z_index = 9;
+    assert_eq!(
+        hit_test_with_labels(&atlas, point, None, None, &[first.clone(), second.clone()]),
+        Some(HitTarget::PathLabel {
+            path_id: PathId::from("way-first"),
+        }),
+        "z_index 10 beats z_index 9"
+    );
+    assert_eq!(
+        hit_test_path_labels_in_project(&atlas, &second_first, point),
+        Some(PathId::from("way-first")),
+        "project-aware label hit prefers higher path z_index"
+    );
+
+    // Подпись пути, отсутствующего в проекте, игнорируется; побеждает верхняя линия
+    // (way-first, z_index = 10, выше way-second с z_index = 9).
+    let ghost = make_label("way-ghost");
+    assert_eq!(
+        hit_test_with_labels(&atlas, point, None, None, &[ghost]),
+        Some(HitTarget::Path {
+            path_id: PathId::from("way-first"),
+        }),
+        "label of an unknown path is ignored and the higher-z path line wins"
+    );
+    assert_eq!(
+        hit_test_path_labels_in_project(&atlas, &[make_label("way-ghost")], point),
+        None,
+        "labels of unknown paths are ignored by the project-aware helper"
+    );
+    // Собственная подпись пути выше его линии при равном z_index.
+    atlas.paths[0].z_index = 5;
+    atlas.paths[1].z_index = 5;
+    let mut single = atlas.clone();
+    single.paths.truncate(1);
+    assert_eq!(
+        hit_test_with_labels(&single, point, None, None, &[first]),
+        Some(HitTarget::PathLabel {
+            path_id: PathId::from("way-first"),
+        }),
+        "label subtype ranks above its own path line at equal z_index"
+    );
+}
+
+#[test]
+fn hit_test_with_labels_uses_the_same_priority_chain_as_hit_test() {
+    let atlas = hit_project();
+    let loc_base = LocationId::from("loc-base");
+    let flex_id = PathId::from("way-flex");
+    let flex = &atlas.paths[0];
+    let a = anchor_world_pos_by_id(&atlas, &flex.from).expect("source anchor");
+    let b = anchor_world_pos_by_id(&atlas, &flex.to).expect("target anchor");
+    let waypoints = resolved_waypoint_positions(a, b, PathShape::Flex, &flex.waypoints);
+    let labels = layout_path_labels(&atlas);
+    assert_eq!(labels.len(), 1);
+    let label_point = labels[0].center;
+    let handle = [300.0, 200.0];
+
+    let checks = [
+        (
+            "resize handle",
+            handle,
+            Some(&loc_base),
+            Some(&flex_id),
+            Some(HitTarget::ResizeHandle {
+                location_id: loc_base.clone(),
+            }),
+        ),
+        (
+            "waypoint",
+            waypoints[0],
+            None,
+            Some(&flex_id),
+            Some(HitTarget::Waypoint {
+                path_id: flex_id.clone(),
+                index: 0,
+            }),
+        ),
+        (
+            "anchor",
+            a,
+            None,
+            Some(&flex_id),
+            Some(HitTarget::Anchor {
+                anchor_id: AnchorId::from("pin-base"),
+                location_id: loc_base.clone(),
+            }),
+        ),
+        (
+            "label",
+            label_point,
+            None,
+            None,
+            Some(HitTarget::PathLabel {
+                path_id: flex_id.clone(),
+            }),
+        ),
+    ];
+    for (name, point, selected_location, selected_path, expected) in checks {
+        let via_default = hit_test(&atlas, point, selected_location, selected_path);
+        let via_prepared =
+            hit_test_with_labels(&atlas, point, selected_location, selected_path, &labels);
+        assert_eq!(via_default, expected, "hit_test at {name}");
+        assert_eq!(via_prepared, expected, "hit_test_with_labels at {name}");
+        assert_eq!(
+            via_prepared, via_default,
+            "both entry points agree at {name}"
+        );
+    }
+
+    // Блок/линия пути: оба входа возвращают путь при одинаковых подписях.
+    let z = z_project();
+    let z_labels = layout_path_labels(&z);
+    let expected_path = Some(HitTarget::Path {
+        path_id: PathId::from("way-line"),
+    });
+    assert_eq!(
+        hit_test(&z, [240.0, 150.0], None, None),
+        expected_path,
+        "hit_test returns the path above lower blocks"
+    );
+    assert_eq!(
+        hit_test_with_labels(&z, [240.0, 150.0], None, None, &z_labels),
+        expected_path,
+        "hit_test_with_labels returns the path above lower blocks"
+    );
+
+    // Подготовленная (измеренная) подпись не перебивает ручку, waypoint и якорь.
+    let custom = PathLabel {
+        path_id: flex_id.clone(),
+        center: [250.0, 160.0],
+        rect: Rect::from_center([250.0, 160.0], [300.0, 120.0]),
+        size: [300.0, 120.0],
+        overlap_area: 0.0,
+    };
+    assert_eq!(
+        hit_test_with_labels(
+            &atlas,
+            handle,
+            Some(&loc_base),
+            Some(&flex_id),
+            std::slice::from_ref(&custom),
+        ),
+        Some(HitTarget::ResizeHandle {
+            location_id: loc_base.clone(),
+        }),
+        "resize handle stays above a prepared label"
+    );
+    assert_eq!(
+        hit_test_with_labels(
+            &atlas,
+            waypoints[0],
+            None,
+            Some(&flex_id),
+            std::slice::from_ref(&custom),
+        ),
+        Some(HitTarget::Waypoint {
+            path_id: flex_id.clone(),
+            index: 0,
+        }),
+        "waypoint stays above a prepared label"
+    );
+    assert_eq!(
+        hit_test_with_labels(&atlas, a, None, None, std::slice::from_ref(&custom)),
+        Some(HitTarget::Anchor {
+            anchor_id: AnchorId::from("pin-base"),
+            location_id: loc_base.clone(),
+        }),
+        "anchor stays above a prepared label"
+    );
+    // В точке без оверлеев подготовленная подпись перекрывает линию пути и карточку.
+    assert_eq!(
+        hit_test_with_labels(&atlas, [250.0, 160.0], None, None, &[custom]),
+        Some(HitTarget::PathLabel {
+            path_id: flex_id.clone(),
+        }),
+        "prepared label is hit above the path line and location card"
     );
 }

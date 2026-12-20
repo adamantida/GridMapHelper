@@ -30,6 +30,9 @@ pub struct RouteGraph {
     /// Рёбра в порядке путей проекта.
     pub edges: Vec<RouteEdge>,
     adjacency: Vec<Vec<usize>>,
+    incoming: Vec<Vec<usize>>,
+    edge_sources: Vec<usize>,
+    edge_targets: Vec<usize>,
 }
 
 impl RouteGraph {
@@ -48,6 +51,9 @@ impl RouteGraph {
         }
         let mut edges: Vec<RouteEdge> = Vec::new();
         let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); locations.len()];
+        let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); locations.len()];
+        let mut edge_sources: Vec<usize> = Vec::new();
+        let mut edge_targets: Vec<usize> = Vec::new();
         for path in &project.paths {
             let Some(&from_index) = anchor_owner.get(&path.from) else {
                 continue;
@@ -69,11 +75,17 @@ impl RouteGraph {
                 hours: path.travel_hours,
             });
             adjacency[from_index].push(edge_index);
+            incoming[to_index].push(edge_index);
+            edge_sources.push(from_index);
+            edge_targets.push(to_index);
         }
         Self {
             locations,
             edges,
             adjacency,
+            incoming,
+            edge_sources,
+            edge_targets,
         }
     }
 
@@ -89,6 +101,23 @@ impl RouteGraph {
         self.adjacency
             .get(node_index)
             .map_or(&[], |indices| indices.as_slice())
+    }
+
+    /// Индексы рёбер, входящих в вершину с индексом `node_index`.
+    pub(crate) fn incoming_indices(&self, node_index: usize) -> &[usize] {
+        self.incoming
+            .get(node_index)
+            .map_or(&[], |indices| indices.as_slice())
+    }
+
+    /// Индекс вершины-источника ребра (без поиска по `LocationId`).
+    pub(crate) fn edge_source(&self, edge_index: usize) -> Option<usize> {
+        self.edge_sources.get(edge_index).copied()
+    }
+
+    /// Индекс вершины-назначения ребра (без поиска по `LocationId`).
+    pub(crate) fn edge_target(&self, edge_index: usize) -> Option<usize> {
+        self.edge_targets.get(edge_index).copied()
     }
 
     /// Исходящие рёбра локации (в порядке путей проекта).
