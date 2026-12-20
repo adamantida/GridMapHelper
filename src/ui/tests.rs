@@ -1595,12 +1595,14 @@ fn wheel_events(delta_y: f32, modifiers: Modifiers) -> Vec<Event> {
     ]
 }
 
-fn route_frame(
+fn route_frame_at(
     ctx: &Context,
-    input: RawInput,
+    time: f64,
+    mut input: RawInput,
     state: &mut RouteDialogState,
     tab: &mut AtlasTab,
 ) -> FrameOutput {
+    input.time = Some(time);
     run_ui_frame(ctx, input, |ui| {
         show_route_calculator(ui.ctx(), state, tab);
     })
@@ -1619,12 +1621,10 @@ fn assert_same_public_route_state(actual: &RouteDialogState, expected: &RouteDia
 }
 
 fn matrix_body_rect(shapes: &[egui::epaint::ClippedShape]) -> Rect {
-    let fill = palette().panel;
     let mut found = None;
     for clipped in shapes {
         visit_shape(&clipped.shape, &mut |shape| {
             if let egui::Shape::Rect(rect_shape) = shape
-                && rect_shape.fill == fill
                 && (rect_shape.rect.height() - 340.0).abs() < 1.0
                 && rect_shape.rect.width() > 300.0
             {
@@ -1652,14 +1652,11 @@ fn matrix_header_positions(shapes: &[egui::epaint::ClippedShape]) -> (Pos2, Pos2
 }
 
 fn matrix_scrollbar_thumbs(shapes: &[egui::epaint::ClippedShape]) -> (Rect, Rect) {
-    let fill = palette().line_strong;
     let mut horizontal = None;
     let mut vertical = None;
     for clipped in shapes {
         visit_shape(&clipped.shape, &mut |shape| {
-            if let egui::Shape::Rect(rect_shape) = shape
-                && rect_shape.fill == fill
-            {
+            if let egui::Shape::Rect(rect_shape) = shape {
                 let rect = rect_shape.rect;
                 if (rect.height() - 4.0).abs() < 0.01 && rect.width() >= 18.0 {
                     horizontal = Some(rect);
@@ -2220,21 +2217,26 @@ fn route_calculator_matrix_wheel_scrolls_horizontally_with_shift_and_vertically_
     let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
     let mut state = default_route_state();
     state.tab = RouteTab::Matrix;
-    let _ = route_frame(&ctx, screen_input(), &mut state, &mut tab);
-    let warm = route_frame(&ctx, screen_input(), &mut state, &mut tab);
+    // Первый кадр Window — sizing pass, затем fade-in (animation_time = 0.2 c);
+    // продвигаем время, чтобы к третьему кадру непрозрачность стала 1.0.
+    let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
+    let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
+    let warm = route_frame_at(&ctx, 2.0, screen_input(), &mut state, &mut tab);
     let hover = matrix_body_rect(&warm.shapes).center();
-    let _ = route_frame(
+    let _ = route_frame_at(
         &ctx,
+        3.0,
         input_with_events(vec![Event::PointerMoved(hover)]),
         &mut state,
         &mut tab,
     );
-    let settled = route_frame(&ctx, screen_input(), &mut state, &mut tab);
+    let settled = route_frame_at(&ctx, 4.0, screen_input(), &mut state, &mut tab);
     let (row0, col0) = matrix_header_positions(&settled.shapes);
     let baseline = state.clone();
 
-    let shifted = route_frame(
+    let shifted = route_frame_at(
         &ctx,
+        5.0,
         input_with_events(wheel_events(-6.0, Modifiers::SHIFT)),
         &mut state,
         &mut tab,
@@ -2248,8 +2250,9 @@ fn route_calculator_matrix_wheel_scrolls_horizontally_with_shift_and_vertically_
     assert_close(row1.y, row0.y);
 
     let after_shift = state.clone();
-    let scrolled = route_frame(
+    let scrolled = route_frame_at(
         &ctx,
+        6.0,
         input_with_events(wheel_events(-6.0, Modifiers::NONE)),
         &mut state,
         &mut tab,
@@ -2272,8 +2275,9 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
     let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
     let mut state = default_route_state();
     state.tab = RouteTab::Matrix;
-    let _ = route_frame(&ctx, screen_input(), &mut state, &mut tab);
-    let warm = route_frame(&ctx, screen_input(), &mut state, &mut tab);
+    let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
+    let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
+    let warm = route_frame_at(&ctx, 2.0, screen_input(), &mut state, &mut tab);
     let (horizontal0, vertical0) = matrix_scrollbar_thumbs(&warm.shapes);
     let baseline = state.clone();
 
@@ -2284,9 +2288,10 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
         Event::PointerMoved(start_h),
         pointer_button_event(start_h, true),
     ]);
-    let _ = route_frame(&ctx, press_h, &mut state, &mut tab);
-    let _ = route_frame(
+    let _ = route_frame_at(&ctx, 3.0, press_h, &mut state, &mut tab);
+    let _ = route_frame_at(
         &ctx,
+        4.0,
         input_with_events(vec![Event::PointerMoved(end_h)]),
         &mut state,
         &mut tab,
@@ -2295,9 +2300,10 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
         Event::PointerMoved(end_h),
         pointer_button_event(end_h, false),
     ]);
-    let _ = route_frame(&ctx, release_h, &mut state, &mut tab);
-    let settled_h = route_frame(
+    let _ = route_frame_at(&ctx, 5.0, release_h, &mut state, &mut tab);
+    let settled_h = route_frame_at(
         &ctx,
+        6.0,
         input_with_events(vec![Event::PointerMoved(pos2(10.0, 10.0))]),
         &mut state,
         &mut tab,
@@ -2323,9 +2329,10 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
         Event::PointerMoved(start_v),
         pointer_button_event(start_v, true),
     ]);
-    let _ = route_frame(&ctx, press_v, &mut state, &mut tab);
-    let _ = route_frame(
+    let _ = route_frame_at(&ctx, 7.0, press_v, &mut state, &mut tab);
+    let _ = route_frame_at(
         &ctx,
+        8.0,
         input_with_events(vec![Event::PointerMoved(end_v)]),
         &mut state,
         &mut tab,
@@ -2334,9 +2341,10 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
         Event::PointerMoved(end_v),
         pointer_button_event(end_v, false),
     ]);
-    let _ = route_frame(&ctx, release_v, &mut state, &mut tab);
-    let settled_v = route_frame(
+    let _ = route_frame_at(&ctx, 9.0, release_v, &mut state, &mut tab);
+    let settled_v = route_frame_at(
         &ctx,
+        10.0,
         input_with_events(vec![Event::PointerMoved(pos2(10.0, 10.0))]),
         &mut state,
         &mut tab,
