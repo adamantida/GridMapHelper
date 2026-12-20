@@ -1,0 +1,79 @@
+{
+  "format": "gridmap-helper/project",
+  "version": 1,
+  "savedAt": "2026-12-20T00:00:00Z",
+  "project": {
+    "title": "Земли Семи Ветров",
+    "nodes": [
+      {
+        "id": "loc-pass",
+        "title": "Старый перевал",
+        "description": "Горный тракт и застава на границе королевства.",
+        "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMjAiIGhlaWdodD0iMjQwIiB2aWV3Qm94PSIwIDAgMzIwIDI0MCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJza3kiIHgxPSIwIiB5MT0iMCIgeDI9IjAiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMxYjJhNDEiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNiMzZiNGEiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMzIwIiBoZWlnaHQ9IjI0MCIgZmlsbD0idXJsKCNza3kpIi8+PGNpcmNsZSBjeD0iMjUyIiBjeT0iNTgiIHI9IjI2IiBmaWxsPSIjZjJkMDhhIi8+PHBhdGggZD0iTTAgMTkwIEw5MiA5NiBMMTU4IDE2MCBMMjIyIDg0IEwzMjAgMTk2IEwzMjAgMjQwIEwwIDI0MCBaIiBmaWxsPSIjMjYzMjM4Ii8+PHBhdGggZD0iTTAgMjQwIEwwIDIxNCBMMTEwIDE3MCBMMTg0IDIxMCBMMjUyIDE3OCBMMzIwIDIyMCBMMzIwIDI0MCBaIiBmaWxsPSIjMTQxYTFmIi8+PHJlY3QgeD0iMTM4IiB5PSIxMTgiIHdpZHRoPSIxMiIgaGVpZ2h0PSI0NCIgZmlsbD0iI2Q2YWQ2YyIvPjxwYXRoIGQ9Ik0xMzIgMTIyIEwxNDQgMTAwIEwxNTYgMTIyIFoiIGZpbGw9IiNkNmFkNmMiLz48L3N2Zz4=",
+        "x": -600.0,
+        "y": -250.0,
+        "w": 372.0,
+        "aspect": 1.4074074,
+        "anchors": [
+          { "id": "pin-pass-north", "name": "Северные ворота", "u": 0.84, "v": 0.3 },
+          { "id": "pin-pass-view", "name": "Смотровая площадка", "u": 0.64, "v": 0.8 }
+        ]
+      },
+      {
+        "id": "loc-harbor",
+        "title": "Северная гавань",
+        "description": "Вольный порт, где начинаются все слухи.",
+        "src": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNDAiIGhlaWdodD0iMzAwIiB2aWV3Qm94PSIwIDAgMjQwIDMwMCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJzZWEiIHgxPSIwIiB5MT0iMCIgeDI9IjAiIHkyPSIxIj48c3RvcCBvZmZzZXQ9IjAiIHN0b3AtY29sb3I9IiMxNjMyNGEiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiMwYTE2MjIiLz48L2xpbmVhckdyYWRpZW50PjwvZGVmcz48cmVjdCB3aWR0aD0iMjQwIiBoZWlnaHQ9IjMwMCIgZmlsbD0idXJsKCNzZWEpIi8+PGNpcmNsZSBjeD0iNTgiIGN5PSI1OCIgcj0iMjIiIGZpbGw9IiNlOGQ2YTgiLz48cGF0aCBkPSJNMCAxOTAgUTYwIDE3MCAxMjAgMTkwIFQyNDAgMTg2IEwyNDAgMzAwIEwwIDMwMCBaIiBmaWxsPSIjMGUyMjMzIi8+PHBhdGggZD0iTTg0IDE5MCBMODQgOTYgTDEzMiAxODQgWiIgZmlsbD0iI2Q4YzNhMCIvPjxwYXRoIGQ9Ik03NiAxOTQgTDE1NiAxOTQgTDE0NiAyMTAgTDg2IDIxMCBaIiBmaWxsPSIjNmI0ZjNhIi8+PHJlY3QgeD0iMTMwIiB5PSI4NiIgd2lkdGg9IjQiIGhlaWdodD0iMTA2IiBmaWxsPSIjNmI0ZjNhIi8+PHBhdGggZD0iTTEzNCA5MiBMMTcyIDEzMiBMMTM0IDEzMiBaIiBmaWxsPSIjYzdiMDhhIi8+PC9zdmc+",
+        "x": 120.0,
+        "y": -300.0,
+        "w": 318.0,
+        "aspect": 0.7948718,
+        "anchors": [
+          { "id": "pin-harbor-pier", "name": "Причал", "u": 0.35, "v": 0.398 },
+          { "id": "pin-harbor-market", "name": "Рыночная площадь", "u": 0.73, "v": 0.55 }
+        ]
+      }
+    ],
+    "roads": [
+      {
+        "id": "way-salt",
+        "from": "pin-pass-north",
+        "to": "pin-harbor-market",
+        "name": "Соляной тракт",
+        "duration": "3 дня",
+        "kind": "road",
+        "bend": -0.2,
+        "description": "Караванная дорога вдоль северных ворот. На заставе берут пошлину."
+      },
+      {
+        "id": "way-forgotten",
+        "from": "pin-harbor-pier",
+        "to": "pin-pass-view",
+        "name": "Забытая тропа",
+        "duration": "1 ночь",
+        "kind": "secret",
+        "bend": 0.5,
+        "description": "Видна только при свете луны. Астроном ждёт гостей к полнолунию."
+      }
+    ],
+    "notes": [
+      {
+        "id": "note-rumor",
+        "x": -604.0,
+        "y": 96.0,
+        "tone": "parchment",
+        "title": "Слух из таверны",
+        "text": "На перевале снова видели огни. Старый тракт перекрыт до рассвета."
+      },
+      {
+        "id": "note-secret",
+        "x": 224.0,
+        "y": 188.0,
+        "tone": "ink",
+        "title": "Тайна обсерватории",
+        "text": "Астроном не отвечает на письма. В гавани его ждут к полнолунию."
+      }
+    ]
+  },
+  "viewport": { "x": 644.97, "y": 290.48, "zoom": 0.8159 }
+}

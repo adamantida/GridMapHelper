@@ -1,0 +1,180 @@
+//! Декодирование растровых изображений, SVG и AVIF в RGBA8.
+
+use std::io::Cursor;
+
+use image::codecs::gif::GifDecoder;
+use image::{AnimationDecoder, ImageFormat};
+use thiserror::Error;
+
+use crate::assets::DecodedImage;
+use crate::model::limits::MAX_IMAGE_BYTES;
+
+/// Минимальная ширина растра при импорте SVG.
+const SVG_MIN_RASTER_WIDTH: f32 = 1024.0;
+
+/// Максимальная ширина растра при импорте SVG.
+const SVG_MAX_RASTER_WIDTH: f32 = 2048.0;
+
+/// Ошибки декодирования изображений.
+#[derive(Debug, Error)]
+pub enum DecodeError {
+    #[error("изображение пустое")]
+    Empty,
+    #[error("размер изображения {size} байт превышает лимит {max} байт")]
+    TooLarge { size: usize, max: usize },
+    #[error("неподдерживаемый формат изображения: {0}")]
+    UnsupportedFormat(String),
+    #[error("ошибка декодирования изображения: {0}")]
+    Image(#[from] image::ImageError),
+    #[error("ошибка разбора SVG: {0}")]
+    Svg(#[from] resvg::usvg::Error),
+    #[error("GIF не содержит кадров")]
+    NoFrames,
+    #[error("SVG имеет некорректный размер")]
+    InvalidSvgSize,
+    #[error("не удалось выделить буфер растеризации SVG")]
+    Rasterization,
+}
+
+/// Декодирует PNG, JPEG, WebP, GIF (первый кадр), BMP, SVG или AVIF в RGBA8.
+///
+/// Формат определяется по содержимому. Для SVG целевая ширина растра равна
+/// `clamp(2 × ширина, 1024, 2048)`, высота сохраняет пропорции; если SVG не задаёт
+/// размеры, используется размер по умолчанию `usvg` (100×100 → ширина 1024).
+pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
+    if bytes.is_empty() {
+        return Err(DecodeError::Empty);
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(DecodeError::TooLarge {
+            size: bytes.len(),
+            max: MAX_IMAGE_BYTES,
+        });
+    }
+
+    if looks_like_svg(bytes) {
+        return decode_svg(bytes);
+    }
+    if is_avif_bytes(bytes) {
+        return decode_avif(bytes);
+    }
+
+    let format = image::guess_format(bytes).map_err(|_| {
+        DecodeError::UnsupportedFormat("не удалось определить формат по содержимому".to_owned())
+    })?;
+    match format {
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Bmp => {
+            let image = image::load_from_memory_with_format(bytes, format)?;
+            Ok(decoded_from_dynamic(image))
+        }
+        ImageFormat::Gif => decode_gif_first_frame(bytes),
+        ImageFormat::Avif => decode_avif(bytes),
+        other => Err(DecodeError::UnsupportedFormat(format!("{other:?}"))),
+    }
+}
+
+/// Проверяет, является ли начало данных SVG-документом.
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let prefix_len = bytes.len().min(4096);
+    let prefix = String::from_utf8_lossy(&bytes[..prefix_len]);
+    let trimmed = prefix.trim_start();
+    trimmed.starts_with('<') && trimmed.to_ascii_lowercase().contains("<svg")
+}
+
+/// Проверяет сигнатуру ISO BMFF `ftyp` с брендом `avif` или `avis`.
+pub(crate) fn is_avif_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let declared_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let box_end = if declared_size == 0 {
+        bytes.len()
+    } else {
+        declared_size.min(bytes.len())
+    };
+    let brands_end = box_end.max(16).min(bytes.len());
+    if &bytes[8..12] == b"avif".as_slice() || &bytes[8..12] == b"avis".as_slice() {
+        return true;
+    }
+    let mut offset = 16;
+    while offset + 4 <= brands_end {
+        let brand = &bytes[offset..offset + 4];
+        if brand == b"avif".as_slice() || brand == b"avis".as_slice() {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+fn decoded_from_dynamic(image: image::DynamicImage) -> DecodedImage {
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    DecodedImage::new(width, height, rgba.into_raw())
+}
+
+fn decode_avif(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
+    let image = av1oxide_image::decode_avif_bytes(bytes)?;
+    Ok(decoded_from_dynamic(image))
+}
+
+fn decode_gif_first_frame(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
+    let decoder = GifDecoder::new(Cursor::new(bytes))?;
+    let frame = decoder
+        .into_frames()
+        .next()
+        .ok_or(DecodeError::NoFrames)??;
+    let buffer = frame.into_buffer();
+    let (width, height) = buffer.dimensions();
+    Ok(DecodedImage::new(width, height, buffer.into_raw()))
+}
+
+fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
+    let font_resolver = resvg::usvg::FontdbResolver::system();
+    let resolvers = resvg::usvg::Resolvers {
+        font: &font_resolver,
+        ..resvg::usvg::Resolvers::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default(), &resolvers)?;
+
+    let size = tree.size();
+    let source_width = size.width();
+    let source_height = size.height();
+    if !source_width.is_finite()
+        || !source_height.is_finite()
+        || source_width <= 0.0
+        || source_height <= 0.0
+    {
+        return Err(DecodeError::InvalidSvgSize);
+    }
+
+    let target_width_f = (source_width * 2.0)
+        .clamp(SVG_MIN_RASTER_WIDTH, SVG_MAX_RASTER_WIDTH)
+        .round();
+    let scale = target_width_f / source_width;
+    let target_width = target_width_f as u32;
+    let target_height = (source_height * scale).round().max(1.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_width, target_height)
+        .ok_or(DecodeError::Rasterization)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let mut rgba = pixmap.take();
+    // tiny-skia хранит пиксели с предумноженной альфой; доменный RGBA8 — без неё.
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(pixel[3]);
+        if alpha == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+        } else if alpha < 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+
+    Ok(DecodedImage::new(target_width, target_height, rgba))
+}

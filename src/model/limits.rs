@@ -35,3 +35,30 @@ pub const MIN_ATTACH: f32 = -2.0;
 
 /// Максимальное значение `NoteAttachment.u` и `NoteAttachment.v`.
 pub const MAX_ATTACH: f32 = 3.0;
+
+/// Максимальный размер файла изображения в байтах (40 МБ).
+pub const MAX_IMAGE_BYTES: usize = 40 * 1024 * 1024;
+
+/// Максимальное число локаций в атласе.
+pub const MAX_LOCATIONS: usize = 500;
+
+/// Максимальное число точек привязки у одной локации.
+pub const MAX_ANCHORS_PER_LOCATION: usize = 64;
+
+/// Максимальное число путей в атласе.
+pub const MAX_PATHS: usize = 2000;
+
+/// Максимальное число заметок в атласе.
+pub const MAX_NOTES: usize = 1000;
+
+/// Максимальное число групп в атласе.
+pub const MAX_GROUPS: usize = 256;
+
+/// Максимальная длина идентификатора в символах.
+pub const MAX_ID_CHARS: usize = 128;
+
+/// Максимальная длина названия (заголовка, имени, длительности) в символах.
+pub const MAX_TITLE_CHARS: usize = 200;
+
+/// Максимальная длина описания или текста заметки в символах.
+pub const MAX_TEXT_CHARS: usize = 20_000;
