@@ -2496,8 +2496,22 @@ fn label_z_order_lets_higher_block_cover_prepared_label() {
 fn overlapping_labels_follow_path_z_index_and_array_order() {
     let mut atlas = project(
         vec![
-            location("loc-a", 0.0, 0.0, 100.0, 1.0, vec![anchor("pin-a", 0.5, 0.5)]),
-            location("loc-b", 400.0, 0.0, 100.0, 1.0, vec![anchor("pin-b", 0.5, 0.5)]),
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-a", 0.5, 0.5)],
+            ),
+            location(
+                "loc-b",
+                400.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-b", 0.5, 0.5)],
+            ),
         ],
         vec![
             shaped_path(
@@ -2529,6 +2543,16 @@ fn overlapping_labels_follow_path_z_index_and_array_order() {
     let second = make_label("way-second");
     let second_first = [second.clone(), first.clone()];
 
+    assert_eq!(
+        hit_test_path_labels(&second_first, point),
+        Some(PathId::from("way-first")),
+        "list-only helper keeps reverse label order"
+    );
+    assert_eq!(
+        hit_test_path_labels_in_project(&atlas, &second_first, point),
+        Some(PathId::from("way-second")),
+        "project-aware label hit ranks equal z_index by later path in the array"
+    );
     // Равный z_index: побеждает путь, расположенный позже в массиве (way-second).
     assert_eq!(
         hit_test_with_labels(&atlas, point, None, None, &second_first),
@@ -2562,6 +2586,11 @@ fn overlapping_labels_follow_path_z_index_and_array_order() {
         }),
         "z_index 10 beats z_index 9"
     );
+    assert_eq!(
+        hit_test_path_labels_in_project(&atlas, &second_first, point),
+        Some(PathId::from("way-first")),
+        "project-aware label hit prefers higher path z_index"
+    );
 
     // Подпись пути, отсутствующего в проекте, игнорируется; линия пути остаётся хитом.
     let ghost = make_label("way-ghost");
@@ -2571,6 +2600,11 @@ fn overlapping_labels_follow_path_z_index_and_array_order() {
             path_id: PathId::from("way-second"),
         }),
         "label of an unknown path is ignored and the path line wins"
+    );
+    assert_eq!(
+        hit_test_path_labels_in_project(&atlas, &[make_label("way-ghost")], point),
+        None,
+        "labels of unknown paths are ignored by the project-aware helper"
     );
     // Собственная подпись пути выше его линии при равном z_index.
     atlas.paths[0].z_index = 5;
@@ -2646,7 +2680,10 @@ fn hit_test_with_labels_uses_the_same_priority_chain_as_hit_test() {
             hit_test_with_labels(&atlas, point, selected_location, selected_path, &labels);
         assert_eq!(via_default, expected, "hit_test at {name}");
         assert_eq!(via_prepared, expected, "hit_test_with_labels at {name}");
-        assert_eq!(via_prepared, via_default, "both entry points agree at {name}");
+        assert_eq!(
+            via_prepared, via_default,
+            "both entry points agree at {name}"
+        );
     }
 
     // Блок/линия пути: оба входа возвращают путь при одинаковых подписях.
@@ -2680,7 +2717,7 @@ fn hit_test_with_labels_uses_the_same_priority_chain_as_hit_test() {
             handle,
             Some(&loc_base),
             Some(&flex_id),
-            &[custom.clone()],
+            std::slice::from_ref(&custom),
         ),
         Some(HitTarget::ResizeHandle {
             location_id: loc_base.clone(),
@@ -2693,7 +2730,7 @@ fn hit_test_with_labels_uses_the_same_priority_chain_as_hit_test() {
             waypoints[0],
             None,
             Some(&flex_id),
-            &[custom.clone()],
+            std::slice::from_ref(&custom),
         ),
         Some(HitTarget::Waypoint {
             path_id: flex_id.clone(),
@@ -2702,7 +2739,7 @@ fn hit_test_with_labels_uses_the_same_priority_chain_as_hit_test() {
         "waypoint stays above a prepared label"
     );
     assert_eq!(
-        hit_test_with_labels(&atlas, a, None, None, &[custom.clone()]),
+        hit_test_with_labels(&atlas, a, None, None, std::slice::from_ref(&custom)),
         Some(HitTarget::Anchor {
             anchor_id: AnchorId::from("pin-base"),
             location_id: loc_base.clone(),

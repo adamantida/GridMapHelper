@@ -426,7 +426,9 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
     assert_eq!(long_alternatives[0].legs.len(), 149);
     assert_eq!(
         long_alternatives[0].path_ids(),
-        (0..149).map(|index| PathId::from(format!("way-chain-{index:03}"))).collect::<Vec<_>>()
+        (0..149)
+            .map(|index| PathId::from(format!("way-chain-{index:03}")))
+            .collect::<Vec<_>>()
     );
     let mut long_sequences = HashSet::new();
     let mut previous_long_total = 0.0f32;
