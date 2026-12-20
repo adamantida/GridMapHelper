@@ -106,6 +106,11 @@ fn palette_is_dark_and_exposes_canvas_metrics() {
     assert_eq!(ATLAS_MASTER.text, Color32::from_rgb(0xf2, 0xea, 0xd9));
     assert_eq!(ATLAS_MASTER.bg.a(), 255);
     assert!(ATLAS_MASTER.bg.r() < 64 && ATLAS_MASTER.bg.g() < 64 && ATLAS_MASTER.bg.b() < 64);
+    assert_eq!(
+        ATLAS_MASTER.compass_watermark,
+        Color32::from_rgba_unmultiplied(240, 216, 168, 14)
+    );
+    assert_eq!(ATLAS_MASTER.compass_watermark.a(), 14);
 
     assert_eq!(FRAME_RADIUS, 15.0);
     assert_eq!(FRAME_MEDIA_RADIUS, 8.0);
@@ -172,7 +177,24 @@ fn group_color_helpers_are_consistent_and_distinct() {
         let bright = group_bright(color);
         let soft = group_soft(color);
         let border = group_border(color);
-        assert_eq!(group_color(color), base);
+        let expected_base = match color {
+            GroupColor::Gold => ATLAS_MASTER.group_gold,
+            GroupColor::Mint => ATLAS_MASTER.group_mint,
+            GroupColor::Rose => ATLAS_MASTER.group_rose,
+            GroupColor::Sky => ATLAS_MASTER.group_sky,
+            GroupColor::Violet => ATLAS_MASTER.group_violet,
+            GroupColor::Slate => ATLAS_MASTER.group_slate,
+        };
+        let expected_bright = match color {
+            GroupColor::Gold => ATLAS_MASTER.group_gold_bright,
+            GroupColor::Mint => ATLAS_MASTER.group_mint_bright,
+            GroupColor::Rose => ATLAS_MASTER.group_rose_bright,
+            GroupColor::Sky => ATLAS_MASTER.group_sky_bright,
+            GroupColor::Violet => ATLAS_MASTER.group_violet_bright,
+            GroupColor::Slate => ATLAS_MASTER.group_slate_bright,
+        };
+        assert_eq!(base, expected_base, "{color:?} base color");
+        assert_eq!(bright, expected_bright, "{color:?} bright color");
         assert_eq!(base.a(), 255, "{color:?} base must be opaque");
         assert_eq!(bright.a(), 255, "{color:?} bright must be opaque");
         assert_ne!(base, Color32::TRANSPARENT);
