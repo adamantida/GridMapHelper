@@ -1,18 +1,20 @@
 {
   "schemaVersion": "aegis.schema.v0",
   "taskId": "rust-mvp",
-  "currentTodo": "Task 1 QA-ревью кода; затем merge в master и Task 2",
+  "currentTodo": "Task 2 QA-ревью кода; затем merge в master и старт этапа 2",
   "completedTodos": [
     "Task 0 MSVC/link",
-    "baseline + worktrees",
-    "Task 1 implementation + AVIF smoke test, cargo checks"
+    "baseline + worktrees + Codegraph indexes",
+    "Task 1 bootstrap + AVIF smoke",
+    "Task 2 model implementation + 35 QA tests + checks"
   ],
-  "activeSlice": "task1-qa-review",
+  "activeSlice": "task2-qa-review",
   "evidenceRefs": [
     "task0-msvc-link",
-    "task1-bootstrap-checks"
+    "task1-bootstrap-checks",
+    "task2-model-checks"
   ],
   "blockedOn": null,
-  "nextStep": "Получить QA-отчёт по Task 1; закрыть находки при наличии; влить feat/core-data в master; синхронизировать ветки; выдать core-data Task 2 и qa src/model/tests.rs.",
+  "nextStep": "Получить QA-отчёт Task 2; закрыть находки при наличии; влить feat/core-data в master; синхронизировать worktrees; выдать задачи этапа 2: core-data Tasks 5–6, geometry-routes Tasks 3/4/7, shell-ui Task 8, canvas-ui Task 9, QA тесты.",
   "updatedAt": "2026-12-20"
 }

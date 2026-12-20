@@ -20,3 +20,13 @@
 - Summary: Task 1 checks exit 0: fmt, clippy all-targets -D warnings, test avif_smoke 1 passed, build; window GridMapHelper launched, title present and responding. Cargo unused-dependency warnings remain for future tasks.
 - Verifier: lead
 - Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: task2-model
+
+- Artifact key: task2-model-checks
+- Slice ID: task2-model
+- Type: command
+- Source: lead in worktree core-data: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo test model
+- Summary: Task 2 checks exit 0: fmt clean; clippy all-targets clean; cargo test model 35 passed, 0 failed; model files committed on feat/core-data 856e5e5.
+- Verifier: lead
+- Evidence status: evidence-finalized

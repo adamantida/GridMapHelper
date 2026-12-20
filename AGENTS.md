@@ -41,6 +41,7 @@
 ## File Map
 - `Cargo.toml`, `Cargo.lock` — Rust package `GridMapHelper` (lib crate `gridmap_helper`), edition 2024, `rust-version = "1.100"`; eframe/egui 0.38.1 with `wgpu` (no `glow`) and the dependencies from plan §4. `ravif` uses `default-features = false, features = ["threading"]`; `av1oxide-image = "=0.1.1"` because 0.2.x requires rustc ≥ 1.100.1.
 - `src/lib.rs`, `src/main.rs`, `src/app/mod.rs` — Task 1 bootstrap: library declares nine top-level modules; binary calls `gridmap_helper::app::run()`; minimal dark `GridMapApp` 1440×900 (min 1100×700). In eframe 0.38.1 `eframe::App` uses `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame)`, not `update`.
+- `src/model/**` — Task 2 canonical domain types (`Project`, `Location`, `Anchor`, `Path`, `Note`, `Group`, IDs, limits, `parse_duration_hours`, `PathWaypoint`); unit tests in `src/model/tests.rs` (QA-owned).
 - `tests/avif_smoke.rs` — QA smoke test for `ravif` q75 → `av1oxide-image` roundtrip.
 - `design/prototype.html` — self-contained interactive HTML prototype of the D&D game-master atlas: framed locations, fixed image anchors, labeled arrows with travel time, notes, save/load. No build step, no external assets.
 - `design/AGENTS.md` — prototype-specific rules and data contracts.
@@ -49,7 +50,7 @@
 
 ## Golden Samples / Patterns to Follow
 - `design/prototype.html` — single-file, zero-dependency HTML/CSS/JS. Keep the prototype self-contained and offline.
-- `src/app/mod.rs` — minimal eframe 0.38.1 bootstrap pattern (dark theme, `App::ui`, `run_native`). Domain modules are still stubs until Tasks 2–12; follow plan §5 for their contracts.
+- `src/app/mod.rs` — minimal eframe 0.38.1 bootstrap pattern (dark theme, `App::ui`, `run_native`). `src/model/**` is the canonical domain model; other feature modules are still stubs until their tasks; follow plan §5 for contracts.
 
 ## Team Workflow & Branches
 - **Lead (coordinator):** does not write Rust code. Owns the plan, `AGENTS.md`, git baseline/branches/worktrees, commits, merges, all `cargo`/build/check/test/lint/format commands, manual acceptance, and final reporting. **Only the lead commits.**
@@ -104,10 +105,10 @@
 - Let agents edit files outside their ownership matrix, edit tests (developers) or production code (QA), or ignore open QA findings.
 
 ## Codebase State
-- Task 1 merged into `master`: bootstrap and dependencies compile; `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build`, and `cargo test` pass; `tests/avif_smoke.rs` passes (1 test); the bootstrap window launches and responds. Cargo still warns about dependencies reserved for later tasks.
+- Task 1 and Task 2 are merged into `master`: bootstrap, dependencies and domain model compile; `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo build`, and `cargo test` pass; `tests/avif_smoke.rs` passes (1 test) and `src/model/tests.rs` passes (35 tests). The bootstrap window launches and responds. Cargo still warns about dependencies reserved for later tasks.
 - Task 0 verified: Visual Studio Community 2022 with the MSVC C++ workload is installed; no linker blocker remains. Runtime behavior of the Rust binary is still unverified.
 - HTML prototype is implemented and verified with browser DOM scripts (anchor invariants, paths, notes, save/load, responsive layout, crisp text at zoom, compact ledger statistics, right-click context menus). No automated test suite is committed yet.
-- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`: baseline `0040491`, Task 1 merged into `master`; Task 2 (domain model and QA tests) is next.
+- Implementation plan is written, indexed, and process-approved (5 agents, branches/worktrees, lead-only checks/commits, code QA loop). Execution started by user `/executing-plans`: baseline `0040491`; Tasks 1–2 merged into `master` with QA sign-off (Task 2 findings F-01/F-02 closed). Next: stage 2 — core-data Tasks 5–6, geometry-routes Tasks 3/4/7, shell-ui Task 8, canvas-ui Task 9, QA integration tests.
 
 ## Terminology
 | Term | Means |

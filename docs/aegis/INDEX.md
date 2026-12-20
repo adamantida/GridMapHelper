@@ -19,3 +19,4 @@ Entries are workspace records, not authoritative runtime decisions.
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task0.json | 2026-12-20-rust-mvp-execution evidence task0 |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/resume-state-hint.json | 2026-12-20-rust-mvp-execution resume state hint |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task1-bootstrap.json | 2026-12-20-rust-mvp-execution evidence task1-bootstrap |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task2-model.json | 2026-12-20-rust-mvp-execution evidence task2-model |
