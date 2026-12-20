@@ -241,6 +241,7 @@ pub fn show_route_calculator(
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .fade_in(false)
         .default_width(460.0)
         .default_pos(pos2(340.0, 104.0));
     let _ = window.show(ctx, |ui| {
