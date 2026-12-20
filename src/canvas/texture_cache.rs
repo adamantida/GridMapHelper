@@ -1,8 +1,9 @@
 //! LRU-кэш полноразмерных текстур изображений локаций.
 //!
 //! Ключ — `(TabId, AssetId)`, бюджет — [`TEXTURE_CACHE_BUDGET_BYTES`] (256 МиБ)
-//! по оценке `width * height * 4`. Декодирование data URL выполняется в фоновом
-//! потоке через [`crate::assets::decode_data_url`] и [`crate::assets::decode_image`];
+//! по оценке `width * height * 4`. Декодирование data URL выполняется общим
+//! пулом воркеров [`crate::assets::WorkerPool`] (задачи `Decode`, потоки
+//! `min(available_parallelism, 4)`, один пул на кэш и все вкладки);
 //! загрузка готовой текстуры в `egui` (`Context::load_texture`) происходит
 //! только в главном потоке — в [`TextureCache::poll`] или [`TextureCache::insert`].
 //!
@@ -18,15 +19,13 @@
 //! набор больше бюджета не запускал бесконечный цикл decode → upload → evict.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 
-use crate::app::state::TabId;
-use crate::assets::{DecodedImage, ImageAsset};
-use crate::model::AssetId;
+use crate::assets::{DecodedImage, ImageAsset, JobToken, PipelineEvent, WorkerPool};
+use crate::model::{AssetId, TabId};
 
 /// Бюджет кэша текстур: 256 МиБ.
 pub const TEXTURE_CACHE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
@@ -59,26 +58,22 @@ struct CacheEntry {
     last_visible_frame: Option<u64>,
 }
 
-/// Задание фоновому потоку на декодирование ассета.
-struct DecodeJob {
-    tab_id: TabId,
-    asset_id: crate::model::AssetId,
-    sources: Vec<String>,
-}
-
-/// Результат фонового декодирования.
-struct DecodeOutcome {
-    tab_id: TabId,
-    asset_id: crate::model::AssetId,
-    result: Result<DecodedImage, String>,
+/// Ожидающее декодирования задание пула для ключа `(вкладка, ассет)`.
+struct PendingDecode {
+    /// Оценка размера будущей текстуры для бюджета.
+    bytes: usize,
+    /// Токен задачи в общем пуле (для сверки событий и отсева устаревших).
+    token: Option<JobToken>,
+    /// Запасной data URL (AVIF), если основное декодирование не удалось.
+    fallback_data_url: Option<String>,
 }
 
 /// LRU-кэш текстур с бюджетом памяти и фоновым декодированием по видимости.
 pub struct TextureCache {
     budget_bytes: usize,
     entries: HashMap<TextureKey, CacheEntry>,
-    /// Ожидающие декодирования: ключ → оценка размера текстуры в байтах.
-    pending: HashMap<TextureKey, usize>,
+    /// Ожидающие декодирования: ключ → задание пула и оценка размера.
+    pending: HashMap<TextureKey, PendingDecode>,
     /// Ошибки декодирования: чтобы не перезапускать декодирование каждый кадр.
     failed: HashMap<TextureKey, String>,
     /// Ключи, отмеченные видимыми в текущем кадре (включая ещё не загруженные).
@@ -88,8 +83,8 @@ pub struct TextureCache {
     budget_evicted: HashSet<TextureKey>,
     tick: u64,
     frame: u64,
-    job_tx: Option<Sender<DecodeJob>>,
-    outcome_rx: Option<Receiver<DecodeOutcome>>,
+    /// Общий пул воркеров Task 6; создаётся лениво при первом декодировании.
+    pool: Option<WorkerPool>,
 }
 
 impl TextureCache {
@@ -112,8 +107,7 @@ impl TextureCache {
             budget_evicted: HashSet::new(),
             tick: 0,
             frame: 0,
-            job_tx: None,
-            outcome_rx: None,
+            pool: None,
         }
     }
 
@@ -317,8 +311,10 @@ impl TextureCache {
     /// Вызывается рендерером только для локаций, пересекающих видимую область
     /// с запасом [`VISIBILITY_MARGIN_WORLD`]. Для уже готовой текстуры лишь
     /// обновляет LRU/видимость; для ожидающей или упавшей — ничего не делает.
-    /// Декодирование идёт в отдельном потоке; загрузка в `egui` произойдёт в
-    /// главном потоке при следующем [`TextureCache::poll`].
+    /// Декодирование ставится задачей `Decode` в общий [`WorkerPool`]; загрузка
+    /// в `egui` произойдёт в главном потоке при следующем [`TextureCache::poll`].
+    /// Для одного ассета сначала пробуется `original_data_url`, а при ошибке
+    /// декодирования — `avif_data_url` (если он отличается).
     ///
     /// Ключ, вытесненный из-за нехватки бюджета, повторно не декодируется,
     /// пока сумма видимых в текущем кадре текстур, видимых ожиданий и оценки
@@ -364,28 +360,24 @@ impl TextureCache {
         {
             sources.push(avif.clone());
         }
-        if sources.is_empty() {
+        let mut sources_iter = sources.into_iter();
+        let Some(primary) = sources_iter.next() else {
             self.failed
                 .insert(key, "у изображения отсутствует data URL".to_owned());
             return;
-        }
-
-        let Some(tx) = self.ensure_worker().cloned() else {
-            self.failed
-                .insert(key, "не удалось запустить поток декодирования".to_owned());
-            return;
         };
-        let job = DecodeJob {
-            tab_id,
-            asset_id: asset_id.clone(),
-            sources,
-        };
-        if tx.send(job).is_ok() {
-            self.pending.insert(key, asset_bytes);
-        } else {
-            self.failed
-                .insert(key, "поток декодирования недоступен".to_owned());
-        }
+        let fallback_data_url = sources_iter.next();
+        let token = self
+            .ensure_pool()
+            .enqueue_decode(tab_id, Some(asset_id.clone()), primary);
+        self.pending.insert(
+            key,
+            PendingDecode {
+                bytes: asset_bytes,
+                token: Some(token),
+                fallback_data_url,
+            },
+        );
     }
 
     /// Забирает готовые результаты фонового декодирования и загружает
@@ -400,48 +392,70 @@ impl TextureCache {
     /// кадр не «заснул» в reactive-режиме с заглушкой «Загрузка изображения…».
     /// Когда ожиданий нет, перерисовка не запрашивается.
     pub fn poll(&mut self, ctx: &Context) -> usize {
-        let mut outcomes: Vec<DecodeOutcome> = Vec::new();
-        let mut disconnected = false;
-        if let Some(rx) = &self.outcome_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(outcome) => outcomes.push(outcome),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let events = self
+            .pool
+            .as_ref()
+            .map(WorkerPool::drain_events)
+            .unwrap_or_default();
         let mut uploaded = 0;
-        for outcome in outcomes {
-            let key = (outcome.tab_id, outcome.asset_id.clone());
-            // Результат устарел: вкладка закрыта или ключ удалён/перезаписан.
-            if self.pending.remove(&key).is_none() {
-                continue;
-            }
-            match outcome.result {
-                Ok(decoded) => {
-                    if self.insert_decoded(ctx, outcome.tab_id, outcome.asset_id, decoded) {
+        for event in events {
+            match event {
+                PipelineEvent::Decoded {
+                    job,
+                    asset_id: Some(asset_id),
+                    image,
+                    ..
+                } => {
+                    let key = (job.tab_id, asset_id);
+                    let Some(pending) = self.pending.remove(&key) else {
+                        // Результат устарел: вкладка закрыта, ключ удалён или
+                        // уже загружен другим событием.
+                        continue;
+                    };
+                    if pending.token != Some(job) {
+                        // Событие старого поколения/запроса: возвращаем ожидание.
+                        self.pending.insert(key, pending);
+                        continue;
+                    }
+                    let decoded = Arc::unwrap_or_clone(image);
+                    if self.insert_decoded(ctx, key.0, key.1, decoded) {
                         uploaded += 1;
                     }
                 }
-                Err(message) => {
-                    self.failed.insert(key, message);
+                PipelineEvent::DecodeFailed {
+                    job,
+                    asset_id: Some(asset_id),
+                    error,
+                } => {
+                    let key = (job.tab_id, asset_id);
+                    let Some(pending) = self.pending.remove(&key) else {
+                        continue;
+                    };
+                    if pending.token != Some(job) {
+                        self.pending.insert(key, pending);
+                        continue;
+                    }
+                    if let Some(fallback) = pending.fallback_data_url
+                        && let Some(pool) = self.pool.as_ref()
+                    {
+                        // Основной data URL не декодировался — пробуем AVIF-запас.
+                        let token = pool.enqueue_decode(job.tab_id, Some(key.1.clone()), fallback);
+                        self.pending.insert(
+                            key,
+                            PendingDecode {
+                                bytes: pending.bytes,
+                                token: Some(token),
+                                fallback_data_url: None,
+                            },
+                        );
+                        continue;
+                    }
+                    self.failed.insert(key, error);
                 }
+                // Пул выделен под декодирование текстур; прочие события
+                // (Progress, AVIF-задачи) не относятся к кэшу и игнорируются.
+                _ => {}
             }
-        }
-        if disconnected {
-            // Фоновый поток неожиданно завершился: не оставляем ожидания
-            // висеть вечно и разрешаем повторный запуск воркера.
-            let pending: Vec<TextureKey> = self.pending.drain().map(|(key, _)| key).collect();
-            for key in pending {
-                self.failed
-                    .insert(key, "фоновое декодирование было прервано".to_owned());
-            }
-            self.job_tx = None;
-            self.outcome_rx = None;
         }
         if !self.pending.is_empty() {
             ctx.request_repaint_after(TEXTURE_POLL_INTERVAL);
@@ -462,9 +476,15 @@ impl TextureCache {
 
     /// Удаляет все текстуры и ожидания указанной вкладки (при её закрытии).
     ///
-    /// Поздние результаты декодирования закрытой вкладки будут проигнорированы.
+    /// Отменяет задачи вкладки в общем пуле (`WorkerPool::cancel_tab`), поэтому
+    /// поздние результаты декодирования закрытой вкладки игнорируются, а новые
+    /// запросы этой вкладки (если она снова откроется) получат новое поколение
+    /// автоматически при постановке задачи в пул.
     /// Возвращает количество удалённых готовых текстур.
     pub fn clear_tab(&mut self, tab_id: TabId) -> usize {
+        if let Some(pool) = &self.pool {
+            pool.cancel_tab(tab_id);
+        }
         let before = self.entries.len();
         self.entries.retain(|key, _| key.0 != tab_id);
         self.pending.retain(|key, _| key.0 != tab_id);
@@ -476,6 +496,12 @@ impl TextureCache {
 
     /// Полностью очищает кэш (все вкладки, ожидания и ошибки).
     pub fn clear(&mut self) {
+        if let Some(pool) = &self.pool {
+            let tabs: HashSet<TabId> = self.pending.keys().map(|(tab_id, _)| *tab_id).collect();
+            for tab in tabs {
+                pool.cancel_tab(tab);
+            }
+        }
         self.entries.clear();
         self.pending.clear();
         self.failed.clear();
@@ -497,7 +523,7 @@ impl TextureCache {
         self.pending
             .iter()
             .filter(|(key, _)| self.visible_keys.contains(*key))
-            .map(|(_, bytes)| *bytes)
+            .map(|(_, pending)| pending.bytes)
             .sum()
     }
 
@@ -530,23 +556,9 @@ impl TextureCache {
         }
     }
 
-    /// Лениво запускает фоновый поток декодирования.
-    fn ensure_worker(&mut self) -> Option<&Sender<DecodeJob>> {
-        if self.job_tx.is_none() {
-            let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
-            let (outcome_tx, outcome_rx) = mpsc::channel::<DecodeOutcome>();
-            let spawned = thread::Builder::new()
-                .name("gridmap-texture-decode".to_owned())
-                .spawn(move || decode_worker(&job_rx, &outcome_tx));
-            match spawned {
-                Ok(_handle) => {
-                    self.job_tx = Some(job_tx);
-                    self.outcome_rx = Some(outcome_rx);
-                }
-                Err(_) => return None,
-            }
-        }
-        self.job_tx.as_ref()
+    /// Лениво создаёт общий пул воркеров Task 6 при первом декодировании.
+    fn ensure_pool(&mut self) -> &WorkerPool {
+        self.pool.get_or_insert_with(WorkerPool::new)
     }
 }
 
@@ -554,38 +566,4 @@ impl Default for TextureCache {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Фоновый поток: декодирует задания по очереди, пока жив отправитель.
-fn decode_worker(jobs: &Receiver<DecodeJob>, outcomes: &Sender<DecodeOutcome>) {
-    while let Ok(job) = jobs.recv() {
-        let result = decode_sources(&job.sources);
-        let outcome = DecodeOutcome {
-            tab_id: job.tab_id,
-            asset_id: job.asset_id,
-            result,
-        };
-        if outcomes.send(outcome).is_err() {
-            break;
-        }
-    }
-}
-
-/// Декодирует первый успешный data URL из списка (исходник, затем AVIF).
-fn decode_sources(sources: &[String]) -> Result<DecodedImage, String> {
-    let mut last_error = "у изображения отсутствует data URL".to_owned();
-    for source in sources {
-        let payload = match crate::assets::decode_data_url(source) {
-            Ok(payload) => payload,
-            Err(error) => {
-                last_error = error.to_string();
-                continue;
-            }
-        };
-        match crate::assets::decode_image(&payload.bytes) {
-            Ok(decoded) => return Ok(decoded),
-            Err(error) => last_error = error.to_string(),
-        }
-    }
-    Err(last_error)
 }
