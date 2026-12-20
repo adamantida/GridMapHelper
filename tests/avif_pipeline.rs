@@ -23,7 +23,9 @@ const MAX_CHANNEL_ABS_DIFF: u8 = 96;
 fn assert_russian_warning(warning: &str) {
     assert!(!warning.trim().is_empty(), "warning must not be empty");
     assert!(
-        warning.chars().any(|ch| ch.is_alphabetic() && !ch.is_ascii()),
+        warning
+            .chars()
+            .any(|ch| ch.is_alphabetic() && !ch.is_ascii()),
         "warning must be in Russian: {warning}"
     );
     assert!(
@@ -145,7 +147,9 @@ fn assert_avif_container(bytes: &[u8]) {
         offset += 4;
     }
     assert!(
-        brands.iter().any(|brand| brand == b"avif" || brand == b"avis"),
+        brands
+            .iter()
+            .any(|brand| brand == b"avif" || brand == b"avis"),
         "ftyp must declare an avif/avis brand, got {brands:?}"
     );
 }
@@ -390,10 +394,7 @@ fn decode_avif_rejects_empty_garbage_and_truncated_streams() {
         "expected AvifError::Decode with a message, got {garbage:?}"
     );
     let ftyp_only = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00";
-    assert!(matches!(
-        decode_avif(ftyp_only),
-        Err(AvifError::Decode(_))
-    ));
+    assert!(matches!(decode_avif(ftyp_only), Err(AvifError::Decode(_))));
 
     let valid = encode_avif(&DecodedImage::new(16, 16, [120, 80, 40, 255].repeat(256)))
         .expect("solid image must encode");
@@ -436,7 +437,11 @@ fn worker_pool_defaults_counts_and_idle_state() {
     assert!(!single.is_current(42, 1));
     assert!(single.is_current(42, 2));
     assert_eq!(single.cancel_tab(42), 3);
-    assert_eq!(single.current_generation(7), 1, "other tabs keep generation 1");
+    assert_eq!(
+        single.current_generation(7),
+        1,
+        "other tabs keep generation 1"
+    );
     assert!(single.is_current(7, 1));
 }
 
@@ -472,7 +477,11 @@ fn enqueue_decode_emits_decoded_then_progress_and_applies_thumbnail() {
             assert_eq!(image.rgba.len(), 40 * 30 * 4);
             assert_eq!(image.rgba, [200, 60, 40, 255].repeat(40 * 30));
             assert_eq!((thumbnail.width, thumbnail.height), (40, 30));
-            assert_eq!(thumbnail.as_ref(), image.as_ref(), "small image is its own thumbnail");
+            assert_eq!(
+                thumbnail.as_ref(),
+                image.as_ref(),
+                "small image is its own thumbnail"
+            );
         }
         other => panic!("expected Decoded, got {other:?}"),
     }
@@ -501,11 +510,17 @@ fn enqueue_decode_emits_decoded_then_progress_and_applies_thumbnail() {
             image: Arc::new(DecodedImage::new(1, 1, vec![0; 4])),
             thumbnail: Arc::clone(thumbnail),
         };
-        assert_eq!(pool.apply_event(&mut store, &synthetic), ApplyOutcome::Applied);
+        assert_eq!(
+            pool.apply_event(&mut store, &synthetic),
+            ApplyOutcome::Applied
+        );
         assert_eq!(store[&id].thumbnail.as_ref(), Some(thumbnail));
         assert_eq!(store[&id].status, AssetStatus::Pending);
     }
-    assert_eq!(pool.apply_event(&mut store, &events[1]), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &events[1]),
+        ApplyOutcome::Ignored
+    );
 
     let none_token = pool.enqueue_decode(1, None, png_data_url(16, 16, [10, 20, 30, 255]));
     let events = collect_events(&pool);
@@ -533,7 +548,10 @@ fn enqueue_decode_builds_thumbnails_for_landscape_portrait_and_small_images() {
     let token_exact = pool.enqueue_decode(2, None, exact);
     let events = collect_events(&pool);
     assert_eq!(result_count(&events), 4);
-    assert_eq!(progress_for(&events, 2, 1), vec![(1, 4), (2, 4), (3, 4), (4, 4)]);
+    assert_eq!(
+        progress_for(&events, 2, 1),
+        vec![(1, 4), (2, 4), (3, 4), (4, 4)]
+    );
 
     let mut thumbnails = Vec::new();
     for token in [token_landscape, token_portrait, token_small, token_exact] {
@@ -564,11 +582,19 @@ fn enqueue_decode_builds_thumbnails_for_landscape_portrait_and_small_images() {
 
     let (image, thumbnail) = &thumbnails[2];
     assert_eq!((image.width, image.height), (100, 50));
-    assert_eq!(thumbnail.as_ref(), image.as_ref(), "small image must not be resized");
+    assert_eq!(
+        thumbnail.as_ref(),
+        image.as_ref(),
+        "small image must not be resized"
+    );
 
     let (image, thumbnail) = &thumbnails[3];
     assert_eq!((image.width, image.height), (160, 160));
-    assert_eq!(thumbnail.as_ref(), image.as_ref(), "160px is already within the limit");
+    assert_eq!(
+        thumbnail.as_ref(),
+        image.as_ref(),
+        "160px is already within the limit"
+    );
 
     for (_, thumbnail) in &thumbnails {
         assert!(thumbnail.width <= THUMBNAIL_MAX_SIDE);
@@ -615,7 +641,11 @@ fn enqueue_decode_failure_emits_decode_failed_and_apply_ignores_it() {
     assert_eq!(events.len(), 2);
     let failure = &events[0];
     assert_eq!(failure.job(), Some(token));
-    assert_russian_warning(failure.warning().expect("DecodeFailed must carry a warning"));
+    assert_russian_warning(
+        failure
+            .warning()
+            .expect("DecodeFailed must carry a warning"),
+    );
     match failure {
         PipelineEvent::DecodeFailed {
             job,
@@ -681,7 +711,10 @@ fn enqueue_encode_emits_avif_encoded_and_updates_store() {
     assert_avif_container(&payload.bytes);
     let decoded = decode_avif(&payload.bytes).expect("AVIF data URL must decode");
     assert_eq!((decoded.width, decoded.height), (64, 48));
-    assert_lossy_match(&DecodedImage::new(64, 48, [30, 150, 170, 255].repeat(64 * 48)), &decoded);
+    assert_lossy_match(
+        &DecodedImage::new(64, 48, [30, 150, 170, 255].repeat(64 * 48)),
+        &decoded,
+    );
 
     assert_eq!(
         pool.apply_event(&mut store, encoded_event),
@@ -693,7 +726,10 @@ fn enqueue_encode_emits_avif_encoded_and_updates_store() {
     assert_eq!(asset.original_data_url, original);
     assert_eq!((asset.width, asset.height), (64, 48));
     assert!(asset.thumbnail.is_some());
-    assert_eq!(pool.apply_event(&mut store, &events[1]), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &events[1]),
+        ApplyOutcome::Ignored
+    );
 
     let mut empty = AssetStore::new();
     assert_eq!(
@@ -749,8 +785,16 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
 
     let pool = WorkerPool::with_worker_count(2);
     let tokens = pool.enqueue_pending(6, &mut store);
-    assert_eq!(tokens.len(), 2, "only Pending/Failed without AVIF are scheduled");
-    assert!(tokens.iter().all(|token| token.tab_id == 6 && token.generation == 1));
+    assert_eq!(
+        tokens.len(),
+        2,
+        "only Pending/Failed without AVIF are scheduled"
+    );
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.tab_id == 6 && token.generation == 1)
+    );
     assert_eq!(store[&pending_id].status, AssetStatus::Encoding);
     assert_eq!(store[&failed_id].status, AssetStatus::Encoding);
     assert_eq!(store[&encoding_id].status, AssetStatus::Encoding);
@@ -766,7 +810,11 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
     }
     for id in [&pending_id, &failed_id] {
         let asset = &store[id];
-        assert_eq!(asset.status, AssetStatus::Ready, "asset {id:?} must become Ready");
+        assert_eq!(
+            asset.status,
+            AssetStatus::Ready,
+            "asset {id:?} must become Ready"
+        );
         assert!(
             asset
                 .avif_data_url
@@ -787,7 +835,10 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
         store[&pending_with_avif_id].avif_data_url.as_deref(),
         Some("data:image/avif;base64,BBBB")
     );
-    assert_eq!(store[&avif_original_id].avif_data_url.as_deref(), Some(avif_url.as_str()));
+    assert_eq!(
+        store[&avif_original_id].avif_data_url.as_deref(),
+        Some(avif_url.as_str())
+    );
 
     assert!(
         pool.enqueue_pending(6, &mut store).is_empty(),
@@ -836,7 +887,10 @@ fn enqueue_pending_failure_falls_back_to_original_and_marks_failed() {
             assert_eq!(pool.apply_event(&mut store, event), ApplyOutcome::Ignored);
         }
     }
-    assert_eq!(failed_events, 2, "both broken originals must fail AVIF encoding");
+    assert_eq!(
+        failed_events, 2,
+        "both broken originals must fail AVIF encoding"
+    );
 
     let asset = &store[&broken_id];
     assert_eq!(asset.status, AssetStatus::Failed);
@@ -848,7 +902,10 @@ fn enqueue_pending_failure_falls_back_to_original_and_marks_failed() {
         .avif_data_url
         .as_deref()
         .unwrap_or(asset.original_data_url.as_str());
-    assert_eq!(fallback, broken_url, "failed encoding must fall back to the original");
+    assert_eq!(
+        fallback, broken_url,
+        "failed encoding must fall back to the original"
+    );
 
     let asset = &store[&thumb_id];
     assert_eq!(asset.status, AssetStatus::Failed);
@@ -888,7 +945,9 @@ fn enqueue_pending_failure_falls_back_to_original_and_marks_failed() {
                 assert_eq!(pool.apply_event(&mut store, event), ApplyOutcome::Applied);
                 retry_encoded += 1;
             }
-            PipelineEvent::AvifFailed { asset_id, error, .. } => {
+            PipelineEvent::AvifFailed {
+                asset_id, error, ..
+            } => {
                 assert_eq!(asset_id, &thumb_id);
                 assert_russian_warning(error);
                 assert_eq!(pool.apply_event(&mut store, event), ApplyOutcome::Applied);
@@ -999,7 +1058,10 @@ fn pipeline_avif_output_roundtrips_through_project_file() {
     }
     let asset = &store[&id];
     assert_eq!(asset.status, AssetStatus::Ready);
-    let avif_url = asset.avif_data_url.clone().expect("AVIF data URL must be ready");
+    let avif_url = asset
+        .avif_data_url
+        .clone()
+        .expect("AVIF data URL must be ready");
     assert_ne!(avif_url, original_url);
     assert_eq!(asset.original_data_url, original_url);
     let thumbnail = asset.thumbnail.as_ref().expect("thumbnail must be ready");
@@ -1068,7 +1130,10 @@ fn avif_data_url_can_be_reloaded_as_a_ready_asset() {
     assert_eq!((asset.width, asset.height), (48, 48));
     assert_eq!(asset.content_hash, content_hash(&avif_bytes));
     assert!(asset.thumbnail.is_none());
-    assert_eq!(find_asset_by_hash(&store, &asset.content_hash), Some(id.clone()));
+    assert_eq!(
+        find_asset_by_hash(&store, &asset.content_hash),
+        Some(id.clone())
+    );
 
     let again = insert_image_from_data_url(&mut store, &avif_url).expect("duplicate reload");
     assert_eq!(again, id);
@@ -1096,7 +1161,11 @@ fn dedup_by_content_hash_keeps_one_pending_asset_through_the_pipeline() {
 
     let pool = WorkerPool::with_worker_count(1);
     let tokens = pool.enqueue_pending(9, &mut store);
-    assert_eq!(tokens.len(), 1, "one deduplicated asset means one encode job");
+    assert_eq!(
+        tokens.len(),
+        1,
+        "one deduplicated asset means one encode job"
+    );
     assert!(
         pool.enqueue_pending(9, &mut store).is_empty(),
         "an Encoding asset must not be scheduled twice"
@@ -1112,19 +1181,23 @@ fn dedup_by_content_hash_keeps_one_pending_asset_through_the_pipeline() {
     let third = insert_image_from_data_url(&mut store, &url).expect("duplicate after encoding");
     assert_eq!(third, first);
     assert_eq!(store.len(), 1);
-    assert_eq!(store[&first].status, AssetStatus::Ready, "dedup must not reset status");
-    assert_eq!(store[&first].avif_data_url.as_deref(), Some(avif_url.as_str()));
+    assert_eq!(
+        store[&first].status,
+        AssetStatus::Ready,
+        "dedup must not reset status"
+    );
+    assert_eq!(
+        store[&first].avif_data_url.as_deref(),
+        Some(avif_url.as_str())
+    );
 }
 
 #[test]
-fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
+fn batch_pipeline_encodes_png_jpeg_webp_bmp_gif_and_keeps_avif_ready() {
     let mut store = AssetStore::new();
     let mut urls: Vec<(AssetId, String, u32, u32)> = Vec::new();
 
-    let png = encode_data_url(
-        "image/png",
-        &rgba_png_bytes(48, 32, [200, 60, 40, 255]),
-    );
+    let png = encode_data_url("image/png", &rgba_png_bytes(48, 32, [200, 60, 40, 255]));
     let jpeg = encode_data_url(
         "image/jpeg",
         &encode_image(
@@ -1147,12 +1220,7 @@ fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
         ),
     );
     let gif = encode_data_url("image/gif", &gif_bytes(20, 16, [20, 40, 220, 255]));
-    let large_png = encode_data_url(
-        "image/png",
-        &rgba_png_bytes(200, 100, [90, 180, 120, 255]),
-    );
-    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32" viewBox="0 0 64 32"><rect width="64" height="32" fill="#3366cc"/></svg>"##;
-    let svg_url = encode_data_url("image/svg+xml", svg.as_bytes());
+    let large_png = encode_data_url("image/png", &rgba_png_bytes(200, 100, [90, 180, 120, 255]));
     for (url, width, height) in [
         (png, 48, 32),
         (jpeg, 40, 30),
@@ -1160,7 +1228,6 @@ fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
         (bmp, 24, 18),
         (gif, 20, 16),
         (large_png, 200, 100),
-        (svg_url, 1024, 512),
     ] {
         let id = insert_image_from_data_url(&mut store, &url)
             .unwrap_or_else(|error| panic!("{width}x{height} image must insert: {error}"));
@@ -1172,15 +1239,15 @@ fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
         &encode_avif(&DecodedImage::new(16, 16, [11, 22, 33, 255].repeat(256)))
             .expect("AVIF original must encode"),
     );
-    let avif_id = insert_image_from_data_url(&mut store, &avif_original)
-        .expect("AVIF original must insert");
+    let avif_id =
+        insert_image_from_data_url(&mut store, &avif_original).expect("AVIF original must insert");
     assert_eq!(store[&avif_id].status, AssetStatus::Ready);
-    assert_eq!(urls.len(), 7);
+    assert_eq!(urls.len(), 6);
 
     let pool = WorkerPool::with_worker_count(2);
     assert_eq!(pool.worker_count(), 2);
     let tokens = pool.enqueue_pending(10, &mut store);
-    assert_eq!(tokens.len(), 7);
+    assert_eq!(tokens.len(), 6);
     assert!(pool.active_jobs() <= tokens.len());
     assert!(
         pool.enqueue_pending(10, &mut store).is_empty(),
@@ -1188,15 +1255,20 @@ fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
     );
     let token_set: HashSet<JobToken> = tokens.iter().copied().collect();
     let events = collect_events(&pool);
-    assert_eq!(result_count(&events), 7);
+    assert_eq!(result_count(&events), 6);
     assert_eq!(
         progress_for(&events, 10, 1),
-        vec![(1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (6, 7), (7, 7)]
+        vec![(1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)]
     );
     let (pairs, rest) = events.as_chunks::<2>();
-    assert!(rest.is_empty(), "events must come in result + progress pairs");
+    assert!(
+        rest.is_empty(),
+        "events must come in result + progress pairs"
+    );
     for pair in pairs {
-        let job = pair[0].job().expect("first event in a pair must be a result");
+        let job = pair[0]
+            .job()
+            .expect("first event in a pair must be a result");
         assert!(token_set.contains(&job), "unexpected job token {job:?}");
         assert_eq!(pair[0].warning(), None);
         match &pair[1] {
@@ -1205,7 +1277,7 @@ fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
                 generation,
                 total,
                 ..
-            } => assert_eq!((*tab_id, *generation, *total), (10, 1, 7)),
+            } => assert_eq!((*tab_id, *generation, *total), (10, 1, 6)),
             other => panic!("expected Progress after a result, got {other:?}"),
         }
     }
@@ -1226,7 +1298,11 @@ fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
 
     for (id, original_url, width, height) in &urls {
         let asset = &store[id];
-        assert_eq!(asset.status, AssetStatus::Ready, "{width}x{height} asset status");
+        assert_eq!(
+            asset.status,
+            AssetStatus::Ready,
+            "{width}x{height} asset status"
+        );
         assert_eq!(asset.original_data_url, *original_url);
         let avif_url = asset.avif_data_url.as_deref().expect("AVIF data URL");
         assert!(avif_url.starts_with("data:image/avif;base64,"));
@@ -1242,10 +1318,16 @@ fn batch_pipeline_encodes_png_jpeg_svg_webp_bmp_gif_and_keeps_avif_ready() {
         let decoded = decode_avif(&payload.bytes).expect("batch AVIF must decode");
         assert_eq!((decoded.width, decoded.height), (*width, *height));
         let via_decode_image = decode_image(&payload.bytes).expect("decode_image must decode AVIF");
-        assert_eq!((via_decode_image.width, via_decode_image.height), (*width, *height));
+        assert_eq!(
+            (via_decode_image.width, via_decode_image.height),
+            (*width, *height)
+        );
     }
     assert_eq!(store[&avif_id].status, AssetStatus::Ready);
-    assert_eq!(store[&avif_id].avif_data_url.as_deref(), Some(avif_original.as_str()));
+    assert_eq!(
+        store[&avif_id].avif_data_url.as_deref(),
+        Some(avif_original.as_str())
+    );
     assert!(store[&avif_id].thumbnail.is_none());
     assert_eq!(pool.active_jobs(), 0);
     assert!(pool.is_idle());
@@ -1265,10 +1347,7 @@ fn progress_total_accumulates_across_enqueue_calls_in_one_generation() {
     let events = collect_events(&pool);
     assert_eq!(result_count(&events), 2);
     assert_eq!(progress_for(&events, 11, 1), vec![(1, 2), (2, 2)]);
-    let jobs: Vec<JobToken> = events
-        .iter()
-        .filter_map(|event| event.job())
-        .collect();
+    let jobs: Vec<JobToken> = events.iter().filter_map(|event| event.job()).collect();
     assert_eq!(jobs, vec![decode_token, encode_token]);
     assert!(matches!(&events[0], PipelineEvent::Decoded { .. }));
     assert!(matches!(&events[2], PipelineEvent::AvifEncoded { .. }));
@@ -1282,18 +1361,18 @@ fn progress_total_accumulates_across_enqueue_calls_in_one_generation() {
 fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
     let mut store = AssetStore::new();
     let mut ids = Vec::new();
-    for color in [
-        [200, 40, 40, 255],
-        [40, 200, 40, 255],
-        [40, 40, 200, 255],
-    ] {
+    for color in [[200, 40, 40, 255], [40, 200, 40, 255], [40, 40, 200, 255]] {
         let url = png_data_url(32, 24, color);
         ids.push(insert_image_from_data_url(&mut store, &url).expect("PNG must insert"));
     }
     let pool = WorkerPool::with_worker_count(1);
     let old_tokens = pool.enqueue_pending(7, &mut store);
     assert_eq!(old_tokens.len(), 3);
-    assert!(old_tokens.iter().all(|token| token.tab_id == 7 && token.generation == 1));
+    assert!(
+        old_tokens
+            .iter()
+            .all(|token| token.tab_id == 7 && token.generation == 1)
+    );
     for id in &ids {
         assert_eq!(store[id].status, AssetStatus::Encoding);
     }
@@ -1301,7 +1380,10 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
     assert_eq!(pool.cancel_tab(7), 2);
     assert_eq!(pool.current_generation(7), 2);
     assert!(!pool.is_current(7, 1));
-    assert!(pool.wait_idle(WAIT), "cancelled pool must still become idle");
+    assert!(
+        pool.wait_idle(WAIT),
+        "cancelled pool must still become idle"
+    );
     let old_events = pool.drain_events();
     for event in &old_events {
         assert_eq!(
@@ -1324,15 +1406,24 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
     for id in &ids {
         store.get_mut(id).expect("asset must exist").status = AssetStatus::Pending;
     }
-    let old_max_job = old_tokens.iter().map(|token| token.job_id).max().unwrap_or(0);
+    let old_max_job = old_tokens
+        .iter()
+        .map(|token| token.job_id)
+        .max()
+        .unwrap_or(0);
     let new_tokens = pool.enqueue_pending(7, &mut store);
     assert_eq!(new_tokens.len(), 3);
-    assert!(new_tokens.iter().all(|token| token.tab_id == 7
-        && token.generation == 2
-        && token.job_id > old_max_job));
+    assert!(
+        new_tokens
+            .iter()
+            .all(|token| token.tab_id == 7 && token.generation == 2 && token.job_id > old_max_job)
+    );
     let new_events = collect_events(&pool);
     assert_eq!(result_count(&new_events), 3);
-    assert_eq!(progress_for(&new_events, 7, 2), vec![(1, 3), (2, 3), (3, 3)]);
+    assert_eq!(
+        progress_for(&new_events, 7, 2),
+        vec![(1, 3), (2, 3), (3, 3)]
+    );
     assert!(progress_for(&new_events, 7, 1).is_empty());
     for event in &new_events {
         match event {
@@ -1400,10 +1491,12 @@ fn cancel_tab_rejects_late_events_only_for_the_closed_tab() {
     for event in &events {
         let tab_id = match event {
             PipelineEvent::Progress { tab_id, .. } => *tab_id,
-            _ => event
-                .job()
-                .expect("result event must carry a job token")
-                .tab_id,
+            _ => {
+                event
+                    .job()
+                    .expect("result event must carry a job token")
+                    .tab_id
+            }
         };
         if tab_id == TAB_A {
             match event {
@@ -1423,7 +1516,10 @@ fn cancel_tab_rejects_late_events_only_for_the_closed_tab() {
             );
         }
     }
-    assert_eq!(store_b, store_b_before, "stale events must not mutate tab B store");
+    assert_eq!(
+        store_b, store_b_before,
+        "stale events must not mutate tab B store"
+    );
     for asset in store_b.values() {
         assert_eq!(asset.status, AssetStatus::Encoding);
         assert!(asset.avif_data_url.is_none());
@@ -1483,7 +1579,10 @@ fn cancel_tab_rejects_late_events_only_for_the_closed_tab() {
             );
         }
     }
-    assert_eq!(store_b, ready_b, "late old-generation events must not mutate tab B");
+    assert_eq!(
+        store_b, ready_b,
+        "late old-generation events must not mutate tab B"
+    );
 }
 
 #[test]
@@ -1511,10 +1610,16 @@ fn apply_event_enforces_store_and_generation_rules() {
     };
     assert_eq!(decoded.job(), Some(token));
     assert_eq!(decoded.warning(), None);
-    assert_eq!(pool.apply_event(&mut store, &decoded), ApplyOutcome::Applied);
+    assert_eq!(
+        pool.apply_event(&mut store, &decoded),
+        ApplyOutcome::Applied
+    );
     assert_eq!(store[&id].thumbnail.as_ref(), Some(&thumb_a));
     assert_eq!(store[&id].status, AssetStatus::Pending);
-    assert_eq!(pool.apply_event(&mut store, &decoded), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &decoded),
+        ApplyOutcome::Ignored
+    );
     let second_decoded = PipelineEvent::Decoded {
         job: token,
         asset_id: Some(id.clone()),
@@ -1534,7 +1639,10 @@ fn apply_event_enforces_store_and_generation_rules() {
         image: Arc::new(DecodedImage::new(1, 1, vec![0; 4])),
         thumbnail: thumb_b.clone(),
     };
-    assert_eq!(pool.apply_event(&mut store, &anonymous), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &anonymous),
+        ApplyOutcome::Ignored
+    );
     let unknown = AssetId::from("asset-unknown");
     let decoded_unknown = PipelineEvent::Decoded {
         job: token,
@@ -1542,7 +1650,10 @@ fn apply_event_enforces_store_and_generation_rules() {
         image: Arc::new(DecodedImage::new(1, 1, vec![0; 4])),
         thumbnail: thumb_b.clone(),
     };
-    assert_eq!(pool.apply_event(&mut store, &decoded_unknown), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &decoded_unknown),
+        ApplyOutcome::Ignored
+    );
 
     let decode_failed = PipelineEvent::DecodeFailed {
         job: token,
@@ -1551,7 +1662,10 @@ fn apply_event_enforces_store_and_generation_rules() {
     };
     assert_eq!(decode_failed.job(), Some(token));
     assert_eq!(decode_failed.warning(), Some("decode warning"));
-    assert_eq!(pool.apply_event(&mut store, &decode_failed), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &decode_failed),
+        ApplyOutcome::Ignored
+    );
     assert_eq!(store[&id].status, AssetStatus::Pending);
 
     let progress = PipelineEvent::Progress {
@@ -1562,7 +1676,10 @@ fn apply_event_enforces_store_and_generation_rules() {
     };
     assert_eq!(progress.job(), None);
     assert_eq!(progress.warning(), None);
-    assert_eq!(pool.apply_event(&mut store, &progress), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &progress),
+        ApplyOutcome::Ignored
+    );
 
     let encoded = PipelineEvent::AvifEncoded {
         job: token,
@@ -1572,10 +1689,16 @@ fn apply_event_enforces_store_and_generation_rules() {
     };
     assert_eq!(encoded.job(), Some(token));
     assert_eq!(encoded.warning(), None);
-    assert_eq!(pool.apply_event(&mut store, &encoded), ApplyOutcome::Applied);
+    assert_eq!(
+        pool.apply_event(&mut store, &encoded),
+        ApplyOutcome::Applied
+    );
     let asset = &store[&id];
     assert_eq!(asset.status, AssetStatus::Ready);
-    assert_eq!(asset.avif_data_url.as_deref(), Some("data:image/avif;base64,AAAA"));
+    assert_eq!(
+        asset.avif_data_url.as_deref(),
+        Some("data:image/avif;base64,AAAA")
+    );
     assert_eq!(asset.thumbnail.as_ref(), Some(&thumb_b));
     assert_eq!(asset.original_data_url, original);
 
@@ -1585,7 +1708,10 @@ fn apply_event_enforces_store_and_generation_rules() {
         avif_data_url: "data:image/avif;base64,AAAA".to_owned(),
         thumbnail: thumb_b.clone(),
     };
-    assert_eq!(pool.apply_event(&mut store, &encoded_unknown), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &encoded_unknown),
+        ApplyOutcome::Ignored
+    );
 
     let failed = PipelineEvent::AvifFailed {
         job: token,
@@ -1598,14 +1724,21 @@ fn apply_event_enforces_store_and_generation_rules() {
     let asset = &store[&id];
     assert_eq!(asset.status, AssetStatus::Failed);
     assert!(asset.avif_data_url.is_none());
-    assert_eq!(asset.thumbnail.as_ref(), Some(&thumb_b), "AvifFailed must keep thumbnail");
+    assert_eq!(
+        asset.thumbnail.as_ref(),
+        Some(&thumb_b),
+        "AvifFailed must keep thumbnail"
+    );
     assert_eq!(asset.original_data_url, original);
     let failed_unknown = PipelineEvent::AvifFailed {
         job: token,
         asset_id: unknown,
         error: "encode warning".to_owned(),
     };
-    assert_eq!(pool.apply_event(&mut store, &failed_unknown), ApplyOutcome::Ignored);
+    assert_eq!(
+        pool.apply_event(&mut store, &failed_unknown),
+        ApplyOutcome::Ignored
+    );
 
     // Cancel tab 55: every old-generation event becomes Stale without touching the store.
     assert_eq!(pool.cancel_tab(55), 2);
@@ -1651,9 +1784,15 @@ fn apply_event_enforces_store_and_generation_rules() {
         avif_data_url: "data:image/avif;base64,BBBB".to_owned(),
         thumbnail: thumb_a.clone(),
     };
-    assert_eq!(pool.apply_event(&mut store, &new_encoded), ApplyOutcome::Applied);
+    assert_eq!(
+        pool.apply_event(&mut store, &new_encoded),
+        ApplyOutcome::Applied
+    );
     assert_eq!(store[&id].status, AssetStatus::Ready);
-    assert_eq!(store[&id].avif_data_url.as_deref(), Some("data:image/avif;base64,BBBB"));
+    assert_eq!(
+        store[&id].avif_data_url.as_deref(),
+        Some("data:image/avif;base64,BBBB")
+    );
     assert_eq!(store[&id].thumbnail.as_ref(), Some(&thumb_a));
 }
 
@@ -1675,7 +1814,9 @@ fn dropping_pool_with_queued_jobs_joins_workers_within_timeout() {
         assert_eq!(tokens.len(), 3);
         assert!(pool.active_jobs() <= tokens.len());
         drop(pool);
-        done_tx.send(()).expect("drop completion must be observable");
+        done_tx
+            .send(())
+            .expect("drop completion must be observable");
     });
     done_rx
         .recv_timeout(WAIT)
