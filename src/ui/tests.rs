@@ -1487,7 +1487,7 @@ fn input_field_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
         visit_shape(&clipped.shape, &mut |shape| {
             if let egui::Shape::Rect(rect_shape) = shape
                 && rect_shape.fill == fill
-                && rect_shape.rect.width() > 180.0
+                && rect_shape.rect.width() > 100.0
                 && rect_shape.rect.height() >= FIELD_HEIGHT - 0.5
             {
                 rects.push(rect_shape.rect);
@@ -1522,7 +1522,7 @@ fn text_event(text: &str) -> Event {
 }
 
 fn tall_screen_input() -> RawInput {
-    screen_input_size(1440.0, 1400.0)
+    screen_input_size(1440.0, 1600.0)
 }
 
 fn raw_events_tall(events: Vec<Event>) -> RawInput {
@@ -1580,6 +1580,34 @@ fn demo_location<'a>(tab: &'a AtlasTab, id: &str) -> &'a Location {
         .iter()
         .find(|location| location.id.as_str() == id)
         .expect("demo location must exist")
+}
+
+fn demo_note<'a>(tab: &'a AtlasTab, id: &str) -> &'a Note {
+    tab.project
+        .notes
+        .iter()
+        .find(|note| note.id.as_str() == id)
+        .expect("demo note must exist")
+}
+
+fn demo_path<'a>(tab: &'a AtlasTab, id: &str) -> &'a Path {
+    tab.project
+        .paths
+        .iter()
+        .find(|path| path.id.as_str() == id)
+        .expect("demo path must exist")
+}
+
+fn demo_group<'a>(tab: &'a AtlasTab, id: &str) -> &'a Group {
+    tab.project
+        .groups
+        .iter()
+        .find(|group| group.id.as_str() == id)
+        .expect("demo group must exist")
+}
+
+fn thumbnail_rgba(width: u32, height: u32) -> Vec<u8> {
+    [200_u8, 120, 60, 255].repeat((width * height) as usize)
 }
 
 fn wheel_events(delta_y: f32, modifiers: Modifiers) -> Vec<Event> {
@@ -2068,7 +2096,7 @@ fn inspector_overview_creates_and_paints_thumbnail_texture_headless() {
     assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
     assert!((10.0..40.0).contains(&thumb_rect.width()));
     assert!((10.0..40.0).contains(&thumb_rect.height()));
-    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1400.0));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1600.0));
     assert!(screen.contains(thumb_rect.min));
     assert!(screen.contains(thumb_rect.max));
     assert!(
@@ -2362,5 +2390,377 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
     assert_close(horizontal2.center().x, horizontal1.center().x);
     assert_close(vertical2.center().x, vertical1.center().x);
     assert_eq!(tab.project, expected_project);
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn inspector_reverse_click_from_description_to_title_preserves_text_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let desc_rect = fields[1];
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Перевал Ветров", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, desc_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "Новое описание перевала.", &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Горный тракт и застава на границе королевства."
+    );
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Новое описание перевала."
+    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(
+        tab.history.undo_len(),
+        2,
+        "description commit must add one entry without a rollback"
+    );
+
+    let _ = type_into_focused(&ctx, "Перевал Северный", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Северный");
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Новое описание перевала."
+    );
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_shift_tab_from_description_to_title_preserves_text_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let desc_rect = fields[1];
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Перевал Ветров", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, desc_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "Описание после Shift+Tab.", &mut tab, &mut state);
+    let _ = inspector_frame(
+        &ctx,
+        raw_events_tall(vec![key_event(Key::Tab, Modifiers::SHIFT)]),
+        &mut tab,
+        &mut state,
+    );
+    let _ = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Описание после Shift+Tab."
+    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(tab.history.undo_len(), 2);
+
+    let _ = type_into_focused(&ctx, "Перевал Северный", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Северный");
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Описание после Shift+Tab."
+    );
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_reverse_click_from_width_to_x_commits_width_once() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(
+        fields.len() >= 5,
+        "location frame fields must render: {}",
+        fields.len()
+    );
+    let x_rect = fields[2];
+    let width_rect = fields[4];
+    assert!(width_rect.top() > x_rect.top());
+
+    let _ = click_inspector(&ctx, width_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "420", &mut tab, &mut state);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).width, 372.0);
+    let _ = click_inspector(&ctx, x_rect.center(), &mut tab, &mut state);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).width, 420.0);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).x, -600.0);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "-650", &mut tab, &mut state);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).x, -600.0);
+    assert!(state.commit_pending(&mut tab));
+    assert_close(demo_location(&tab, DEMO_PASS_ID).x, -650.0);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).width, 420.0);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).y, -250.0);
+    assert_eq!(tab.history.undo_len(), 2);
+}
+
+#[test]
+fn inspector_reverse_click_from_note_text_to_title_preserves_text_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Note(NoteId::from(DEMO_SECRET_NOTE_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let text_rect = fields[1];
+    assert!(text_rect.height() > title_rect.height());
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Тайна гавани", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, text_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_note(&tab, DEMO_SECRET_NOTE_ID).title, "Тайна гавани");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "Новый текст заметки.", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    assert_eq!(
+        demo_note(&tab, DEMO_SECRET_NOTE_ID).text,
+        "Новый текст заметки."
+    );
+    assert_eq!(demo_note(&tab, DEMO_SECRET_NOTE_ID).title, "Тайна гавани");
+    assert_eq!(tab.history.undo_len(), 2);
+
+    let _ = type_into_focused(&ctx, "Тайна обсерватории", &mut tab, &mut state);
+    assert_eq!(demo_note(&tab, DEMO_SECRET_NOTE_ID).title, "Тайна гавани");
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(
+        demo_note(&tab, DEMO_SECRET_NOTE_ID).title,
+        "Тайна обсерватории"
+    );
+    assert_eq!(
+        demo_note(&tab, DEMO_SECRET_NOTE_ID).text,
+        "Новый текст заметки."
+    );
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_reverse_click_from_hours_to_path_name_preserves_hours_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Path(PathId::from(DEMO_SALT_ROAD_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 4, "path fields must render: {}", fields.len());
+    let name_rect = fields[0];
+    let hours_rect = fields[3];
+    assert!(hours_rect.top() > name_rect.top());
+
+    let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Новый тракт", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, hours_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_path(&tab, DEMO_SALT_ROAD_ID).name, "Новый тракт");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "60", &mut tab, &mut state);
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 72.0);
+    let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 60.0);
+    assert_eq!(demo_path(&tab, DEMO_SALT_ROAD_ID).name, "Новый тракт");
+    assert_eq!(tab.history.undo_len(), 2);
+
+    let _ = type_into_focused(&ctx, "Соляной тракт Севера", &mut tab, &mut state);
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(
+        demo_path(&tab, DEMO_SALT_ROAD_ID).name,
+        "Соляной тракт Севера"
+    );
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 60.0);
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_group_name_is_limited_to_sixty_chars_before_commit() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Group(GroupId::from(DEMO_GROUP_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(!fields.is_empty());
+    let name_rect = fields[0];
+
+    let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
+    let too_long = "Г".repeat(MAX_GROUP_NAME_CHARS + 40);
+    let expected: String = too_long.chars().take(MAX_GROUP_NAME_CHARS).collect();
+    let typed = type_into_focused(&ctx, &too_long, &mut tab, &mut state);
+    assert_eq!(demo_group(&tab, DEMO_GROUP_ID).name, "Северный путь");
+    let name_shape = text_shape_positions(&typed.shapes)
+        .into_iter()
+        .map(|shape| shape.text)
+        .find(|text| text.starts_with('Г'))
+        .expect("typed group name must be painted");
+    assert_eq!(name_shape.chars().count(), MAX_GROUP_NAME_CHARS);
+    assert_eq!(name_shape, expected);
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(demo_group(&tab, DEMO_GROUP_ID).name, expected);
+    assert_eq!(
+        demo_group(&tab, DEMO_GROUP_ID).name.chars().count(),
+        MAX_GROUP_NAME_CHARS
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+#[test]
+fn inspector_remove_tab_drops_state_textures_and_pending_drafts() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let Some(asset) = tab.assets.get_mut(&pass_image) else {
+        panic!("demo asset must exist");
+    };
+    asset.thumbnail = Some(Arc::new(DecodedImage::new(2, 2, thumbnail_rgba(2, 2))));
+    let mut state = InspectorState::default();
+    let (_, overview) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let loaded = textured_meshes(&overview.shapes);
+    assert_eq!(loaded.len(), 1);
+    let first_texture = loaded[0].0;
+    assert!(overview.texture_ids_set.contains(&first_texture));
+    assert!(format!("{state:?}").contains("thumbnails: 1"));
+
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let (_, location_frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&location_frame.shapes);
+    assert!(!fields.is_empty());
+    let _ = click_inspector(&ctx, fields[0].center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Черновик удалённой вкладки", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+
+    state.remove_tab(tab.tab_id);
+    let debug = format!("{state:?}");
+    assert!(
+        !debug.contains("thumbnails"),
+        "remove_tab must drop the tab entry with its textures: {debug}"
+    );
+    assert!(
+        !state.commit_pending(&mut tab),
+        "remove_tab must drop pending drafts"
+    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+    state.cancel_pending(tab.tab_id);
+    state.remove_tab(TabId::new(999));
+
+    tab.selection = Selection::None;
+    let (_, reopened) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let reloaded = textured_meshes(&reopened.shapes);
+    assert_eq!(reloaded.len(), 1);
+    assert!(reopened.texture_ids_set.contains(&reloaded[0].0));
+    assert!(format!("{state:?}").contains("thumbnails: 1"));
+}
+
+#[test]
+fn inspector_overview_loads_thumbnails_lazily_when_locations_section_expands() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let mut state = InspectorState::default();
+    let (_, initial) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let header = text_shape_positions(&initial.shapes)
+        .into_iter()
+        .find(|shape| shape.text == "ЛОКАЦИИ")
+        .expect("overview.locations header must render");
+    let header_click = pos2(header.pos.x + 24.0, header.pos.y + header.size.y * 0.5);
+
+    let _ = click_inspector(&ctx, header_click, &mut tab, &mut state);
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let Some(asset) = tab.assets.get_mut(&pass_image) else {
+        panic!("demo asset must exist");
+    };
+    asset.thumbnail = Some(Arc::new(DecodedImage::new(2, 2, thumbnail_rgba(2, 2))));
+
+    let (_, collapsed) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert!(
+        textured_meshes(&collapsed.shapes).is_empty(),
+        "collapsed locations section must not load or paint thumbnails"
+    );
+    assert!(!format!("{state:?}").contains("thumbnails: 1"));
+
+    let expanded = click_inspector(&ctx, header_click, &mut tab, &mut state);
+    let meshes = textured_meshes(&expanded.shapes);
+    assert_eq!(meshes.len(), 1);
+    assert!(expanded.texture_ids_set.contains(&meshes[0].0));
+    assert!(format!("{state:?}").contains("thumbnails: 1"));
+}
+
+#[test]
+fn inspector_thumbnail_uv_cover_crops_portrait_square_and_landscape() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let harbor_image = demo_location(&tab, DEMO_HARBOR_ID).image.clone();
+    let observatory_image = demo_location(&tab, DEMO_OBSERVATORY_ID).image.clone();
+    let thumbnails = [
+        (pass_image, 2, 4),
+        (harbor_image, 2, 2),
+        (observatory_image, 4, 2),
+    ];
+    for (image, width, height) in thumbnails {
+        let Some(asset) = tab.assets.get_mut(&image) else {
+            panic!("demo asset must exist");
+        };
+        asset.thumbnail = Some(Arc::new(DecodedImage::new(
+            width,
+            height,
+            thumbnail_rgba(width, height),
+        )));
+    }
+    let mut state = InspectorState::default();
+    let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(response.delete_request, None);
+    let meshes = textured_meshes(&frame.shapes);
+    assert_eq!(meshes.len(), 3);
+    for &(texture, _, _) in &meshes {
+        assert!(frame.texture_ids_set.contains(&texture));
+    }
+
+    // 2×4 portrait: full width, vertically centered crop (v 0.25..0.75).
+    let portrait = meshes[0].2;
+    assert_close(portrait.left(), 0.0);
+    assert_close(portrait.right(), 1.0);
+    assert_close(portrait.top(), 0.25);
+    assert_close(portrait.bottom(), 0.75);
+    assert_close(portrait.width(), 1.0);
+    assert_close(portrait.height(), 0.5);
+
+    // 2×2 square: full UV rectangle.
+    let square = meshes[1].2;
+    assert_eq!(square, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+
+    // 4×2 landscape: full height, horizontally centered crop (u 0.25..0.75).
+    let landscape = meshes[2].2;
+    assert_close(landscape.left(), 0.25);
+    assert_close(landscape.right(), 0.75);
+    assert_close(landscape.top(), 0.0);
+    assert_close(landscape.bottom(), 1.0);
+    assert_close(landscape.width(), 0.5);
+    assert_close(landscape.height(), 1.0);
     assert_eq!(tab.history.undo_len(), 0);
 }
