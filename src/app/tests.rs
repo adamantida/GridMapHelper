@@ -3232,7 +3232,7 @@ fn anchor_lookup_works_across_locations_for_paths_names_and_deletion() {
 // Task 10: сквозные сценарии ввода полотна через handle_canvas_input/actions
 // ----------------------------------------------------------------------
 
-use crate::canvas::context_menu::apply_context_command;
+use crate::canvas::context_menu::{ContextCommand, apply_context_command};
 use crate::canvas::inline_edit::apply_inline_key;
 use crate::canvas::input::{
     CanvasInput, CanvasKey, CanvasState, confirm_pending_delete, handle_canvas_input,
@@ -3248,12 +3248,7 @@ fn canvas_hover(
     state: &mut CanvasState,
     pointer: Pos2,
 ) -> crate::canvas::input::InputOutcome {
-    handle_canvas_input(
-        tab,
-        state,
-        canvas_viewport(),
-        &CanvasInput::hover(pointer),
-    )
+    handle_canvas_input(tab, state, canvas_viewport(), &CanvasInput::hover(pointer))
 }
 
 fn canvas_click(
@@ -3337,7 +3332,12 @@ fn canvas_input_point_and_path_creation_drive_app_history() {
     let outcome = canvas_key(&mut tab, &mut state, egui::Key::P);
     assert!(outcome.repaint);
     assert_eq!(tab.tool, Tool::Point);
-    let outcome = canvas_click(&mut tab, &mut state, pos2(150.0, 180.0), SelectModifiers::NONE);
+    let outcome = canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(150.0, 180.0),
+        SelectModifiers::NONE,
+    );
     assert!(outcome.repaint);
     assert!(outcome.toast.is_some());
     let location = find_location(&tab, "loc-a");
@@ -3364,7 +3364,12 @@ fn canvas_input_point_and_path_creation_drive_app_history() {
     let outcome = canvas_key(&mut tab, &mut state, egui::Key::R);
     assert!(outcome.repaint);
     assert_eq!(tab.tool, Tool::Road);
-    canvas_click(&mut tab, &mut state, pos2(270.0, 100.0), SelectModifiers::NONE);
+    canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(270.0, 100.0),
+        SelectModifiers::NONE,
+    );
     assert!(state.draft.is_some());
     let outcome = canvas_key(&mut tab, &mut state, egui::Key::Escape);
     assert!(outcome.repaint);
@@ -3374,13 +3379,23 @@ fn canvas_input_point_and_path_creation_drive_app_history() {
     assert_eq!(tab.history.undo_len(), 1);
 
     // Source -> preview -> target creates the path and focuses its name inline.
-    canvas_click(&mut tab, &mut state, pos2(270.0, 100.0), SelectModifiers::NONE);
+    canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(270.0, 100.0),
+        SelectModifiers::NONE,
+    );
     let draft = state.draft.clone().expect("draft");
     assert_eq!(draft.from, pin("pin-b"));
     canvas_hover(&mut tab, &mut state, pos2(600.0, 100.0));
     let draft = state.draft.clone().expect("draft");
     assert_eq!(draft.to_anchor, Some(pin("pin-c")));
-    let outcome = canvas_click(&mut tab, &mut state, pos2(600.0, 100.0), SelectModifiers::NONE);
+    let outcome = canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(600.0, 100.0),
+        SelectModifiers::NONE,
+    );
     assert!(outcome.repaint);
     assert!(state.draft.is_none());
     assert_eq!(tab.tool, Tool::Select);
@@ -3421,11 +3436,7 @@ fn canvas_input_point_and_path_creation_drive_app_history() {
     assert_eq!(tab.history.undo_len(), 0);
 
     for _ in 0..3 {
-        canvas_key_with(
-            &mut tab,
-            &mut state,
-            CanvasKey::ctrl_shift(egui::Key::Z),
-        );
+        canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl_shift(egui::Key::Z));
     }
     assert_eq!(find_location(&tab, "loc-a").anchors.len(), 3);
     assert_eq!(tab.project.paths.len(), 2);
@@ -3467,20 +3478,37 @@ fn canvas_input_marquee_shift_click_and_group_drag_commit_one_transaction() {
     let group = tab.project.groups[0].clone();
     assert_eq!(group.name, "Группа 1");
     assert_eq!(tab.selection, Selection::Group(group.id.clone()));
-    assert_eq!(find_location(&tab, "loc-b").group_id, Some(group.id.clone()));
+    assert_eq!(
+        find_location(&tab, "loc-b").group_id,
+        Some(group.id.clone())
+    );
     assert_eq!(find_note(&tab, "note-2").group_id, Some(group.id.clone()));
     assert_eq!(tab.history.undo_len(), 1);
 
     // Dragging any group member moves the whole group as one transaction.
-    canvas_press(&mut tab, &mut state, pos2(500.0, 350.0), SelectModifiers::NONE);
+    canvas_press(
+        &mut tab,
+        &mut state,
+        pos2(500.0, 350.0),
+        SelectModifiers::NONE,
+    );
     assert_eq!(tab.selection, Selection::Group(group.id.clone()));
     assert!(tab.drag.is_some());
-    canvas_drag(&mut tab, &mut state, pos2(540.0, 375.0), SelectModifiers::NONE);
+    canvas_drag(
+        &mut tab,
+        &mut state,
+        pos2(540.0, 375.0),
+        SelectModifiers::NONE,
+    );
     assert_close(find_location(&tab, "loc-b").x, 540.0);
     assert_close(find_location(&tab, "loc-b").y, 25.0);
     assert_close(find_note(&tab, "note-2").x, 440.0);
     assert_close(find_note(&tab, "note-2").y, 325.0);
-    assert_eq!(tab.history.undo_len(), 1, "drag is not committed before release");
+    assert_eq!(
+        tab.history.undo_len(),
+        1,
+        "drag is not committed before release"
+    );
     let outcome = canvas_release(
         &mut tab,
         &mut state,
@@ -3505,11 +3533,7 @@ fn canvas_input_marquee_shift_click_and_group_drag_commit_one_transaction() {
     assert_eq!(find_note(&tab, "note-2").group_id, None);
     assert_eq!(tab.history.undo_len(), 0);
     for _ in 0..2 {
-        canvas_key_with(
-            &mut tab,
-            &mut state,
-            CanvasKey::ctrl_shift(egui::Key::Z),
-        );
+        canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl_shift(egui::Key::Z));
     }
     assert_close(find_location(&tab, "loc-b").x, 540.0);
     assert_close(find_note(&tab, "note-2").x, 440.0);
@@ -3524,10 +3548,20 @@ fn canvas_input_drag_moves_location_with_attached_note_once_and_undo_restores() 
     tab.history.clear();
 
     // (20, 250) is on loc-a's plaque, clear of the attached note and anchors.
-    canvas_press(&mut tab, &mut state, pos2(20.0, 250.0), SelectModifiers::NONE);
+    canvas_press(
+        &mut tab,
+        &mut state,
+        pos2(20.0, 250.0),
+        SelectModifiers::NONE,
+    );
     assert_eq!(tab.selection, Selection::Location(loc_id("loc-a")));
     assert!(tab.drag.is_some());
-    canvas_drag(&mut tab, &mut state, pos2(70.0, 280.0), SelectModifiers::NONE);
+    canvas_drag(
+        &mut tab,
+        &mut state,
+        pos2(70.0, 280.0),
+        SelectModifiers::NONE,
+    );
     assert_close(find_location(&tab, "loc-a").x, 50.0);
     assert_close(find_location(&tab, "loc-a").y, 30.0);
     let note = find_note(&tab, "note-1");
@@ -3582,7 +3616,12 @@ fn canvas_input_waypoint_drag_updates_waypoints_and_undo_redo() {
         .find(|label| label.path_id == way)
         .expect("label for way-1");
     let center = label.rect.center();
-    canvas_click(&mut tab, &mut state, pos2(center[0], center[1]), SelectModifiers::NONE);
+    canvas_click(
+        &mut tab,
+        &mut state,
+        pos2(center[0], center[1]),
+        SelectModifiers::NONE,
+    );
     assert_eq!(tab.selection, Selection::Path(way.clone()));
     assert!(tab.drag.is_none());
 
@@ -3629,11 +3668,7 @@ fn canvas_input_waypoint_drag_updates_waypoints_and_undo_redo() {
     canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl(egui::Key::Z));
     assert_eq!(find_path(&tab, "way-1").waypoints, stored);
     assert_eq!(tab.history.undo_len(), 0);
-    canvas_key_with(
-        &mut tab,
-        &mut state,
-        CanvasKey::ctrl_shift(egui::Key::Z),
-    );
+    canvas_key_with(&mut tab, &mut state, CanvasKey::ctrl_shift(egui::Key::Z));
     let redone = find_path(&tab, "way-1").waypoints.clone();
     assert_close(redone[0].along, expected.along);
     assert_close(redone[0].across, expected.across);
@@ -3880,8 +3915,12 @@ fn context_menu_commands_execute_shared_actions_with_history() {
     let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::AddImage);
     assert!(outcome.add_image_requested);
     assert!(outcome.repaint);
-    let outcome =
-        apply_context_command(&mut tab, &mut state, viewport, ContextCommand::OpenProperties);
+    let outcome = apply_context_command(
+        &mut tab,
+        &mut state,
+        viewport,
+        ContextCommand::OpenProperties,
+    );
     assert!(outcome.reveal_inspector);
     assert!(outcome.repaint);
     let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::FitAtlas);
@@ -3889,12 +3928,10 @@ fn context_menu_commands_execute_shared_actions_with_history() {
     assert_ne!(tab.camera, Camera::default());
     let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::FitAtlas);
     assert!(!outcome.repaint);
-    let outcome =
-        apply_context_command(&mut tab, &mut state, viewport, ContextCommand::ZoomReset);
+    let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::ZoomReset);
     assert!(outcome.repaint);
     assert_close(tab.camera.zoom, 1.0);
-    let outcome =
-        apply_context_command(&mut tab, &mut state, viewport, ContextCommand::ZoomReset);
+    let outcome = apply_context_command(&mut tab, &mut state, viewport, ContextCommand::ZoomReset);
     assert!(!outcome.repaint);
 
     // Delete commands go through confirmation or immediate deletion with history.
@@ -3953,7 +3990,10 @@ fn context_menu_commands_execute_shared_actions_with_history() {
     assert!(outcome.repaint);
     assert!(state.pending_delete.is_some());
     assert_eq!(
-        state.pending_delete.as_ref().map(|pending| pending.action.clone()),
+        state
+            .pending_delete
+            .as_ref()
+            .map(|pending| pending.action.clone()),
         Some(crate::canvas::input::DeleteAction::Anchor(pin_c.clone()))
     );
     let outcome = confirm_pending_delete(&mut tab, &mut state);
