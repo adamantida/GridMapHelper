@@ -1,12 +1,16 @@
 //! Модульные тесты Task 8: история, вкладки, выделение, команды, слои, привязка, drag и inline.
 
 use std::collections::HashSet;
+use std::io::Cursor;
 use std::path::PathBuf;
 
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+
 use crate::app::*;
-use crate::assets::{AssetStatus, AssetStore, ImageAsset};
+use crate::assets::{AssetStatus, AssetStore, ImageAsset, encode_data_url};
 use crate::geometry::*;
 use crate::model::*;
+use crate::persistence::{ProjectFile, validate_project_file};
 
 fn loc_id(id: &str) -> LocationId {
     LocationId::from(id)
@@ -172,17 +176,159 @@ fn assert_point_close(actual: [f32; 2], expected: [f32; 2]) {
     assert_close(actual[1], expected[1]);
 }
 
+fn test_png_data_url() -> String {
+    let image = RgbaImage::from_pixel(2, 2, Rgba([200, 40, 40, 255]));
+    let mut cursor = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut cursor, ImageFormat::Png)
+        .expect("test PNG must encode");
+    encode_data_url("image/png", cursor.get_ref())
+}
+
 fn demo_asset(id: &str) -> ImageAsset {
     ImageAsset {
         id: AssetId::from(id),
         content_hash: "hash".to_owned(),
-        original_data_url: "data:image/png;base64,AAAA".to_owned(),
+        original_data_url: test_png_data_url(),
         avif_data_url: None,
         width: 2,
         height: 2,
         thumbnail: None,
         status: AssetStatus::Pending,
     }
+}
+
+fn assert_project_valid(project: &Project) {
+    let mut assets = AssetStore::default();
+    for location in &project.locations {
+        if !assets.contains_key(&location.image) {
+            let asset = demo_asset(location.image.as_str());
+            assets.insert(location.image.clone(), asset);
+        }
+    }
+    let file = ProjectFile::from_domain(project, &assets, None);
+    let file = file.expect("project DTO must build");
+    validate_project_file(&file).expect("valid project");
+}
+
+fn max_locations_project() -> Project {
+    let mut locations = Vec::with_capacity(MAX_LOCATIONS);
+    for index in 0..MAX_LOCATIONS {
+        locations.push(Location {
+            id: LocationId::from(format!("loc-max-{index}")),
+            title: "Локация".to_owned(),
+            description: String::new(),
+            image: AssetId::from("asset-test"),
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            aspect: 1.0,
+            anchors: Vec::new(),
+            z_index: DEFAULT_BLOCK_Z,
+            group_id: None,
+        });
+    }
+    Project {
+        title: "Лимит локаций".to_owned(),
+        locations,
+        paths: Vec::new(),
+        notes: Vec::new(),
+        groups: Vec::new(),
+    }
+}
+
+fn max_notes_project() -> Project {
+    let mut notes = Vec::with_capacity(MAX_NOTES);
+    for index in 0..MAX_NOTES {
+        notes.push(Note {
+            id: NoteId::from(format!("note-max-{index}")),
+            x: 0.0,
+            y: 0.0,
+            tone: NoteTone::Parchment,
+            title: "Заметка".to_owned(),
+            text: String::new(),
+            z_index: DEFAULT_BLOCK_Z,
+            group_id: None,
+            attachment: None,
+        });
+    }
+    Project {
+        title: "Лимит заметок".to_owned(),
+        locations: Vec::new(),
+        paths: Vec::new(),
+        notes,
+        groups: Vec::new(),
+    }
+}
+
+fn max_anchors_and_paths_project() -> Project {
+    let mut anchors = Vec::with_capacity(MAX_ANCHORS_PER_LOCATION);
+    for index in 0..MAX_ANCHORS_PER_LOCATION {
+        anchors.push(Anchor {
+            id: AnchorId::from(format!("pin-max-{index}")),
+            name: format!("Точка {}", index + 1),
+            u: index as f32 / MAX_ANCHORS_PER_LOCATION as f32,
+            v: 0.5,
+        });
+    }
+    let location = Location {
+        id: LocationId::from("loc-max"),
+        title: "Локация с лимитами".to_owned(),
+        description: String::new(),
+        image: AssetId::from("asset-test"),
+        x: 0.0,
+        y: 0.0,
+        width: 300.0,
+        aspect: 1.5,
+        anchors,
+        z_index: DEFAULT_BLOCK_Z,
+        group_id: None,
+    };
+    let mut paths = Vec::with_capacity(MAX_PATHS);
+    'outer: for from in 0..MAX_ANCHORS_PER_LOCATION {
+        for to in (from + 1)..MAX_ANCHORS_PER_LOCATION {
+            if paths.len() >= MAX_PATHS {
+                break 'outer;
+            }
+            let index = paths.len();
+            paths.push(Path {
+                id: PathId::from(format!("way-max-{index}")),
+                from: AnchorId::from(format!("pin-max-{from}")),
+                to: AnchorId::from(format!("pin-max-{to}")),
+                name: "Путь".to_owned(),
+                duration: String::new(),
+                travel_hours: 1.0,
+                kind: PathKind::Road,
+                shape: PathShape::Curved,
+                routing: PathRouting::Over,
+                bend: 0.0,
+                waypoints: Vec::new(),
+                description: String::new(),
+                z_index: DEFAULT_PATH_Z,
+            });
+        }
+    }
+    Project {
+        title: "Лимит путей".to_owned(),
+        locations: vec![location],
+        paths,
+        notes: Vec::new(),
+        groups: Vec::new(),
+    }
+}
+
+fn max_groups_project() -> Project {
+    let mut project = sample_project();
+    let mut groups = Vec::with_capacity(MAX_GROUPS);
+    for index in 0..MAX_GROUPS {
+        groups.push(Group {
+            id: GroupId::from(format!("grp-max-{index}")),
+            name: format!("Группа {index}"),
+            color: GROUP_COLOR_CYCLE[index % GROUP_COLOR_CYCLE.len()],
+        });
+    }
+    project.groups = groups;
+    project
 }
 
 #[test]
@@ -292,6 +438,38 @@ fn history_transactions_commit_cancel_and_ignore_nested_records() {
 }
 
 #[test]
+fn history_clear_discards_snapshots_and_open_transaction() {
+    let mut history = History::new();
+    let mut current = sample_project();
+    let p0 = current.clone();
+    current.title = "A".to_owned();
+    assert!(history.record(p0, &current));
+    assert!(history.undo(&mut current));
+    assert!(history.can_redo());
+
+    history.begin_transaction(&current);
+    current.title = "B".to_owned();
+    assert!(history.record(sample_project(), &current));
+    assert!(history.in_transaction());
+    assert_eq!(history.undo_len(), 0);
+    history.clear();
+    assert!(!history.in_transaction());
+    assert!(!history.can_undo());
+    assert!(!history.can_redo());
+    assert_eq!(history.undo_len(), 0);
+    assert_eq!(history.redo_len(), 0);
+    assert!(history.transaction_snapshot().is_none());
+
+    let before = current.clone();
+    assert!(!history.cancel_transaction(&mut current));
+    assert_eq!(current, before);
+    assert!(!history.commit_transaction(&current));
+    assert!(!history.undo(&mut current));
+    assert!(!history.redo(&mut current));
+    assert_eq!(current, before);
+}
+
+#[test]
 fn tab_new_with_project_titles_and_save_state() {
     let mut empty = AtlasTab::new(TabId::new(7));
     assert_eq!(empty.tab_id, TabId::new(7));
@@ -312,7 +490,7 @@ fn tab_new_with_project_titles_and_save_state() {
     assert_eq!(tab.display_title(), "Земли Семи Ветров");
     assert_eq!(tab.save_state(), SaveState::Draft);
     assert!(!tab.dirty());
-    add_note(&mut tab, 1.0, 2.0);
+    add_note(&mut tab, 1.0, 2.0).expect("note must be added");
     assert!(tab.dirty(), "an edited draft with history is dirty");
     assert_eq!(tab.save_state(), SaveState::Draft);
     assert!(tab.undo());
@@ -543,6 +721,51 @@ fn tab_clicks_respect_groups_modifiers_and_single_selection_rules() {
 }
 
 #[test]
+fn tab_additive_click_from_group_selection_toggles_individual_blocks() {
+    let mut tab = self::tab();
+    let group = group_blocks(
+        &mut tab,
+        &[
+            BlockRef::Location(loc_id("loc-a")),
+            BlockRef::Note(note_id("note-1")),
+        ],
+    )
+    .expect("group must be created");
+    assert_eq!(tab.selection, Selection::Group(group.clone()));
+
+    // Shift/Ctrl-click on a group member toggles that block off the additive selection.
+    tab.click_block(BlockRef::Location(loc_id("loc-a")), SelectModifiers::SHIFT);
+    assert_eq!(tab.selection, Selection::Note(note_id("note-1")));
+
+    // Ctrl-click on an outside block adds it to the current group members.
+    tab.click_block(BlockRef::Location(loc_id("loc-a")), SelectModifiers::NONE);
+    assert_eq!(tab.selection, Selection::Group(group));
+    tab.click_block(BlockRef::Note(note_id("note-2")), SelectModifiers::CTRL);
+    assert_eq!(
+        tab.selection,
+        Selection::Multi(HashSet::from([
+            BlockRef::Location(loc_id("loc-a")),
+            BlockRef::Note(note_id("note-1")),
+            BlockRef::Note(note_id("note-2")),
+        ]))
+    );
+
+    // A repeated additive click removes the outside block again.
+    tab.click_block(BlockRef::Note(note_id("note-2")), SelectModifiers::CTRL);
+    assert_eq!(
+        tab.selection,
+        Selection::Multi(HashSet::from([
+            BlockRef::Location(loc_id("loc-a")),
+            BlockRef::Note(note_id("note-1")),
+        ]))
+    );
+
+    // Shift-clicking the remaining group member collapses to the other single block.
+    tab.click_block(BlockRef::Location(loc_id("loc-a")), SelectModifiers::SHIFT);
+    assert_eq!(tab.selection, Selection::Note(note_id("note-1")));
+}
+
+#[test]
 fn tab_route_highlight_sets_prunes_and_clears() {
     let mut tab = self::tab();
     tab.set_route_highlight([path_id("way-1")]);
@@ -573,7 +796,8 @@ fn add_location_sanitizes_inputs_and_selects_the_new_location() {
         f32::INFINITY,
         10.0,
         f32::NAN,
-    );
+    )
+    .expect("location must be added");
     let location = find_location(&tab, id.as_str());
     assert_eq!(location.title, "Новая локация");
     assert_eq!(location.description, "");
@@ -601,7 +825,8 @@ fn add_location_sanitizes_inputs_and_selects_the_new_location() {
         20.0,
         5000.0,
         2.0,
-    );
+    )
+    .expect("location must be added");
     let wide_location = find_location(&tab, wide.as_str());
     assert_eq!(wide_location.width, MAX_LOCATION_WIDTH);
     assert_eq!(wide_location.x, 10.0);
@@ -1080,7 +1305,7 @@ fn waypoint_actions_add_remove_reset_clamp_and_limit() {
 fn note_actions_cover_crud_attachment_and_group_cleanup() {
     let mut tab = self::tab();
     tab.tool = Tool::Road;
-    let id = add_note(&mut tab, f32::NAN, 15.0);
+    let id = add_note(&mut tab, f32::NAN, 15.0).expect("note must be added");
     let note = find_note(&tab, id.as_str());
     assert_eq!(note.title, "Заметка Мастера");
     assert_eq!(note.text, "");
@@ -1189,7 +1414,82 @@ fn note_actions_cover_crud_attachment_and_group_cleanup() {
 }
 
 #[test]
-fn group_actions_create_move_rename_recolor_and_remove_members() {
+fn attach_note_clamps_out_of_range_uv_and_syncs_xy() {
+    let mut tab = self::tab();
+    assert!(move_note(&mut tab, &note_id("note-1"), 10000.0, 10000.0));
+    assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
+    let attached = find_note(&tab, "note-1");
+    let attachment = attached.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_eq!(attachment.u, MAX_ATTACH);
+    assert_eq!(attachment.v, MAX_ATTACH);
+    assert_close(attached.x, MAX_ATTACH * 300.0);
+    assert_close(attached.y, MAX_ATTACH * 200.0);
+
+    assert!(move_note(&mut tab, &note_id("note-2"), -10000.0, -10000.0));
+    assert!(attach_note(&mut tab, &note_id("note-2"), &loc_id("loc-a")));
+    let attached = find_note(&tab, "note-2");
+    let attachment = attached.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_eq!(attachment.u, MIN_ATTACH);
+    assert_eq!(attachment.v, MIN_ATTACH);
+    assert_close(attached.x, MIN_ATTACH * 300.0);
+    assert_close(attached.y, MIN_ATTACH * 200.0);
+
+    // Clamping is per axis: an in-range u keeps the note's world x.
+    let mut tab = self::tab();
+    assert!(move_note(&mut tab, &note_id("note-1"), 0.0, -10000.0));
+    assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
+    let attached = find_note(&tab, "note-1");
+    let attachment = attached.attachment.clone().expect("attached");
+    assert_close(attachment.u, 0.1);
+    assert_eq!(attachment.v, MIN_ATTACH);
+    assert_close(attached.x, 30.0);
+    assert_close(attached.y, MIN_ATTACH * 200.0);
+}
+
+#[test]
+fn attach_note_reattaches_to_another_location_and_recomputes_uv() {
+    let mut tab = self::tab();
+    assert!(attach_note(&mut tab, &note_id("note-2"), &loc_id("loc-a")));
+    let note = find_note(&tab, "note-2");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_close(attachment.u, 400.0 / 300.0);
+    assert_close(attachment.v, 1.5);
+    assert_close(note.x, 400.0);
+    assert_close(note.y, 300.0);
+
+    let undo_before = tab.history.undo_len();
+    assert!(attach_note(&mut tab, &note_id("note-2"), &loc_id("loc-b")));
+    let note = find_note(&tab, "note-2");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-b"));
+    assert_close(attachment.u, -0.5);
+    assert_close(attachment.v, 1.5);
+    assert_close(note.x, 400.0);
+    assert_close(note.y, 300.0);
+    assert_eq!(tab.history.undo_len(), undo_before + 1);
+
+    assert!(tab.undo());
+    let note = find_note(&tab, "note-2");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_close(attachment.u, 400.0 / 300.0);
+    assert_close(attachment.v, 1.5);
+    assert_eq!(tab.history.undo_len(), undo_before);
+
+    assert!(tab.redo());
+    let note = find_note(&tab, "note-2");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-b"));
+    assert_close(attachment.u, -0.5);
+    assert_close(attachment.v, 1.5);
+    assert_eq!(tab.history.undo_len(), undo_before + 1);
+}
+
+#[test]
+fn group_actions_create_rename_recolor_and_remove_members() {
     let mut tab = self::tab();
     let g1 = group_blocks(
         &mut tab,
@@ -1316,6 +1616,134 @@ fn group_actions_create_move_rename_recolor_and_remove_members() {
     assert_eq!(find_note(&tab, "note-1").group_id, None);
     assert_eq!(find_note(&tab, "note-2").group_id, None);
     assert!(!ungroup(&mut tab, &g2));
+}
+
+#[test]
+fn move_group_shifts_members_once_and_keeps_attached_note_in_sync() {
+    let mut tab = self::tab();
+    assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
+    let group = group_blocks(
+        &mut tab,
+        &[
+            BlockRef::Location(loc_id("loc-a")),
+            BlockRef::Note(note_id("note-1")),
+        ],
+    )
+    .expect("group must be created");
+    tab.history.clear();
+
+    assert!(move_group(&mut tab, &group, 50.0, -20.0));
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (50.0, -20.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 80.0);
+    assert_close(find_note(&tab, "note-1").y, 0.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
+    assert_eq!(find_note(&tab, "note-2").x, 400.0);
+    assert_eq!(find_note(&tab, "note-2").y, 300.0);
+    assert_eq!(find_location(&tab, "loc-b").x, 500.0);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    assert!(tab.undo());
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (0.0, 0.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 30.0);
+    assert_close(find_note(&tab, "note-1").y, 20.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert_eq!(tab.history.redo_len(), 1);
+
+    assert!(tab.redo());
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (50.0, -20.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 80.0);
+    assert_close(find_note(&tab, "note-1").y, 0.0);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert_eq!(tab.history.redo_len(), 0);
+
+    assert!(!move_group(&mut tab, &group, 0.0, 0.0));
+    assert!(!move_group(&mut tab, &group, f32::NAN, 1.0));
+    assert!(!move_group(&mut tab, &group_id("grp-missing"), 10.0, 10.0));
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+#[test]
+fn move_group_attached_note_without_its_location_updates_uv() {
+    let mut tab = self::tab();
+    assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
+    let group = group_blocks(
+        &mut tab,
+        &[
+            BlockRef::Note(note_id("note-1")),
+            BlockRef::Note(note_id("note-2")),
+        ],
+    )
+    .expect("group must be created");
+    tab.history.clear();
+
+    assert!(move_group(&mut tab, &group, 30.0, 20.0));
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (0.0, 0.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 60.0);
+    assert_close(find_note(&tab, "note-1").y, 40.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_close(attachment.u, 0.2);
+    assert_close(attachment.v, 0.2);
+    assert_close(find_note(&tab, "note-2").x, 430.0);
+    assert_close(find_note(&tab, "note-2").y, 320.0);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    assert!(tab.undo());
+    assert_close(find_note(&tab, "note-1").x, 30.0);
+    assert_close(find_note(&tab, "note-1").y, 20.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
+    assert_close(find_note(&tab, "note-2").x, 400.0);
+    assert_close(find_note(&tab, "note-2").y, 300.0);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert_eq!(tab.history.redo_len(), 1);
+
+    assert!(tab.redo());
+    assert_close(find_note(&tab, "note-1").x, 60.0);
+    assert_close(find_note(&tab, "note-1").y, 40.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_close(attachment.u, 0.2);
+    assert_close(attachment.v, 0.2);
+    assert_close(find_note(&tab, "note-2").x, 430.0);
+    assert_close(find_note(&tab, "note-2").y, 320.0);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert_eq!(tab.history.redo_len(), 0);
 }
 
 fn z_order_tab() -> AtlasTab {
@@ -1688,6 +2116,156 @@ fn drag_move_is_one_transaction_without_drift_and_moves_attached_notes_once() {
 }
 
 #[test]
+fn drag_group_selection_moves_attached_note_once_and_commits_one_entry() {
+    let mut tab = self::tab();
+    assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
+    let group = group_blocks(
+        &mut tab,
+        &[
+            BlockRef::Location(loc_id("loc-a")),
+            BlockRef::Note(note_id("note-1")),
+            BlockRef::Note(note_id("note-2")),
+        ],
+    )
+    .expect("group must be created");
+    assert_eq!(tab.selection, Selection::Group(group));
+    tab.history.clear();
+
+    assert!(begin_drag(&mut tab, DragKind::Move));
+    assert!(tab.history.in_transaction());
+    assert!(update_drag(&mut tab, 25.0, 15.0));
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (25.0, 15.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 55.0);
+    assert_close(find_note(&tab, "note-1").y, 35.0);
+    assert_close(find_note(&tab, "note-2").x, 425.0);
+    assert_close(find_note(&tab, "note-2").y, 315.0);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    assert!(update_drag(&mut tab, 40.0, 10.0));
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (40.0, 10.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 70.0);
+    assert_close(find_note(&tab, "note-1").y, 30.0);
+    assert_close(find_note(&tab, "note-2").x, 440.0);
+    assert_close(find_note(&tab, "note-2").y, 310.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    assert!(end_drag(&mut tab));
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 1);
+
+    assert!(tab.undo());
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (0.0, 0.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 30.0);
+    assert_close(find_note(&tab, "note-1").y, 20.0);
+    assert_close(find_note(&tab, "note-2").x, 400.0);
+    assert_close(find_note(&tab, "note-2").y, 300.0);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert_eq!(tab.history.redo_len(), 1);
+
+    assert!(tab.redo());
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (40.0, 10.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 70.0);
+    assert_close(find_note(&tab, "note-1").y, 30.0);
+    assert_close(find_note(&tab, "note-2").x, 440.0);
+    assert_close(find_note(&tab, "note-2").y, 310.0);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert_eq!(tab.history.redo_len(), 0);
+}
+
+#[test]
+fn drag_group_with_attached_note_without_location_updates_uv() {
+    let mut tab = self::tab();
+    assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
+    let group = group_blocks(
+        &mut tab,
+        &[
+            BlockRef::Note(note_id("note-1")),
+            BlockRef::Note(note_id("note-2")),
+        ],
+    )
+    .expect("group must be created");
+    assert_eq!(tab.selection, Selection::Group(group));
+    tab.history.clear();
+
+    assert!(begin_drag(&mut tab, DragKind::Move));
+    assert!(update_drag(&mut tab, 30.0, 20.0));
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (0.0, 0.0)
+    );
+    assert_close(find_note(&tab, "note-1").x, 60.0);
+    assert_close(find_note(&tab, "note-1").y, 40.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_eq!(attachment.location_id, loc_id("loc-a"));
+    assert_close(attachment.u, 0.2);
+    assert_close(attachment.v, 0.2);
+    assert_close(find_note(&tab, "note-2").x, 430.0);
+    assert_close(find_note(&tab, "note-2").y, 320.0);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    assert!(end_drag(&mut tab));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    assert!(tab.undo());
+    assert_close(find_note(&tab, "note-1").x, 30.0);
+    assert_close(find_note(&tab, "note-1").y, 20.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
+    assert_close(find_note(&tab, "note-2").x, 400.0);
+    assert_close(find_note(&tab, "note-2").y, 300.0);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert_eq!(tab.history.redo_len(), 1);
+
+    assert!(tab.redo());
+    assert_close(find_note(&tab, "note-1").x, 60.0);
+    assert_close(find_note(&tab, "note-1").y, 40.0);
+    let note = find_note(&tab, "note-1");
+    let attachment = note.attachment.clone().expect("attached");
+    assert_close(attachment.u, 0.2);
+    assert_close(attachment.v, 0.2);
+    assert_close(find_note(&tab, "note-2").x, 430.0);
+    assert_close(find_note(&tab, "note-2").y, 320.0);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert_eq!(tab.history.redo_len(), 0);
+}
+
+#[test]
 fn drag_cancel_restores_snapshot_without_history_entry() {
     let mut tab = self::tab();
     tab.selection = Selection::Location(loc_id("loc-a"));
@@ -1706,6 +2284,48 @@ fn drag_cancel_restores_snapshot_without_history_entry() {
     assert!(!tab.history.in_transaction());
     assert_eq!(tab.history.undo_len(), 0);
     assert!(!cancel_drag(&mut tab));
+}
+
+#[test]
+fn end_drag_without_movement_or_zero_net_delta_records_no_history() {
+    let mut tab = self::tab();
+    tab.selection = Selection::Location(loc_id("loc-a"));
+    tab.history.clear();
+
+    assert!(begin_drag(&mut tab, DragKind::Move));
+    assert!(tab.history.in_transaction());
+    assert!(!end_drag(&mut tab));
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 0);
+
+    assert!(begin_drag(&mut tab, DragKind::Move));
+    assert!(!update_drag(&mut tab, 0.0, 0.0));
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (0.0, 0.0)
+    );
+    assert!(!end_drag(&mut tab));
+    assert_eq!(tab.history.undo_len(), 0);
+
+    assert!(begin_drag(&mut tab, DragKind::Move));
+    assert!(update_drag(&mut tab, 30.0, 10.0));
+    assert_eq!(find_location(&tab, "loc-a").x, 30.0);
+    assert!(!update_drag(&mut tab, 0.0, 0.0));
+    assert_eq!(
+        (
+            find_location(&tab, "loc-a").x,
+            find_location(&tab, "loc-a").y
+        ),
+        (0.0, 0.0)
+    );
+    assert!(!end_drag(&mut tab));
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.history.undo_len(), 0);
 }
 
 #[test]
@@ -1982,8 +2602,8 @@ fn tabs_close_dirty_tabs_with_confirmation_and_list_dirty_titles() {
     tabs.get_mut(t1).expect("tab 1").mark_saved();
     tabs.get_mut(t2).expect("tab 2").mark_saved();
     tabs.get_mut(t3).expect("tab 3").mark_saved();
-    add_note(tabs.get_mut(t2).expect("tab 2"), 1.0, 2.0);
-    add_note(tabs.get_mut(t3).expect("tab 3"), 3.0, 4.0);
+    add_note(tabs.get_mut(t2).expect("tab 2"), 1.0, 2.0).expect("note must be added");
+    add_note(tabs.get_mut(t3).expect("tab 3"), 3.0, 4.0).expect("note must be added");
     tabs.activate(t3);
 
     assert_eq!(tabs.dirty_tab_ids(), vec![t3, t2]);
@@ -2008,6 +2628,7 @@ fn tabs_close_dirty_tabs_with_confirmation_and_list_dirty_titles() {
     assert!(dialog.message.contains("Второй"));
     assert_eq!(dialog.confirm_label, "Закрыть без сохранения");
     assert_eq!(dialog.cancel_label, "Отмена");
+    assert_eq!(dialog.save_label.as_deref(), Some("Сохранить активную…"));
     let third_pos = dialog.message.find("Третий").unwrap();
     let second_pos = dialog.message.find("Второй").unwrap();
     assert!(
@@ -2024,6 +2645,7 @@ fn tabs_close_dirty_tabs_with_confirmation_and_list_dirty_titles() {
     assert!(dialog.message.contains("несохранённые изменения"));
     assert_eq!(dialog.confirm_label, "Закрыть без сохранения");
     assert_eq!(dialog.cancel_label, "Отмена");
+    assert_eq!(dialog.save_label.as_deref(), Some("Сохранить…"));
     assert_eq!(tabs.len(), 3);
     assert!(tabs.get(t2).is_some());
 
@@ -2046,6 +2668,33 @@ fn tabs_close_dirty_tabs_with_confirmation_and_list_dirty_titles() {
     assert_eq!(tabs.active_id(), None);
     assert_eq!(tabs.dirty_tab_ids(), Vec::new());
     assert!(tabs.request_close_window().is_none());
+}
+
+#[test]
+fn tabs_closing_active_tab_activates_neighbor_and_keeps_other_tabs() {
+    let mut tabs = TabSet::new();
+    let t1 = tabs.new_tab();
+    let t2 = tabs.new_tab();
+    let t3 = tabs.new_tab();
+    assert_eq!(tabs.active_id(), Some(t3));
+
+    assert!(tabs.activate(t2));
+    assert_eq!(tabs.close_tab(t2), CloseTabOutcome::Closed);
+    assert_eq!(tabs.len(), 2);
+    assert!(tabs.get(t1).is_some());
+    assert!(tabs.get(t3).is_some());
+    assert_eq!(tabs.active_id(), Some(t3));
+
+    assert!(tabs.activate(t3));
+    assert_eq!(tabs.close_tab(t3), CloseTabOutcome::Closed);
+    assert_eq!(tabs.len(), 1);
+    assert!(tabs.get(t1).is_some());
+    assert_eq!(tabs.active_id(), Some(t1));
+
+    assert_eq!(tabs.close_tab(t1), CloseTabOutcome::Closed);
+    assert!(tabs.is_empty());
+    assert_eq!(tabs.active_id(), None);
+    assert_eq!(tabs.active_index(), None);
 }
 
 #[test]
@@ -2074,4 +2723,515 @@ fn tabs_clean_draft_and_saved_tabs_close_without_confirmation() {
     assert!(!tabs.get(saved).expect("saved").dirty());
     assert_eq!(tabs.close_tab(saved), CloseTabOutcome::Closed);
     assert!(tabs.is_empty());
+}
+
+#[test]
+fn add_location_and_add_note_refuse_at_count_limits() {
+    let locations_project = max_locations_project();
+    assert_project_valid(&locations_project);
+    let mut tab = AtlasTab::with_project(TabId::new(1), locations_project);
+    tab.selection = Selection::Location(LocationId::from("loc-max-0"));
+    let before = tab.project.clone();
+    let selection_before = tab.selection.clone();
+    let added = add_location(
+        &mut tab,
+        "Лишняя локация",
+        AssetId::from("asset-test"),
+        0.0,
+        0.0,
+        300.0,
+        1.0,
+    );
+    assert_eq!(added, None);
+    assert_eq!(tab.project, before);
+    assert_eq!(tab.selection, selection_before);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert!(!tab.history.in_transaction());
+
+    let notes_project = max_notes_project();
+    assert_project_valid(&notes_project);
+    let mut tab = AtlasTab::with_project(TabId::new(2), notes_project);
+    tab.tool = Tool::Road;
+    let before = tab.project.clone();
+    assert_eq!(add_note(&mut tab, 10.0, 20.0), None);
+    assert_eq!(tab.project, before);
+    assert_eq!(tab.selection, Selection::None);
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert!(!tab.history.in_transaction());
+}
+
+#[test]
+fn add_anchor_add_path_and_group_blocks_respect_count_limits() {
+    let project = max_anchors_and_paths_project();
+    assert_project_valid(&project);
+    let mut tab = AtlasTab::with_project(TabId::new(1), project);
+    tab.selection = Selection::Location(LocationId::from("loc-max"));
+    let before = tab.project.clone();
+    let selection_before = tab.selection.clone();
+    assert_eq!(add_anchor(&mut tab, &LocationId::from("loc-max"), 0.5, 0.5), None);
+    assert_eq!(tab.project, before);
+    assert_eq!(tab.selection, selection_before);
+    assert_eq!(tab.history.undo_len(), 0);
+
+    tab.tool = Tool::Road;
+    let missing = AnchorId::from("pin-missing");
+    let pin0 = AnchorId::from("pin-max-0");
+    let pin1 = AnchorId::from("pin-max-1");
+    let pin62 = AnchorId::from("pin-max-62");
+    let pin63 = AnchorId::from("pin-max-63");
+    assert_eq!(
+        add_path(&mut tab, &missing, &pin0),
+        Err(PathError::AnchorNotFound(missing.clone()))
+    );
+    assert_eq!(
+        add_path(&mut tab, &pin0, &pin0),
+        Err(PathError::SameAnchor)
+    );
+    assert_eq!(
+        add_path(&mut tab, &pin0, &pin1),
+        Err(PathError::Duplicate)
+    );
+    assert_eq!(
+        add_path(&mut tab, &pin62, &pin63),
+        Err(PathError::TooManyPaths)
+    );
+    assert_eq!(tab.project, before);
+    assert_eq!(tab.selection, selection_before);
+    assert_eq!(tab.tool, Tool::Road);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert!(!tab.history.in_transaction());
+
+    let groups_project = max_groups_project();
+    assert_project_valid(&groups_project);
+    let mut tab = AtlasTab::with_project(TabId::new(2), groups_project);
+    tab.selection = Selection::Note(note_id("note-2"));
+    let before = tab.project.clone();
+    let selection_before = tab.selection.clone();
+    let blocks = [
+        BlockRef::Location(loc_id("loc-a")),
+        BlockRef::Note(note_id("note-1")),
+    ];
+    assert_eq!(
+        group_blocks(&mut tab, &blocks),
+        Err(GroupError::TooManyGroups)
+    );
+    let missing_block = BlockRef::Location(loc_id("loc-missing"));
+    let missing_blocks = [missing_block.clone(), BlockRef::Note(note_id("note-1"))];
+    assert_eq!(
+        group_blocks(&mut tab, &missing_blocks),
+        Err(GroupError::BlockNotFound(missing_block))
+    );
+    let single = [BlockRef::Location(loc_id("loc-a"))];
+    assert_eq!(
+        group_blocks(&mut tab, &single),
+        Err(GroupError::TooFewBlocks)
+    );
+    assert_eq!(tab.project, before);
+    assert_eq!(tab.selection, selection_before);
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn text_setters_clip_to_char_limits_and_keep_project_valid() {
+    let mut tab = self::tab();
+    tab.history.clear();
+    let title = "я".repeat(MAX_TITLE_CHARS);
+    let long_title = "я".repeat(MAX_TITLE_CHARS + 25);
+    let text = "ж".repeat(MAX_TEXT_CHARS);
+    let long_text = "ж".repeat(MAX_TEXT_CHARS + 37);
+
+    assert!(set_location_title(
+        &mut tab,
+        &loc_id("loc-a"),
+        long_title.clone()
+    ));
+    assert_eq!(find_location(&tab, "loc-a").title, title);
+    assert!(!set_location_title(
+        &mut tab,
+        &loc_id("loc-a"),
+        long_title.clone()
+    ));
+
+    assert!(set_location_description(
+        &mut tab,
+        &loc_id("loc-a"),
+        long_text.clone()
+    ));
+    assert_eq!(find_location(&tab, "loc-a").description, text);
+    assert!(!set_location_description(
+        &mut tab,
+        &loc_id("loc-a"),
+        long_text.clone()
+    ));
+
+    assert!(set_path_name(
+        &mut tab,
+        &path_id("way-1"),
+        long_title.clone()
+    ));
+    assert_eq!(find_path(&tab, "way-1").name, title);
+    assert!(!set_path_name(
+        &mut tab,
+        &path_id("way-1"),
+        long_title.clone()
+    ));
+
+    assert!(set_path_duration(
+        &mut tab,
+        &path_id("way-1"),
+        long_title.clone()
+    ));
+    assert_eq!(find_path(&tab, "way-1").duration, title);
+    assert!(!set_path_duration(
+        &mut tab,
+        &path_id("way-1"),
+        long_title.clone()
+    ));
+
+    assert!(set_path_description(
+        &mut tab,
+        &path_id("way-1"),
+        long_text.clone()
+    ));
+    assert_eq!(find_path(&tab, "way-1").description, text);
+    assert!(!set_path_description(
+        &mut tab,
+        &path_id("way-1"),
+        long_text.clone()
+    ));
+
+    assert!(set_anchor_name(
+        &mut tab,
+        &pin("pin-b"),
+        long_title.as_str()
+    ));
+    let anchor = find_location(&tab, "loc-a")
+        .anchors
+        .iter()
+        .find(|anchor| anchor.id == pin("pin-b"))
+        .expect("anchor must exist");
+    assert_eq!(anchor.name, title);
+    assert!(!set_anchor_name(
+        &mut tab,
+        &pin("pin-b"),
+        long_title.as_str()
+    ));
+
+    assert!(set_note_title(
+        &mut tab,
+        &note_id("note-1"),
+        long_title.clone()
+    ));
+    assert_eq!(find_note(&tab, "note-1").title, title);
+    assert!(!set_note_title(
+        &mut tab,
+        &note_id("note-1"),
+        long_title.clone()
+    ));
+
+    assert!(set_note_text(
+        &mut tab,
+        &note_id("note-1"),
+        long_text.clone()
+    ));
+    assert_eq!(find_note(&tab, "note-1").text, text);
+    assert!(!set_note_text(
+        &mut tab,
+        &note_id("note-1"),
+        long_text.clone()
+    ));
+    assert_eq!(tab.history.undo_len(), 8);
+
+    let added = add_location(
+        &mut tab,
+        long_title,
+        AssetId::from("asset-test"),
+        10.0,
+        20.0,
+        300.0,
+        1.5,
+    );
+    let added = added.expect("location must be added");
+    assert_eq!(find_location(&tab, added.as_str()).title, title);
+    assert_eq!(tab.history.undo_len(), 9);
+    assert_project_valid(&tab.project);
+}
+
+#[test]
+fn inline_edit_clips_text_to_field_limit_and_updates_model() {
+    let mut tab = self::tab();
+    tab.history.clear();
+    let title = "я".repeat(MAX_TITLE_CHARS);
+    let long_title = "я".repeat(MAX_TITLE_CHARS + 25);
+    let text = "ж".repeat(MAX_TEXT_CHARS);
+    let long_text = "ж".repeat(MAX_TEXT_CHARS + 37);
+
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::LocationTitle(loc_id("loc-a"))
+    ));
+    assert!(update_inline_edit(&mut tab, long_title.clone()));
+    assert_eq!(find_location(&tab, "loc-a").title, title);
+    assert_eq!(tab.inline_edit.as_ref().expect("active").text, title);
+    assert!(!update_inline_edit(&mut tab, long_title.clone()));
+    assert!(commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::PathName(path_id("way-1"))
+    ));
+    assert!(update_inline_edit(&mut tab, long_title.clone()));
+    assert_eq!(find_path(&tab, "way-1").name, title);
+    assert_eq!(tab.inline_edit.as_ref().expect("active").text, title);
+    assert!(commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 2);
+
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::PathDuration(path_id("way-1"))
+    ));
+    assert!(update_inline_edit(&mut tab, long_title.clone()));
+    assert_eq!(find_path(&tab, "way-1").duration, title);
+    assert_eq!(tab.inline_edit.as_ref().expect("active").text, title);
+    assert!(commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 3);
+
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::NoteTitle(note_id("note-1"))
+    ));
+    assert!(update_inline_edit(&mut tab, long_title.clone()));
+    assert_eq!(find_note(&tab, "note-1").title, title);
+    assert_eq!(tab.inline_edit.as_ref().expect("active").text, title);
+    assert!(commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 4);
+
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::NoteText(note_id("note-1"))
+    ));
+    assert!(update_inline_edit(&mut tab, long_text.clone()));
+    assert_eq!(find_note(&tab, "note-1").text, text);
+    assert_eq!(tab.inline_edit.as_ref().expect("active").text, text);
+    assert!(!update_inline_edit(&mut tab, long_text.clone()));
+    assert!(commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 5);
+
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::LocationTitle(loc_id("loc-a"))
+    ));
+    assert!(!update_inline_edit(&mut tab, long_title));
+    assert!(!commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 5);
+
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::NoteText(note_id("note-1"))
+    ));
+    assert!(!update_inline_edit(&mut tab, long_text));
+    assert!(!commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 5);
+    assert_project_valid(&tab.project);
+}
+
+#[test]
+fn drag_and_inline_are_mutually_exclusive_and_reject_foreign_transaction() {
+    let mut tab = self::tab();
+    tab.selection = Selection::Location(loc_id("loc-a"));
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::LocationTitle(loc_id("loc-a"))
+    ));
+    assert!(update_inline_edit(&mut tab, "Черновик"));
+    let project_before = tab.project.clone();
+    let snapshot = tab.history.transaction_snapshot().cloned();
+    assert!(!begin_drag(&mut tab, DragKind::Move));
+    assert!(!begin_drag(&mut tab, DragKind::Resize(loc_id("loc-a"))));
+    assert!(tab.drag.is_none());
+    assert_eq!(tab.project, project_before);
+    assert_eq!(tab.history.transaction_snapshot().cloned(), snapshot);
+    let inline = tab.inline_edit.as_ref().expect("inline must stay active");
+    assert_eq!(
+        inline.target,
+        InlineTarget::LocationTitle(loc_id("loc-a"))
+    );
+    assert_eq!(inline.text, "Черновик");
+    assert!(!update_drag(&mut tab, 10.0, 0.0));
+    assert!(commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(tab.undo());
+    assert_eq!(find_location(&tab, "loc-a").title, "Старый перевал");
+
+    let mut tab = self::tab();
+    tab.selection = Selection::Location(loc_id("loc-a"));
+    assert!(begin_drag(&mut tab, DragKind::Move));
+    let drag_before = tab.drag.clone();
+    let project_before = tab.project.clone();
+    let snapshot = tab.history.transaction_snapshot().cloned();
+    assert!(!begin_inline_edit(
+        &mut tab,
+        InlineTarget::LocationTitle(loc_id("loc-a"))
+    ));
+    assert!(tab.inline_edit.is_none());
+    assert_eq!(tab.drag, drag_before);
+    assert_eq!(tab.project, project_before);
+    assert_eq!(tab.history.transaction_snapshot().cloned(), snapshot);
+    assert!(update_drag(&mut tab, 15.0, 5.0));
+    assert_eq!(find_location(&tab, "loc-a").x, 15.0);
+    assert!(end_drag(&mut tab));
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let mut tab = self::tab();
+    tab.selection = Selection::Location(loc_id("loc-a"));
+    tab.history.begin_transaction(&tab.project);
+    let project_before = tab.project.clone();
+    let snapshot = tab.history.transaction_snapshot().cloned();
+    assert!(!begin_drag(&mut tab, DragKind::Move));
+    assert!(!begin_inline_edit(
+        &mut tab,
+        InlineTarget::LocationTitle(loc_id("loc-a"))
+    ));
+    assert!(tab.drag.is_none());
+    assert!(tab.inline_edit.is_none());
+    assert!(tab.history.in_transaction());
+    assert_eq!(tab.project, project_before);
+    assert_eq!(tab.history.transaction_snapshot().cloned(), snapshot);
+    assert_eq!(tab.history.undo_len(), 0);
+    assert!(!tab.history.cancel_transaction(&mut tab.project));
+    assert!(!tab.history.in_transaction());
+    assert!(begin_drag(&mut tab, DragKind::Move));
+    assert!(!cancel_drag(&mut tab));
+    assert!(tab.drag.is_none());
+}
+
+#[test]
+fn begin_drag_waypoint_requires_over_and_non_curved_shape() {
+    let mut tab = self::tab();
+    let initial = PathWaypoint {
+        along: 0.5,
+        across: 0.0,
+    };
+    tab.project.paths[0].shape = PathShape::Flex;
+    tab.project.paths[0].routing = PathRouting::Around;
+    tab.project.paths[0].waypoints = vec![initial];
+    tab.history.clear();
+    let before = tab.project.clone();
+    assert!(!begin_drag(
+        &mut tab,
+        DragKind::Waypoint {
+            path_id: path_id("way-1"),
+            index: 0,
+        }
+    ));
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.project, before);
+
+    tab.project.paths[0].shape = PathShape::Curved;
+    tab.project.paths[0].routing = PathRouting::Over;
+    let before = tab.project.clone();
+    assert!(!begin_drag(
+        &mut tab,
+        DragKind::Waypoint {
+            path_id: path_id("way-1"),
+            index: 0,
+        }
+    ));
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+    assert_eq!(tab.project, before);
+
+    tab.project.paths[0].shape = PathShape::Flex;
+    tab.project.paths[0].routing = PathRouting::Over;
+    assert!(begin_drag(
+        &mut tab,
+        DragKind::Waypoint {
+            path_id: path_id("way-1"),
+            index: 0,
+        }
+    ));
+    assert!(tab.drag.is_some());
+    assert!(tab.history.in_transaction());
+    assert!(!end_drag(&mut tab));
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+
+    tab.project.paths[0].routing = PathRouting::Around;
+    tab.history.clear();
+    tab.history.begin_transaction(&tab.project);
+    tab.drag = Some(DragSession {
+        kind: DragKind::Waypoint {
+            path_id: path_id("way-1"),
+            index: 0,
+        },
+        dx: 0.0,
+        dy: 0.0,
+        moved: false,
+    });
+    let before = tab.project.clone();
+    assert!(!update_drag(&mut tab, 10.0, 5.0));
+    assert_eq!(tab.project, before);
+    assert!(!cancel_drag(&mut tab));
+    assert!(tab.drag.is_none());
+    assert!(!tab.history.in_transaction());
+}
+
+#[test]
+fn confirm_dialogs_expose_save_labels_for_dirty_tabs() {
+    let mut tabs = TabSet::new();
+    let t1 = tabs.new_tab();
+    let t2 = tabs.new_tab();
+    tabs.get_mut(t1).expect("tab 1").project.title = "Чистый".to_owned();
+    tabs.get_mut(t1).expect("tab 1").mark_saved();
+    tabs.get_mut(t2).expect("tab 2").project.title = "Грязный".to_owned();
+    tabs.get_mut(t2).expect("tab 2").mark_saved();
+    add_note(tabs.get_mut(t2).expect("tab 2"), 1.0, 2.0).expect("note must be added");
+
+    let dialog = match tabs.close_tab(t2) {
+        CloseTabOutcome::NeedsConfirmation(dialog) => dialog,
+        other => panic!("dirty tab must need confirmation, got {other:?}"),
+    };
+    assert_eq!(dialog.action, ConfirmAction::CloseTab(t2));
+    assert_eq!(dialog.save_label.as_deref(), Some("Сохранить…"));
+    assert_eq!(dialog.confirm_label, "Закрыть без сохранения");
+    assert_eq!(dialog.cancel_label, "Отмена");
+
+    let dialog = tabs
+        .request_close_window()
+        .expect("dirty tab needs confirmation");
+    assert_eq!(
+        dialog.action,
+        ConfirmAction::CloseWindow {
+            dirty_titles: vec!["Грязный".to_owned()],
+        }
+    );
+    assert_eq!(dialog.save_label.as_deref(), Some("Сохранить активную…"));
+    assert_eq!(dialog.confirm_label, "Закрыть без сохранения");
+    assert_eq!(dialog.cancel_label, "Отмена");
+}
+
+#[test]
+fn anchor_lookup_works_across_locations_for_paths_names_and_deletion() {
+    let mut tab = self::tab();
+    let pin_c = pin("pin-c");
+    assert!(set_anchor_name(&mut tab, &pin_c, "Новые ворота"));
+    assert_eq!(
+        find_location(&tab, "loc-b").anchors[0].name,
+        "Новые ворота"
+    );
+    let new_path = add_path(&mut tab, &pin("pin-b"), &pin_c).expect("path must be added");
+    assert_eq!(find_path(&tab, new_path.as_str()).to, pin_c);
+    assert_eq!(
+        add_path(&mut tab, &pin("pin-b"), &pin("pin-missing")),
+        Err(PathError::AnchorNotFound(pin("pin-missing")))
+    );
+    tab.selection = Selection::Anchor(pin_c.clone());
+    assert!(delete_anchor(&mut tab, &pin_c));
+    assert!(find_location(&tab, "loc-b").anchors.is_empty());
+    assert_eq!(tab.selection, Selection::Location(loc_id("loc-b")));
+    assert!(path_opt(&tab, new_path.as_str()).is_none());
+    assert!(path_opt(&tab, "way-1").is_none());
 }
