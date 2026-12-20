@@ -605,12 +605,13 @@ fn project_file_with_geometry(src: &str, width: f64, aspect: f64) -> ProjectFile
 fn f08_validation_enforces_location_width_and_aspect_bounds() {
     assert_eq!(LOCATION_WIDTH_MIN, 1.0);
     assert_eq!(LOCATION_WIDTH_MAX, 100_000.0);
-    assert_eq!(LOCATION_ASPECT_MIN, 0.01);
+    assert_eq!(LOCATION_ASPECT_MIN, 1e-6_f32);
     assert_eq!(LOCATION_ASPECT_MAX, 1_000_000.0);
 
     let src = encode_data_url("image/png", &rgba_png(2, 2, [10, 20, 30, 255]));
     for (width, aspect) in [
         (1.0_f64, 0.01_f64),
+        (300.0, 0.005),
         (1.0, 1_000_000.0),
         (100_000.0, 0.01),
         (100_000.0, 1_000_000.0),
@@ -1414,5 +1415,133 @@ fn f05_worker_pool_drop_is_bounded_during_long_avif_encode() {
     assert!(
         elapsed < Duration::from_secs(2),
         "WorkerPool::drop must return quickly after the shutdown grace, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn f11_narrow_aspect_locations_roundtrip_and_new_location_aspect_is_clamped() {
+    let src = encode_data_url("image/png", &rgba_png(2, 2, [40, 120, 200, 255]));
+    let file = project_file_with_geometry(&src, 300.0, 0.005);
+    validate_project_file(&file).expect("aspect 0.005 (10×2000) must stay a valid v1 document");
+    let loaded = file
+        .to_domain()
+        .expect("legacy/valid narrow-aspect document must load");
+    let narrow = &loaded.project.locations[0];
+    assert_eq!(narrow.aspect, 0.005);
+    assert!((narrow.width / narrow.aspect).is_finite());
+
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("narrow.gridmap");
+    write_project_file(&path, &loaded.project, &loaded.assets, loaded.viewport)
+        .expect("narrow-aspect document must save");
+    let reread = read_project_file(&path).expect("narrow-aspect document must reopen");
+    assert_eq!(reread.project.locations[0].aspect, 0.005);
+    assert!((reread.project.locations[0].width / reread.project.locations[0].aspect).is_finite());
+
+    // A newly added location with a degenerate aspect is clamped to the canonical
+    // bounds, so the resulting project remains saveable.
+    let mut tab = gridmap_helper::demo::demo_tab(TabId::new(1));
+    let image = tab.project.locations[0].image.clone();
+    let id = actions::add_location(&mut tab, "Очень узкая", image, 0.0, 0.0, 300.0, 1e-40)
+        .expect("location must be added with clamped aspect");
+    let created = tab
+        .project
+        .locations
+        .iter()
+        .find(|location| location.id == id)
+        .expect("created location");
+    assert_eq!(created.aspect, LOCATION_ASPECT_MIN);
+    assert!((created.width / created.aspect).is_finite());
+    let saved = ProjectFile::from_domain(&tab.project, &tab.assets, None)
+        .expect("clamped project must convert to ProjectFile");
+    validate_project_file(&saved).expect("clamped project must validate for saving");
+}
+
+#[test]
+fn f12_pending_delete_blocks_file_actions_and_other_modal_keys_do_not_confirm() {
+    use eframe::egui::{self, Event, Key, Modifiers, RawInput};
+    use gridmap_helper::app::{GridMapApp, request_inspector_delete};
+    use gridmap_helper::ui::{ChromeAction, InspectorDeleteRequest};
+
+    let ctx = egui::Context::default();
+    let mut app = GridMapApp::new_headless();
+    let target = LocationId::from("loc-observatory");
+    let before = app.tabs.active().expect("demo tab").project.clone();
+    {
+        let GridMapApp { tabs, canvas, .. } = &mut app;
+        let tab = tabs.active_mut().expect("demo tab");
+        let _ = request_inspector_delete(
+            tab,
+            canvas,
+            InspectorDeleteRequest::Location(target.clone()),
+        );
+    }
+    assert!(app.canvas.pending_delete.is_some());
+    assert!(app.canvas.pending_delete_fresh);
+
+    // Toolbar/menu «Сохранить» and global Ctrl+S must not open another modal above
+    // the pending deletion confirmation.
+    app.apply_chrome_action(&ctx, ChromeAction::Save);
+    assert!(
+        !app.save_dialog.open,
+        "save dialog must not open above delete confirmation"
+    );
+    assert!(app.canvas.pending_delete.is_some());
+
+    // Even if another modal is already open (for example, a save dialog that
+    // existed before the deletion request), Space/Enter typed into it must not
+    // confirm the deletion hidden behind the modal.
+    {
+        let GridMapApp {
+            tabs, save_dialog, ..
+        } = &mut app;
+        let tab = tabs.active().expect("demo tab");
+        save_dialog.open_for(tab, &[], None);
+    }
+    assert!(app.save_dialog.open);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    let run_frame = |app: &mut GridMapApp, events: Vec<Event>| {
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let mut frame = eframe::Frame::_new_kittest();
+                eframe::App::ui(app, ui, &mut frame);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    run_frame(&mut app, Vec::new());
+    run_frame(
+        &mut app,
+        vec![Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    run_frame(
+        &mut app,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(
+        app.canvas.pending_delete.is_some(),
+        "deletion confirmation must survive keys typed in another modal"
+    );
+    assert_eq!(
+        app.tabs.active().expect("demo tab").project,
+        before,
+        "project must stay untouched while a modal is above the delete confirmation"
     );
 }

@@ -260,6 +260,17 @@ impl GridMapApp {
 
     /// Применяет команду шапки окна или тулбара.
     pub fn apply_chrome_action(&mut self, ctx: &egui::Context, action: ChromeAction) {
+        if self.canvas.pending_delete.is_some()
+            && !matches!(
+                action,
+                ChromeAction::None | ChromeAction::Minimize | ChromeAction::ToggleMaximize
+            )
+        {
+            // Подтверждение удаления — модальный шаг: не даём открыть поверх него
+            // окно сохранения или выполнить другую команду, которая может изменить
+            // проект либо перехватить ввод.
+            return;
+        }
         match action {
             ChromeAction::None => {}
             ChromeAction::NewProject => self.new_tab(),
@@ -1271,7 +1282,7 @@ impl GridMapApp {
     /// Возвращает набор обнаруженных сочетаний.
     pub fn handle_global_shortcuts(&mut self, ctx: &egui::Context) -> GlobalShortcuts {
         let shortcuts = take_global_shortcuts(ctx);
-        if shortcuts.is_empty() || self.any_modal_open() {
+        if shortcuts.is_empty() || self.any_modal_open() || self.canvas.pending_delete.is_some() {
             return shortcuts;
         }
         if let Some(tab) = self.tabs.active_mut()
@@ -1648,7 +1659,9 @@ impl eframe::App for GridMapApp {
                         return;
                     };
                     let mut outcome = InputOutcome::default();
-                    if let Some(request) = inspector_delete.take() {
+                    if let Some(request) = inspector_delete.take()
+                        && canvas.pending_delete.is_none()
+                    {
                         outcome.merge(request_inspector_delete(tab, canvas, request));
                     }
                     if !modal_open && canvas.pending_delete.is_none() && tab.inline_edit.is_none() {
@@ -1675,7 +1688,9 @@ impl eframe::App for GridMapApp {
                     outcome.repaint |= inline.repaint;
                     outcome.merge(show_context_menu(&ctx, tab, canvas, viewport));
                     outcome.merge(show_tool_rail(&ctx, tab, canvas, viewport));
-                    outcome.merge(show_delete_confirmation(&ctx, tab, canvas));
+                    if !modal_open {
+                        outcome.merge(show_delete_confirmation(&ctx, tab, canvas));
+                    }
                     canvas_outcome = outcome;
                 });
         }

@@ -1389,7 +1389,7 @@ fn finite_or_zero(value: f32) -> f32 {
 
 fn sanitize_aspect(aspect: f32) -> f32 {
     if aspect.is_finite() && aspect > 0.0 {
-        aspect
+        aspect.clamp(LOCATION_ASPECT_MIN, LOCATION_ASPECT_MAX)
     } else {
         1.0
     }
