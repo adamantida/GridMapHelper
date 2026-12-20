@@ -62,11 +62,11 @@ GridMapHelper — настольный редактор D&D-атласа Мас�
 
 ## Требования
 
-- Windows; Visual Studio Build Tools / Community с рабочей нагрузкой «Разработка классических приложений на C++» (MSVC, Windows SDK) — без неё линковка невозможна.
+- Windows; Visual Studio Build Tools / Community с рабочей нагрузкой «Разработка классических приложений на C++» (MSVC, Windows SDK) — без неё линковка невозможна. `build.rs` использует `rc.exe` из Windows SDK, чтобы встроить иконку в exe (путь можно переопределить переменной `RC`).
 - Rust 1.100 или новее с `cargo` (редакция 2024).
 - `cargo-nextest` для запуска тестов: `cargo install cargo-nextest --locked`.
 - `sccache`: `.cargo/config.toml` задаёт `rustc-wrapper = "sccache"`. Установите его (`cargo install sccache --locked`) или уберите/переопределите обёртку, если он не нужен.
-- Для сборки релиза и запуска больше ничего не требуется: внешние CLI-инструменты (ImageMagick, ffmpeg и т.п.) не используются, ассеты и шрифты встроены в бинарник.
+- Для сборки релиза и запуска больше ничего не требуется: внешние CLI-инструменты (ImageMagick, ffmpeg и т.п.) не используются, ассеты, иконка и шрифты встроены в бинарник.
 
 ## Быстрый старт
 
@@ -76,7 +76,7 @@ GridMapHelper — настольный редактор D&D-атласа Мас�
 cargo run --release
 ```
 
-Для отладочной сборки подойдёт `cargo run`. Готовый бинарник после релизной сборки — `target\release\GridMapHelper.exe`. Приложение стартует с демо-атласом «Земли Семи Ветров».
+Для отладочной сборки подойдёт `cargo run`. Готовый бинарник после релизной сборки — `target\release\GridMapHelper.exe`; иконка приложения встроена в ресурсы exe и задаётся для окна/панели задач. Приложение стартует с демо-атласом «Земли Семи Ветров».
 
 ### Сборка и проверки
 
@@ -174,7 +174,8 @@ model/ — канонические доменные типы и лимиты, �
 | `src/canvas/` | `render.rs`, `text.rs`, `texture_cache.rs`, `layout.rs`, `input.rs`, `inline_edit.rs`, `context_menu.rs`, `tool_rail.rs`, `confirm.rs` |
 | `src/ui/` | `window_chrome.rs`, `top_bar.rs`, `save_dialog.rs`, `inspector.rs`, `route_calculator.rs`, `modals.rs`, `widgets.rs` |
 | `src/demo.rs` | Демо-проект «Земли Семи Ветров» и его ассеты из `assets/demo/*.svg` |
-| `assets/` | `fonts/` — шрифты и OFL-лицензии; `demo/` — три SVG-иллюстрации локаций |
+| `assets/` | `fonts/` — шрифты и OFL-лицензии; `demo/` — три SVG-иллюстрации локаций; `icon.svg` — исходник иконки в стиле обсерватории, `icon.png` (256 px, иконка окна) и `icon.ico` (16–256 px, ресурс exe), `app.rc` — скрипт ресурса |
+| `build.rs` | Встраивание `assets/icon.ico` в Windows-бинарник через `rc.exe` из Windows SDK (`rustc-link-arg-bins`); на других ОС шаг пропускается |
 | `tests/` | Интеграционные тесты (`persistence_roundtrip.rs`, `path_geometry.rs`, `routes.rs`, `avif_pipeline.rs`, `avif_smoke.rs`), `support/` и `fixtures/legacy_layout.gridmap` |
 | `design/` | `prototype.html` — исходный интерактивный HTML-макет и `AGENTS.md` с правилами для него |
 | `docs/aegis/` | План реализации и служебные записи метод-пака |

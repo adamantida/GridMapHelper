@@ -1783,13 +1783,17 @@ impl eframe::App for GridMapApp {
 
 /// Запускает нативное окно приложения без системных украшений.
 pub fn run() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("GridMapHelper")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1100.0, 700.0])
+        .with_decorations(false)
+        .with_drag_and_drop(true);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("GridMapHelper")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1100.0, 700.0])
-            .with_decorations(false)
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
 
@@ -1798,6 +1802,18 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(GridMapApp::new(cc)))),
     )
+}
+
+/// Иконка окна/панели задач из встроенного PNG (тот же рисунок, что в `.ico`).
+fn load_window_icon() -> Option<egui::IconData> {
+    let image = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok()?;
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
 }
 
 /// Задаёт базовые размеры текста и отступы стандартных виджетов egui (меню, поля).
