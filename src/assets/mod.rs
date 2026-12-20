@@ -12,9 +12,16 @@ use thiserror::Error;
 use crate::model::AssetId;
 use crate::model::limits::MAX_IMAGE_BYTES;
 
+pub mod avif;
 pub mod decode;
+pub mod pipeline;
 
+pub use crate::model::TabId;
+pub use avif::{AVIF_QUALITY, AVIF_SPEED, AvifError};
+pub use avif::{decode_avif, encode_avif, encode_avif_rgba};
 pub use decode::{DecodeError, decode_image};
+pub use pipeline::{ApplyOutcome, JobToken, PipelineEvent};
+pub use pipeline::{THUMBNAIL_MAX_SIDE, WORKER_THREAD_LIMIT, WorkerPool};
 
 /// Хранилище ассетов вкладки: `AssetId` → `ImageAsset`.
 pub type AssetStore = HashMap<AssetId, ImageAsset>;
@@ -48,12 +55,19 @@ pub enum AssetStatus {
     /// Идёт фоновое кодирование AVIF.
     Encoding,
     /// AVIF готов (или исходник уже был AVIF) и пригоден для сохранения.
+    ///
+    /// Инвариант: `avif_data_url.is_some()` ⇔ `status == AssetStatus::Ready`.
     Ready,
-    /// Кодирование AVIF не удалось; используется исходный data URL.
+    /// Кодирование AVIF не удалось; `avif_data_url == None`, используется исходный data URL.
     Failed,
 }
 
 /// Ассет изображения: исходник, необязательный AVIF, размеры и превью.
+///
+/// Инвариант: `avif_data_url.is_some()` ⇔ `status == AssetStatus::Ready`;
+/// у `Pending`/`Encoding`/`Failed` поле `avif_data_url` равно `None`. Запись
+/// проекта дополнительно проверяет статус: AVIF выбирается только при `Ready`
+/// и `Some`, иначе сохраняется `original_data_url`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageAsset {
     pub id: AssetId,

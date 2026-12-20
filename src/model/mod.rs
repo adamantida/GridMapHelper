@@ -9,7 +9,7 @@ pub mod path;
 pub mod project;
 
 pub use group::{Group, GroupColor};
-pub use ids::{AnchorId, AssetId, GroupId, LocationId, NoteId, PathId};
+pub use ids::{AnchorId, AssetId, GroupId, LocationId, NoteId, PathId, TabId};
 pub use limits::*;
 pub use location::{Anchor, Location};
 pub use note::{Note, NoteAttachment, NoteTone};
