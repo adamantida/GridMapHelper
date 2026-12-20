@@ -3,7 +3,10 @@
 use std::collections::HashSet;
 
 use crate::app::{Selection, TabId, Tool};
-use crate::assets::{AssetStatus, content_hash, decode_data_url, decode_image, encode_data_url};
+use crate::assets::{
+    AssetStatus, asset_id_for_bytes, asset_id_from_hash, content_hash, decode_data_url,
+    decode_image, encode_data_url,
+};
 use crate::demo::*;
 use crate::geometry::{
     Camera, LABEL_MARGIN, estimate_label_size, label_obstacles, layout_path_labels,
@@ -47,6 +50,7 @@ fn demo_project_matches_prototype_composition() {
         pass.group_id.as_ref().map(GroupId::as_str),
         Some(DEMO_GROUP_ID)
     );
+    assert_eq!(pass.image, asset_id_for_bytes(OLD_PASS_SVG.as_bytes()));
 
     let harbor = &project.locations[1];
     assert_eq!(harbor.id.as_str(), DEMO_HARBOR_ID);
@@ -62,6 +66,10 @@ fn demo_project_matches_prototype_composition() {
     assert_close(harbor.aspect, 620.0 / 780.0);
     assert_eq!(harbor.z_index, DEFAULT_BLOCK_Z);
     assert_eq!(harbor.group_id, None);
+    assert_eq!(
+        harbor.image,
+        asset_id_for_bytes(NORTHERN_HARBOR_SVG.as_bytes())
+    );
 
     let observatory = &project.locations[2];
     assert_eq!(observatory.id.as_str(), DEMO_OBSERVATORY_ID);
@@ -77,6 +85,10 @@ fn demo_project_matches_prototype_composition() {
     assert_close(observatory.aspect, 720.0 / 560.0);
     assert_eq!(observatory.z_index, DEFAULT_BLOCK_Z);
     assert_eq!(observatory.group_id, None);
+    assert_eq!(
+        observatory.image,
+        asset_id_for_bytes(OBSERVATORY_SVG.as_bytes())
+    );
 
     // Шесть якорей: по два на локацию, координаты нормализованы в [0, 1].
     let expected_anchors: [(&str, &str, &str, f32, f32); 6] = [
@@ -345,9 +357,12 @@ fn demo_assets_decode_embedded_svgs_with_clamped_width() {
             .expect("локация должна ссылаться на существующий AssetId");
 
         let hash = content_hash(svg.as_bytes());
-        let expected_id = format!("asset-{hash}");
+        let expected_id = asset_id_from_hash(&hash);
+        assert_eq!(expected_id, asset_id_for_bytes(svg.as_bytes()));
+        assert_eq!(expected_id.as_str(), format!("asset-{hash}"));
         assert_eq!(asset.id, location.image);
-        assert_eq!(asset.id.as_str(), expected_id.as_str());
+        assert_eq!(asset.id, expected_id);
+        assert_eq!(location.image, expected_id);
         assert_eq!(asset.content_hash, hash);
         assert_eq!(asset.status, AssetStatus::Pending);
         assert!(asset.avif_data_url.is_none());
