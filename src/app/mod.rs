@@ -663,8 +663,7 @@ impl GridMapApp {
                 title,
             } => {
                 // Файл, уже открытый в другой вкладке, перезаписывать нельзя.
-                if let Err(error) = check_target_not_open_elsewhere(&target, tab_id, &self.tabs)
-                {
+                if let Err(error) = check_target_not_open_elsewhere(&target, tab_id, &self.tabs) {
                     self.save_dialog.error = Some(error.message());
                     self.save_dialog.overwrite_pending = false;
                     ctx.request_repaint();
@@ -1128,10 +1127,10 @@ impl GridMapApp {
         else {
             if !preexisting
                 && !tab
-                .project
-                .locations
-                .iter()
-                .any(|location| location.image == asset_id)
+                    .project
+                    .locations
+                    .iter()
+                    .any(|location| location.image == asset_id)
             {
                 let _ = tab.assets.remove(&asset_id);
             }
@@ -1337,9 +1336,8 @@ impl GridMapApp {
                         let title = pending.as_ref().map(|import| import.title.clone());
                         // Ассет, существовавший до импорта (например, в снимке Undo),
                         // не удаляем — только помечаем Failed.
-                        let created_asset = pending
-                            .as_ref()
-                            .is_some_and(|import| import.created_asset);
+                        let created_asset =
+                            pending.as_ref().is_some_and(|import| import.created_asset);
                         let target_asset = asset_id
                             .clone()
                             .or_else(|| pending.as_ref().map(|import| import.asset_id.clone()));

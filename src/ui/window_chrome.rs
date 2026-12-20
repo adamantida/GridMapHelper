@@ -414,9 +414,17 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                     .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
                     ui.set_clip_rect(scroll_rect);
+                    // Полоса только горизонтальная: обычное колесо мыши тоже должно
+                    // прокручивать её по X (без Shift).
+                    ui.style_mut().always_scroll_the_only_direction = true;
                     egui::ScrollArea::horizontal()
                         .id_salt("gridmap_tabs_scroll")
                         .auto_shrink([false, false])
+                        .max_width(scroll_rect.width())
+                        .max_height(scroll_rect.height())
+                        // Мгновенное позиционирование active-вкладки без анимации:
+                        // scroll_to_rect применяется в конце этого же кадра.
+                        .animated(false)
                         .scroll_bar_visibility(
                             egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
                         )
