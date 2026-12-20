@@ -2829,8 +2829,8 @@ use crate::canvas::input::{
 };
 use crate::canvas::tool_rail::{TOOL_BUTTONS, hint_text, show_tool_rail, tool_rail_layout};
 use crate::geometry::{
-    MAX_ZOOM, MIN_ZOOM, layout_path_labels, path_geometry, resolved_waypoint_positions,
-    wheel_zoom_factor,
+    DEFAULT_BEND, MAX_ZOOM, MIN_ZOOM, layout_path_labels, path_geometry,
+    resolved_waypoint_positions, wheel_zoom_factor,
 };
 use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase};
 
@@ -2988,21 +2988,15 @@ fn input_hover_prioritises_handle_waypoint_anchor_label_and_z_order_blocks() {
     tab.selection = Selection::Path(way_curved.clone());
     hover_world(&mut tab, &mut state, waypoints[0]);
     assert_eq!(state.hover.waypoint, None);
-    hover_world(
-        &mut tab,
-        &mut state,
-        path_midpoint(&tab.project, &way_curved),
-    );
+    let curved_mid = path_midpoint(&tab.project, &way_curved);
+    hover_world(&mut tab, &mut state, curved_mid);
     assert_eq!(state.hover.path, Some(way_curved.clone()));
     assert_eq!(state.hover.waypoint, None);
 
     // Path line and measured label hits report the owning path.
     tab.selection = Selection::None;
-    hover_world(
-        &mut tab,
-        &mut state,
-        path_midpoint(&tab.project, &way_around),
-    );
+    let around_mid = path_midpoint(&tab.project, &way_around);
+    hover_world(&mut tab, &mut state, around_mid);
     assert_eq!(state.hover.path, Some(way_around.clone()));
     assert_eq!(state.hover.location, None);
     let labels = layout_path_labels(&tab.project);
@@ -3117,12 +3111,8 @@ fn input_select_click_respects_groups_alt_and_additive_blocks() {
     assert!(tab.drag.is_none());
 
     // Paths and anchors are always selected alone, even with Shift.
-    click_world(
-        &mut tab,
-        &mut state,
-        path_midpoint(&tab.project, &way_around),
-        SelectModifiers::SHIFT,
-    );
+    let around_mid = path_midpoint(&tab.project, &way_around);
+    click_world(&mut tab, &mut state, around_mid, SelectModifiers::SHIFT);
     assert_eq!(tab.selection, Selection::Path(way_around));
     click_world(&mut tab, &mut state, [60.0, 40.0], SelectModifiers::SHIFT);
     assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
