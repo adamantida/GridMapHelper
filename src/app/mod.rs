@@ -1009,6 +1009,18 @@ impl GridMapApp {
             .pending_imports
             .values()
             .any(|pending| pending.tab_id == job.tab_id && pending.asset_id == *asset_id);
+        if import.as_ref().is_some_and(|import| import.created_asset)
+            && other_pending_same_asset
+            && let Some(next_owner) = self
+                .pending_imports
+                .values_mut()
+                .find(|pending| pending.tab_id == job.tab_id && pending.asset_id == *asset_id)
+        {
+            // Ответственность за удаление созданного ассета переходит к последнему
+            // ожидающему импорту тех же байтов: иначе после отказов обоих импортов
+            // ассет остался бы в store без ссылок.
+            next_owner.created_asset = true;
+        }
         let mut added = false;
         let mut error_toast: Option<Toast> = None;
         {

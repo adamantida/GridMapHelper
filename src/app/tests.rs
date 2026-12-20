@@ -9291,7 +9291,15 @@ mod task11_app_tests {
         assert!(
             app.pending_imports
                 .values()
-                .all(|pending| pending.created_asset && pending.asset_id == asset_id)
+                .all(|pending| pending.asset_id == asset_id)
+        );
+        assert_eq!(
+            app.pending_imports
+                .values()
+                .filter(|pending| pending.created_asset)
+                .count(),
+            1,
+            "only the first of two identical pending imports created the asset"
         );
         {
             let tab = app.tabs.get(tab_id).expect("limit tab");
