@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
+use crate::app::TabId;
 use crate::app::*;
 use crate::assets::{AssetStatus, AssetStore, ImageAsset, encode_data_url};
 use crate::geometry::*;
