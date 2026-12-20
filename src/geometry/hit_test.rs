@@ -332,7 +332,10 @@ fn hit_test_resolved(
     for block in blocks_top_first(project) {
         let (z, kind_rank, index) = block.layer_key();
         let rank = (z, kind_rank, index, 0, 0);
-        if best.as_ref().is_some_and(|(best_rank, _)| rank <= *best_rank) {
+        if best
+            .as_ref()
+            .is_some_and(|(best_rank, _)| rank <= *best_rank)
+        {
             break;
         }
         match block {
