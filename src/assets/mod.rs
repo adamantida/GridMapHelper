@@ -12,9 +12,15 @@ use thiserror::Error;
 use crate::model::AssetId;
 use crate::model::limits::MAX_IMAGE_BYTES;
 
+pub mod avif;
 pub mod decode;
+pub mod pipeline;
 
+pub use avif::{AVIF_QUALITY, AVIF_SPEED, AvifError};
+pub use avif::{decode_avif, encode_avif, encode_avif_rgba};
 pub use decode::{DecodeError, decode_image};
+pub use pipeline::{ApplyOutcome, JobToken, PipelineEvent, TabId};
+pub use pipeline::{THUMBNAIL_MAX_SIDE, WORKER_THREAD_LIMIT, WorkerPool};
 
 /// Хранилище ассетов вкладки: `AssetId` → `ImageAsset`.
 pub type AssetStore = HashMap<AssetId, ImageAsset>;
