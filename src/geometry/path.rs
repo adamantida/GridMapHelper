@@ -361,7 +361,8 @@ pub fn path_geometry_with_obstacles(
 
 /// Строит итоговую геометрию по параметрам пути.
 ///
-/// Для `Around` без препятствий или без найденного пути детерминированно возвращается
+/// Для `Around` без препятствий, без найденного пути или если маршрут целиком короче
+/// `ARROW_GAP` (кончик за 14 px до B недостижим отсечкой) детерминированно возвращается
 /// геометрия `Over` той же формы (с её `bend`/`waypoints`).
 pub fn build_path_geometry(
     a: [f32; 2],
@@ -589,7 +590,10 @@ fn build_around(
         shape,
         routing: PathRouting::Around,
     };
-    trim_path_end(full, ARROW_GAP)
+    match trim_path_end(full, ARROW_GAP) {
+        Some(trimmed) => trimmed,
+        None => build_over(a, b, shape, bend, waypoints),
+    }
 }
 
 fn expanded_obstacles(obstacles: &[Rect], extra_margin: f32) -> Vec<Rect> {
@@ -911,86 +915,112 @@ fn cubic_arc_length(start: [f32; 2], c1: [f32; 2], c2: [f32; 2], end: [f32; 2], 
     total
 }
 
-fn cubic_t_at_length(
-    start: [f32; 2],
-    c1: [f32; 2],
-    c2: [f32; 2],
-    end: [f32; 2],
-    target: f32,
+/// Бинарный поиск параметра сегмента, при котором расстояние до цели равно `gap`.
+///
+/// Инвариант: на `low` расстояние больше `gap`, на `high` — не больше `gap`.
+fn bisect_distance_parameter(
+    mut low: f32,
+    mut high: f32,
+    gap: f32,
+    mut distance_at: impl FnMut(f32) -> f32,
 ) -> f32 {
-    let mut low = 0.0f32;
-    let mut high = 1.0f32;
-    for _ in 0..40 {
+    for _ in 0..60 {
         let mid = (low + high) * 0.5;
-        if cubic_arc_length(start, c1, c2, end, mid) < target {
+        if distance_at(mid) > gap {
             low = mid;
         } else {
             high = mid;
         }
     }
-    high
+    (low + high) * 0.5
 }
 
-/// Укорачивает конец геометрии на `gap` длины дуги и пересчитывает кончик и касательную.
-fn trim_path_end(geometry: PathGeometry, gap: f32) -> PathGeometry {
-    let total = geometry.length();
-    if geometry.segments.is_empty() || total <= gap {
-        return geometry;
+/// Укорачивает конец геометрии до точки, евклидово расстояние от которой до цели
+/// равно `gap` (кончик наконечника ровно за `ARROW_GAP` до целевого якоря).
+///
+/// Поиск идёт от конца пути назад: для прямого последнего участка кончик совпадает
+/// с `B - dir*gap`; если последний прямой участок короче `gap`, точка отсечения
+/// находится на предыдущем (скруглённом) сегменте, а касательная берётся в этой точке.
+///
+/// `None`, если маршрут целиком короче `gap` (точки отсечения нет) — тогда
+/// вызывающий код детерминированно переходит на `Over`-геометрию той же формы.
+fn trim_path_end(geometry: PathGeometry, gap: f32) -> Option<PathGeometry> {
+    if geometry.segments.is_empty() || !gap.is_finite() || gap <= 0.0 {
+        return None;
     }
-    let cut = total - gap;
-    let mut trimmed: Vec<PathSegment> = Vec::new();
+    let target = geometry.target;
+    let count = geometry.segments.len();
+    let mut starts: Vec<[f32; 2]> = Vec::with_capacity(count);
+    let mut lengths: Vec<f32> = Vec::with_capacity(count);
     let mut current = geometry.start;
-    let mut accumulated = 0.0f32;
     for segment in &geometry.segments {
-        let seg_len = segment_length(current, segment);
-        if accumulated + seg_len <= cut {
-            trimmed.push(*segment);
-            current = segment.end();
-            accumulated += seg_len;
+        starts.push(current);
+        lengths.push(segment_length(current, segment));
+        current = segment.end();
+    }
+
+    let mut end_point = current;
+    let mut cut: Option<(usize, f32)> = None;
+    for index in (0..count).rev() {
+        let start = starts[index];
+        if lengths[index] <= EPSILON {
+            end_point = start;
             continue;
         }
-        let needed = (cut - accumulated).max(0.0);
-        if needed > EPSILON {
-            match *segment {
-                PathSegment::Line { to } => {
-                    let ratio = if seg_len > EPSILON {
-                        (needed / seg_len).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let cut_point = lerp(current, to, ratio);
-                    trimmed.push(PathSegment::Line { to: cut_point });
-                    current = cut_point;
-                }
+        let start_distance = distance(start, target);
+        let end_distance = distance(end_point, target);
+        if start_distance >= gap && end_distance <= gap {
+            let t = match geometry.segments[index] {
+                PathSegment::Line { to } => bisect_distance_parameter(0.0, 1.0, gap, |t| {
+                    distance(lerp(start, to, t), target)
+                }),
                 PathSegment::Cubic { c1, c2, to } => {
-                    let t = cubic_t_at_length(current, c1, c2, to, needed);
-                    let p01 = lerp(current, c1, t);
-                    let p12 = lerp(c1, c2, t);
-                    let p23 = lerp(c2, to, t);
-                    let p012 = lerp(p01, p12, t);
-                    let p123 = lerp(p12, p23, t);
-                    let p0123 = lerp(p012, p123, t);
-                    trimmed.push(PathSegment::Cubic {
-                        c1: p01,
-                        c2: p012,
-                        to: p0123,
-                    });
-                    current = p0123;
+                    bisect_distance_parameter(0.0, 1.0, gap, |t| {
+                        distance(cubic_point(start, c1, c2, to, t), target)
+                    })
                 }
-            }
+            };
+            cut = Some((index, t));
+            break;
         }
-        break;
+        end_point = start;
     }
+    let (index, t) = cut?;
+
+    let start = starts[index];
+    let t = t.clamp(0.0, 1.0);
+    let mut trimmed: Vec<PathSegment> = geometry.segments[..index].to_vec();
+    match geometry.segments[index] {
+        PathSegment::Line { to } => {
+            trimmed.push(PathSegment::Line {
+                to: lerp(start, to, t),
+            });
+        }
+        PathSegment::Cubic { c1, c2, to } => {
+            let p01 = lerp(start, c1, t);
+            let p12 = lerp(c1, c2, t);
+            let p23 = lerp(c2, to, t);
+            let p012 = lerp(p01, p12, t);
+            let p123 = lerp(p12, p23, t);
+            let p0123 = lerp(p012, p123, t);
+            trimmed.push(PathSegment::Cubic {
+                c1: p01,
+                c2: p012,
+                to: p0123,
+            });
+        }
+    }
+    let tip = trimmed.last().map_or(start, PathSegment::end);
     let dir = segments_end_dir(geometry.start, &trimmed);
-    PathGeometry {
+    Some(PathGeometry {
         start: geometry.start,
         segments: trimmed,
-        tip: current,
+        tip,
         dir,
         target: geometry.target,
         shape: geometry.shape,
         routing: geometry.routing,
-    }
+    })
 }
 
 fn point_at_length(points: &[[f32; 2]], cumulative: &[f32], target: f32) -> [f32; 2] {
