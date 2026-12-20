@@ -4159,9 +4159,9 @@ mod task11_app_tests {
     use crate::app::{
         AppUiState, AtlasTab, ConfirmAction, EncodingProgress, GlobalShortcuts, GridMapApp,
         InlineTarget, SaveState, Selection, TabId, TabSet, Toast, ToastKind, Tool,
-        begin_inline_edit, commit_inline_edit, path_identity, paths_refer_to_same_file,
-        read_image_file_bounded, request_inspector_delete, set_location_title, set_project_title,
-        take_global_shortcuts, update_inline_edit,
+        begin_inline_edit, commit_inline_edit, encoding_status_for, path_identity,
+        paths_refer_to_same_file, read_image_file_bounded, request_inspector_delete,
+        set_location_title, set_project_title, take_global_shortcuts, update_inline_edit,
     };
     use crate::assets::{
         AssetStatus, AssetStore, DecodeError, asset_id_for_bytes, content_hash, encode_avif_rgba,
@@ -4184,10 +4184,10 @@ mod task11_app_tests {
     use crate::persistence::{read_project_file, write_project_file};
     use crate::routes::{RouteGraph, alternative_routes};
     use crate::ui::{
-        ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
-        RouteTab, SaveDialogAction, SaveDialogError, SaveDialogState, SaveMode, SaveTarget,
-        check_target_not_open_elsewhere, plan_save, plan_save_for_tabs, status_text,
-        window_chrome, window_title,
+        ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest, RouteTab,
+        SaveDialogAction, SaveDialogError, SaveDialogState, SaveMode, SaveTarget,
+        check_target_not_open_elsewhere, plan_save, plan_save_for_tabs, show_save_dialog,
+        status_text, window_chrome, window_title,
     };
 
     fn task11_assert_close(actual: f32, expected: f32) {
@@ -5696,6 +5696,13 @@ mod task11_app_tests {
             assert_eq!(asset.status, AssetStatus::Encoding);
         }
         assert_eq!(app.active_encoding(), Some((0, 1)));
+        assert_eq!(
+            app.encoding.get(&demo_id),
+            Some(&EncodingProgress {
+                completed: 0,
+                total: 1,
+            })
+        );
 
         assert!(
             app.worker_pool.wait_idle(Duration::from_secs(30)),
@@ -5719,13 +5726,7 @@ mod task11_app_tests {
             assert_eq!(encoded.original_data_url, data_url);
         }
         assert_eq!(app.active_encoding(), None);
-        assert_eq!(
-            app.encoding.get(&demo_id),
-            Some(&EncodingProgress {
-                completed: 1,
-                total: 1,
-            })
-        );
+        assert_eq!(app.encoding.get(&demo_id), None);
         assert!(app.toasts.is_empty(), "successful encoding pushes no toast");
 
         // Undo removes the location but keeps the asset for redo while the tab is open.
@@ -5936,6 +5937,13 @@ mod task11_app_tests {
                 .status,
             AssetStatus::Encoding
         );
+        app.encoding.insert(
+            first_id,
+            EncodingProgress {
+                completed: 0,
+                total: 1,
+            },
+        );
         assert_eq!(app.active_encoding(), Some((0, 1)));
 
         app.new_tab();
@@ -5959,13 +5967,7 @@ mod task11_app_tests {
         }
         assert!(app.toasts.is_empty());
         assert_eq!(app.active_encoding(), None);
-        assert_eq!(
-            app.encoding.get(&first_id),
-            Some(&EncodingProgress {
-                completed: 1,
-                total: 1,
-            })
-        );
+        assert_eq!(app.encoding.get(&first_id), None);
     }
 
     #[test]
@@ -5984,6 +5986,13 @@ mod task11_app_tests {
             app.worker_pool
                 .enqueue_encode(tab_id, asset_id.clone(), "data:image/png;base64,AAAA");
         assert_eq!(job.tab_id, tab_id);
+        app.encoding.insert(
+            tab_id,
+            EncodingProgress {
+                completed: 0,
+                total: 1,
+            },
+        );
         assert_eq!(app.active_encoding(), Some((0, 1)));
         assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
         app.poll_worker_events(&ctx);
@@ -5999,13 +6008,7 @@ mod task11_app_tests {
         assert_eq!(asset.avif_data_url, None);
         assert_eq!(asset.original_data_url, original_url);
         assert_eq!(app.active_encoding(), None);
-        assert_eq!(
-            app.encoding.get(&tab_id),
-            Some(&EncodingProgress {
-                completed: 1,
-                total: 1,
-            })
-        );
+        assert_eq!(app.encoding.get(&tab_id), None);
         let toast = app.toasts.last().expect("failed encode must show a toast");
         assert_eq!(toast.kind, ToastKind::Alert);
         assert!(
@@ -7520,6 +7523,7 @@ mod task11_app_tests {
             }
             if name == "AVIF" {
                 assert_eq!(app.active_encoding(), None);
+                assert_eq!(app.encoding.get(&demo_id), None);
                 assert_eq!(app.worker_pool.active_jobs(), 0);
             } else {
                 assert_eq!(
@@ -7550,6 +7554,7 @@ mod task11_app_tests {
                 );
                 assert!(asset.thumbnail.is_some(), "{name} thumbnail");
                 assert_eq!(app.active_encoding(), None);
+                assert_eq!(app.encoding.get(&demo_id), None);
             }
         }
     }
@@ -7761,6 +7766,7 @@ mod task11_app_tests {
             .pending_imports
             .get(&token)
             .expect("pending import entry");
+        assert!(pending.created_asset);
         assert_eq!(pending.tab_id, tab_id);
         assert_eq!(pending.asset_id, asset_id);
         assert_eq!(pending.title, "Асинхронная карта");
@@ -7802,8 +7808,15 @@ mod task11_app_tests {
         assert!(app.pending_imports.is_empty());
         assert_eq!(
             app.active_encoding(),
-            Some((1, 2)),
-            "decode + encode share the pool progress"
+            Some((0, 1)),
+            "only EncodeAvif is counted in AVIF progress"
+        );
+        assert_eq!(
+            app.encoding.get(&tab_id).copied(),
+            Some(EncodingProgress {
+                completed: 0,
+                total: 1,
+            })
         );
 
         // Second wait: AVIF encoding completes.
@@ -7822,13 +7835,8 @@ mod task11_app_tests {
             assert!(asset.thumbnail.is_some());
         }
         assert_eq!(app.active_encoding(), None);
-        assert_eq!(
-            app.encoding.get(&tab_id).copied(),
-            Some(EncodingProgress {
-                completed: 2,
-                total: 2,
-            })
-        );
+        assert_eq!(app.encoding.get(&tab_id), None);
+        assert!(app.encoding.is_empty());
         assert!(app.toasts.is_empty());
 
         // Async import validation errors do not touch the tab or pending map.
@@ -7893,6 +7901,7 @@ mod task11_app_tests {
         }
         assert!(app.pending_imports.is_empty());
         assert_eq!(app.active_encoding(), None);
+        assert_eq!(app.encoding.get(&tab_id), None);
         assert_eq!(app.worker_pool.active_jobs(), 0);
 
         // Corrupt PNG shell: sniff passes, background decode fails.
@@ -7930,6 +7939,7 @@ mod task11_app_tests {
         }
         assert!(app.pending_imports.is_empty());
         assert_eq!(app.active_encoding(), None);
+        assert_eq!(app.encoding.get(&tab_id), None);
         assert!(app.error.is_none());
         let toast = app.toasts.last().expect("decode failure must show a toast");
         assert_eq!(toast.kind, ToastKind::Alert);
@@ -8153,7 +8163,10 @@ mod task11_app_tests {
         );
         assert_eq!(error.message(), expected);
         assert_eq!(error.to_string(), error.message());
-        assert_eq!(check_target_not_open_elsewhere(&target, first, &tabs), Ok(()));
+        assert_eq!(
+            check_target_not_open_elsewhere(&target, first, &tabs),
+            Ok(())
+        );
         let canonical_target = SaveTarget {
             path: shared_dot,
             mode: SaveMode::NewFile,
@@ -8168,7 +8181,10 @@ mod task11_app_tests {
             mode: SaveMode::NewFile,
             name: "fresh.gridmap".to_owned(),
         };
-        assert_eq!(check_target_not_open_elsewhere(&other_target, second, &tabs), Ok(()));
+        assert_eq!(
+            check_target_not_open_elsewhere(&other_target, second, &tabs),
+            Ok(())
+        );
 
         let mut state = SaveDialogState {
             folder: Some(dir.path().to_path_buf()),
@@ -8212,10 +8228,7 @@ mod task11_app_tests {
         std::fs::write(&shared, "original-F-content").expect("existing target must be written");
         let mut app = GridMapApp::new_headless();
         let first_id = app.tabs.active_id().expect("demo tab");
-        app.tabs
-            .get_mut(first_id)
-            .expect("first tab")
-            .current_path = Some(shared.clone());
+        app.tabs.get_mut(first_id).expect("first tab").current_path = Some(shared.clone());
         app.new_tab();
         let second_id = app.tabs.active_id().expect("second tab");
         assert_ne!(second_id, first_id);
@@ -8224,12 +8237,7 @@ mod task11_app_tests {
         assert_eq!(app.save_dialog.other_open_paths, vec![shared.clone()]);
         app.save_dialog.folder = Some(dir.path().to_path_buf());
         app.save_dialog.file_name = "shared".to_owned();
-        let second_project_before = app
-            .tabs
-            .get(second_id)
-            .expect("second tab")
-            .project
-            .clone();
+        let second_project_before = app.tabs.get(second_id).expect("second tab").project.clone();
         let expected = SaveDialogError::PathAlreadyOpen(shared.clone()).message();
 
         // Inline error from clicking «Создать и сохранить» in the dialog.
@@ -8275,7 +8283,11 @@ mod task11_app_tests {
             },
         );
         assert!(app.save_dialog.open);
-        let error = app.save_dialog.error.clone().expect("inline collision error");
+        let error = app
+            .save_dialog
+            .error
+            .clone()
+            .expect("inline collision error");
         assert_eq!(error, expected);
         assert!(!app.save_dialog.overwrite_pending);
         assert_eq!(
@@ -8453,10 +8465,7 @@ mod task11_app_tests {
             app.tabs.get(demo_id).expect("demo tab").route_highlight,
             None
         );
-        assert_eq!(
-            app.tabs.get(new_id).expect("new tab").route_highlight,
-            None
-        );
+        assert_eq!(app.tabs.get(new_id).expect("new tab").route_highlight, None);
     }
 
     #[test]
@@ -8660,7 +8669,11 @@ mod task11_app_tests {
             assert_eq!(tab.history.undo_len(), 1);
         }
         assert!(app.pending_imports.is_empty());
-        assert_eq!(app.active_encoding(), None, "rejected import starts no encode");
+        assert_eq!(
+            app.active_encoding(),
+            None,
+            "rejected import starts no encode"
+        );
         assert_eq!(app.worker_pool.active_jobs(), 0);
         let toast = app.toasts.last().expect("limit toast");
         assert_eq!(toast.kind, ToastKind::Alert);
@@ -8698,7 +8711,10 @@ mod task11_app_tests {
         {
             let tab = app.tabs.get_mut(demo_id).expect("demo tab");
             assert_eq!(tab.history.undo_len(), 1);
-            assert!(begin_inline_edit(tab, InlineTarget::LocationTitle(pass_id.clone())));
+            assert!(begin_inline_edit(
+                tab,
+                InlineTarget::LocationTitle(pass_id.clone())
+            ));
             assert!(update_inline_edit(tab, "Черновик inline"));
             assert_eq!(task11_location(tab, DEMO_PASS_ID).title, "Черновик inline");
             assert!(tab.inline_edit.is_some());
@@ -8737,7 +8753,10 @@ mod task11_app_tests {
         // Redo with a non-empty stack cancels the new inline draft, then redoes.
         {
             let tab = app.tabs.get_mut(demo_id).expect("demo tab");
-            assert!(begin_inline_edit(tab, InlineTarget::LocationTitle(pass_id.clone())));
+            assert!(begin_inline_edit(
+                tab,
+                InlineTarget::LocationTitle(pass_id.clone())
+            ));
             assert!(update_inline_edit(tab, "Черновик для redo"));
             assert_eq!(
                 task11_location(tab, DEMO_PASS_ID).title,
@@ -8772,5 +8791,646 @@ mod task11_app_tests {
             assert_eq!(tab.history.undo_len(), 1);
             assert_eq!(tab.history.redo_len(), 0);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Q11-16..19: прогресс только AVIF, pending_imports, дубли в пачке.
+    // ------------------------------------------------------------------
+
+    fn task11_png_bytes_with_color(color: [u8; 4]) -> Vec<u8> {
+        let image = RgbaImage::from_pixel(4, 4, Rgba(color));
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("PNG encoding must succeed");
+        cursor.into_inner()
+    }
+
+    fn task11_dialog_shapes_frame(
+        ctx: &Context,
+        state: &mut SaveDialogState,
+        tab: &mut AtlasTab,
+        input: RawInput,
+    ) -> (SaveDialogAction, Vec<egui::epaint::ClippedShape>) {
+        let mut action = SaveDialogAction::None;
+        let mut output = ctx.run_ui(input, |ui| {
+            action = show_save_dialog(ui.ctx(), state, tab);
+        });
+        let shapes = std::mem::take(&mut output.shapes);
+        output.textures_delta.clear();
+        (action, shapes)
+    }
+
+    fn task11_click_dialog_label(
+        ctx: &Context,
+        state: &mut SaveDialogState,
+        tab: &mut AtlasTab,
+        label: &str,
+    ) -> (SaveDialogAction, Vec<egui::epaint::ClippedShape>) {
+        let _ = task11_dialog_shapes_frame(ctx, state, tab, task11_screen_input(Vec::new()));
+        let (_, shapes) =
+            task11_dialog_shapes_frame(ctx, state, tab, task11_screen_input(Vec::new()));
+        let target = task11_text_positions(&shapes)
+            .into_iter()
+            .find(|(text, _, _)| text == label)
+            .map(|(_, pos, size)| pos + size * 0.5)
+            .unwrap_or_else(|| panic!("save dialog must paint «{label}»"));
+        let now = ctx.input(|input| input.time);
+        let mut press = task11_screen_input(vec![
+            Event::PointerMoved(target),
+            task11_pointer_button(target, true),
+        ]);
+        press.time = Some(now + 1.0);
+        let (press_action, _) = task11_dialog_shapes_frame(ctx, state, tab, press);
+        assert_eq!(press_action, SaveDialogAction::None);
+        let mut release = task11_screen_input(vec![task11_pointer_button(target, false)]);
+        release.time = Some(now + 1.05);
+        task11_dialog_shapes_frame(ctx, state, tab, release)
+    }
+
+    fn task11_app_with_location_count(count: usize, title: &str) -> (GridMapApp, TabId) {
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        let project = Project {
+            title: title.to_owned(),
+            locations: (0..count)
+                .map(|index| {
+                    task11_limit_location(
+                        index,
+                        &format!("loc-cap-{index}"),
+                        &format!("Локация {index}"),
+                        AssetId::from("asset-placeholder"),
+                    )
+                })
+                .collect(),
+            paths: Vec::new(),
+            notes: Vec::new(),
+            groups: Vec::new(),
+        };
+        *app.tabs.active_mut().expect("demo tab") = AtlasTab::with_project(tab_id, project);
+        (app, tab_id)
+    }
+
+    #[test]
+    fn task11_encoding_status_for_uses_only_avif_progress_entries() {
+        let app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().expect("demo tab");
+        let tab = app.tabs.get(demo_id).expect("demo tab");
+        let mut progress = std::collections::HashMap::new();
+        assert_eq!(encoding_status_for(tab, &progress), None);
+        progress.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 0,
+                total: 0,
+            },
+        );
+        assert_eq!(encoding_status_for(tab, &progress), None);
+        progress.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 0,
+                total: 3,
+            },
+        );
+        assert_eq!(encoding_status_for(tab, &progress), Some((0, 3)));
+        progress.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 1,
+                total: 3,
+            },
+        );
+        assert_eq!(encoding_status_for(tab, &progress), Some((1, 3)));
+        progress.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 2,
+                total: 3,
+            },
+        );
+        assert_eq!(encoding_status_for(tab, &progress), Some((2, 3)));
+        progress.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 3,
+                total: 3,
+            },
+        );
+        assert_eq!(encoding_status_for(tab, &progress), None);
+        progress.insert(
+            demo_id,
+            EncodingProgress {
+                completed: 4,
+                total: 3,
+            },
+        );
+        assert_eq!(encoding_status_for(tab, &progress), None);
+        progress.clear();
+        progress.insert(
+            TabId::new(999),
+            EncodingProgress {
+                completed: 1,
+                total: 2,
+            },
+        );
+        assert_eq!(
+            encoding_status_for(tab, &progress),
+            None,
+            "entry of another tab is ignored"
+        );
+        assert!(
+            tab.assets
+                .values()
+                .all(|asset| asset.status != AssetStatus::Encoding),
+            "demo assets are not encoding; only the progress map matters"
+        );
+    }
+
+    #[test]
+    fn task11_async_batch_of_three_pngs_reports_encode_only_progress() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        let colors = [
+            [210u8, 120, 60, 255],
+            [60, 180, 90, 255],
+            [40, 90, 220, 255],
+        ];
+        let bytes: Vec<Vec<u8>> = colors.into_iter().map(task11_png_bytes_with_color).collect();
+        let asset_ids: Vec<AssetId> = bytes.iter().map(|data| asset_id_for_bytes(data)).collect();
+        let mut tokens = Vec::new();
+        for (index, data) in bytes.iter().enumerate() {
+            let token = app
+                .import_image_bytes_async(data, &format!("Пакет {index}"))
+                .expect("async PNG must queue");
+            tokens.push(token);
+        }
+        assert_eq!(tokens.len(), 3);
+        assert_eq!(app.pending_imports.len(), 3);
+        assert_eq!(
+            app.encoding.get(&tab_id),
+            None,
+            "decode queue is not AVIF progress"
+        );
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(
+            app.tabs
+                .get(tab_id)
+                .expect("demo tab")
+                .project
+                .locations
+                .len(),
+            3
+        );
+
+        // First wait: all three decode events add locations and enqueue three AVIF encodes.
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        {
+            let tab = app.tabs.get(tab_id).expect("demo tab");
+            assert_eq!(tab.project.locations.len(), 6);
+            assert_eq!(tab.history.undo_len(), 3);
+            for asset_id in &asset_ids {
+                let asset = tab.assets.get(asset_id).expect("imported asset");
+                assert_eq!(asset.status, AssetStatus::Encoding);
+                assert_eq!(asset.avif_data_url, None);
+            }
+        }
+        assert!(app.pending_imports.is_empty());
+        assert_eq!(app.active_encoding(), Some((0, 3)));
+        assert_eq!(
+            app.encoding.get(&tab_id).copied(),
+            Some(EncodingProgress {
+                completed: 0,
+                total: 3,
+            }),
+            "decode jobs do not increment AVIF completed/total"
+        );
+
+        // Poll as encode events arrive: completed grows by one per finished encode,
+        // total stays 3, and the entry is removed after the third completion.
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            app.poll_worker_events(&ctx);
+            if let Some(progress) = app.active_encoding()
+                && seen.last().copied() != Some(progress)
+            {
+                seen.push(progress);
+            }
+            let all_ready = asset_ids.iter().all(|asset_id| {
+                app.tabs
+                    .get(tab_id)
+                    .expect("demo tab")
+                    .assets
+                    .get(asset_id)
+                    .is_some_and(|asset| asset.status == AssetStatus::Ready)
+            });
+            if all_ready
+                && app.worker_pool.active_jobs() == 0
+                && !app.encoding.contains_key(&tab_id)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "AVIF batch did not finish in time"
+            );
+            std::thread::yield_now();
+        }
+        for (completed, total) in &seen {
+            assert_eq!(*total, 3, "AVIF total must count only encode jobs");
+            assert!(
+                *completed < 3,
+                "completed == total must remove the entry instead of reporting it"
+            );
+        }
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(app.encoding.get(&tab_id), None);
+        assert!(app.encoding.is_empty());
+        assert_eq!(app.worker_pool.active_jobs(), 0);
+        for asset_id in &asset_ids {
+            let asset = app
+                .tabs
+                .get(tab_id)
+                .expect("demo tab")
+                .assets
+                .get(asset_id)
+                .expect("imported asset")
+                .clone();
+            assert_eq!(asset.status, AssetStatus::Ready);
+            assert!(asset.avif_data_url.is_some());
+        }
+    }
+
+    #[test]
+    fn task11_save_blocked_while_import_decodes_then_while_avif_encodes() {
+        let ctx = task11_frame_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        let bytes = task11_png_bytes_with_color([15, 140, 220, 255]);
+        let _token = app
+            .import_image_bytes_async(&bytes, "Импорт")
+            .expect("async queue");
+        assert_eq!(app.pending_imports.len(), 1);
+        app.open_save_dialog();
+        assert!(app.save_dialog.open);
+        assert_eq!(app.save_dialog.tab_id, Some(tab_id));
+        assert_eq!(app.save_dialog.pending_imports, 1);
+        let expected_import = SaveDialogError::ImportInProgress.message();
+        assert_eq!(
+            expected_import,
+            concat!(
+                "Идёт импорт изображений: декодирование ещё не завершено. ",
+                "Дождитесь окончания — сохранение пока недоступно."
+            )
+        );
+        assert_eq!(
+            SaveDialogError::ImportInProgress.to_string(),
+            expected_import
+        );
+        {
+            let tab = app.tabs.active().expect("demo tab");
+            assert_eq!(
+                plan_save(&app.save_dialog, tab),
+                Err(SaveDialogError::ImportInProgress)
+            );
+            assert_eq!(
+                plan_save_for_tabs(&app.save_dialog, tab, &app.tabs),
+                Err(SaveDialogError::ImportInProgress)
+            );
+        }
+        app.save_dialog.folder = Some(dir.path().to_path_buf());
+        app.save_dialog.file_name = "blocked-import".to_owned();
+        let target_path = dir.path().join("blocked-import.gridmap");
+        let project_before = app.tabs.get(tab_id).expect("demo tab").project.clone();
+
+        // Hard protection in handle_save_action even with a stale dialog state.
+        app.save_dialog.overwrite_pending = true;
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id,
+                target: SaveTarget {
+                    path: target_path.clone(),
+                    mode: SaveMode::NewFile,
+                    name: "blocked-import.gridmap".to_owned(),
+                },
+                title: DEMO_TITLE.to_owned(),
+            },
+        );
+        assert!(!target_path.exists(), "pending import must block the write");
+        assert!(app.save_dialog.open);
+        assert!(!app.save_dialog.overwrite_pending);
+        assert_eq!(
+            app.save_dialog.error.as_deref(),
+            Some(expected_import.as_str())
+        );
+        {
+            let tab = app.tabs.get(tab_id).expect("demo tab");
+            assert_eq!(tab.project, project_before);
+            assert_eq!(tab.current_path, None);
+            assert_eq!(tab.saved_snapshot, None);
+        }
+        assert!(app.toasts.is_empty());
+
+        // The dialog renders the import info box and the primary click reports the error.
+        app.save_dialog.error = None;
+        {
+            let GridMapApp {
+                save_dialog, tabs, ..
+            } = &mut app;
+            let tab = tabs.active_mut().expect("demo tab");
+            let _ = task11_dialog_shapes_frame(
+                &ctx,
+                save_dialog,
+                tab,
+                task11_screen_input(Vec::new()),
+            );
+            let (_, shapes) = task11_dialog_shapes_frame(
+                &ctx,
+                save_dialog,
+                tab,
+                task11_screen_input(Vec::new()),
+            );
+            let texts: Vec<String> = task11_text_positions(&shapes)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.contains("осталось декодировать файлов — 1")),
+                "import info box must be painted: {texts:?}"
+            );
+            let (action, _) =
+                task11_click_dialog_label(&ctx, save_dialog, tab, "Создать и сохранить");
+            assert_eq!(action, SaveDialogAction::None);
+            let expected = format!("{expected_import} (осталось файлов: 1)");
+            assert_eq!(save_dialog.error.as_deref(), Some(expected.as_str()));
+            assert!(save_dialog.open);
+            assert!(!save_dialog.overwrite_pending);
+        }
+        assert!(!target_path.exists());
+
+        // Decode completes: pending imports end, but AVIF encoding now blocks saving.
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        assert!(app.pending_imports.is_empty());
+        assert_eq!(
+            app.tabs
+                .get(tab_id)
+                .expect("demo tab")
+                .project
+                .locations
+                .len(),
+            4
+        );
+        assert_eq!(app.active_encoding(), Some((0, 1)));
+        app.open_save_dialog();
+        assert_eq!(app.save_dialog.pending_imports, 0);
+        assert_eq!(
+            (
+                app.save_dialog.encoding_completed,
+                app.save_dialog.encoding_total
+            ),
+            (0, 1)
+        );
+        app.save_dialog.folder = Some(dir.path().to_path_buf());
+        app.save_dialog.file_name = "blocked-import".to_owned();
+        {
+            let tab = app.tabs.active().expect("demo tab");
+            assert_eq!(
+                plan_save(&app.save_dialog, tab),
+                Err(SaveDialogError::EncodingInProgress)
+            );
+        }
+        {
+            let GridMapApp {
+                save_dialog, tabs, ..
+            } = &mut app;
+            let tab = tabs.active_mut().expect("demo tab");
+            let (action, _) =
+                task11_click_dialog_label(&ctx, save_dialog, tab, "Создать и сохранить");
+            assert_eq!(action, SaveDialogAction::None);
+            let error = save_dialog.error.clone().expect("encoding inline error");
+            assert!(error.contains("Идёт кодирование изображений в AVIF"));
+            assert!(error.contains("(0 из 1)"), "progress suffix expected: {error}");
+            assert!(save_dialog.open);
+        }
+        assert!(!target_path.exists());
+
+        // AVIF encoding completes: saving is available again.
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        assert_eq!(app.active_encoding(), None);
+        assert!(app.encoding.is_empty());
+        app.open_save_dialog();
+        assert_eq!(app.save_dialog.pending_imports, 0);
+        assert_eq!(
+            (
+                app.save_dialog.encoding_completed,
+                app.save_dialog.encoding_total
+            ),
+            (0, 0)
+        );
+        app.save_dialog.folder = Some(dir.path().to_path_buf());
+        app.save_dialog.file_name = "blocked-import".to_owned();
+        let action = {
+            let GridMapApp {
+                save_dialog, tabs, ..
+            } = &mut app;
+            let tab = tabs.active_mut().expect("demo tab");
+            assert!(
+                plan_save(save_dialog, tab).is_ok(),
+                "saving must be allowed after import and encode complete"
+            );
+            let (action, _) =
+                task11_click_dialog_label(&ctx, save_dialog, tab, "Создать и сохранить");
+            action
+        };
+        let SaveDialogAction::Save { target, title, .. } = action else {
+            panic!("expected Save after imports finish, got {action:?}");
+        };
+        assert_eq!(target.path, target_path);
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id,
+                target,
+                title,
+            },
+        );
+        assert!(
+            target_path.is_file(),
+            "saving must succeed after progress finishes"
+        );
+        assert!(!app.save_dialog.open);
+        {
+            let tab = app.tabs.get(tab_id).expect("demo tab");
+            assert_eq!(tab.current_path, Some(target_path.clone()));
+            assert_eq!(tab.save_state(), SaveState::Saved);
+            assert_eq!(tab.project.locations.len(), 4);
+        }
+    }
+
+    #[test]
+    fn task11_duplicate_pending_imports_at_limit_keep_asset_until_last_failure() {
+        let ctx = Context::default();
+        let (mut app, tab_id) = task11_app_with_location_count(MAX_LOCATIONS, "Лимит");
+        let bytes = task11_png_bytes_with_color([12, 200, 80, 255]);
+        let asset_id = asset_id_for_bytes(&bytes);
+        let first = app
+            .import_image_bytes_async(&bytes, "Первая X")
+            .expect("first queue");
+        let second = app
+            .import_image_bytes_async(&bytes, "Вторая X")
+            .expect("second queue");
+        assert_ne!(first, second);
+        assert_eq!(app.pending_imports.len(), 2);
+        assert!(
+            app.pending_imports
+                .values()
+                .all(|pending| pending.created_asset && pending.asset_id == asset_id)
+        );
+        {
+            let tab = app.tabs.get(tab_id).expect("limit tab");
+            assert_eq!(tab.project.locations.len(), MAX_LOCATIONS);
+            assert_eq!(
+                tab.assets.get(&asset_id).expect("pending asset").status,
+                AssetStatus::Pending
+            );
+        }
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        {
+            let tab = app.tabs.get(tab_id).expect("limit tab");
+            assert_eq!(
+                tab.project.locations.len(),
+                MAX_LOCATIONS,
+                "both imports are rejected at the limit"
+            );
+            assert_eq!(tab.history.undo_len(), 0);
+            assert!(
+                !tab.assets.contains_key(&asset_id),
+                "created asset is removed only after the last pending import fails"
+            );
+        }
+        assert!(app.pending_imports.is_empty());
+        assert!(app.encoding.is_empty());
+        assert_eq!(app.active_encoding(), None);
+        assert_eq!(app.worker_pool.active_jobs(), 0);
+        let messages: Vec<&str> = app
+            .toasts
+            .iter()
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert_eq!(messages.len(), 2, "both failures must toast: {messages:?}");
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.contains("достигнут лимит локаций"))
+        );
+        assert!(messages.iter().any(|message| message.contains("Первая X")));
+        assert!(messages.iter().any(|message| message.contains("Вторая X")));
+        assert!(
+            app.toasts
+                .iter()
+                .all(|toast| toast.kind == ToastKind::Alert)
+        );
+    }
+
+    #[test]
+    fn task11_duplicate_pending_imports_with_one_free_slot_keep_referenced_asset() {
+        let ctx = Context::default();
+        let (mut app, tab_id) = task11_app_with_location_count(MAX_LOCATIONS - 1, "Почти лимит");
+        let bytes = task11_png_bytes_with_color([20, 30, 200, 255]);
+        let asset_id = asset_id_for_bytes(&bytes);
+        let _first = app
+            .import_image_bytes_async(&bytes, "Первая X")
+            .expect("first queue");
+        let _second = app
+            .import_image_bytes_async(&bytes, "Вторая X")
+            .expect("second queue");
+        assert_eq!(app.pending_imports.len(), 2);
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        {
+            let tab = app.tabs.get(tab_id).expect("limit tab");
+            assert_eq!(
+                tab.project.locations.len(),
+                MAX_LOCATIONS,
+                "exactly one duplicate fits into the free slot"
+            );
+            assert_eq!(tab.history.undo_len(), 1);
+            let added = tab.project.locations.last().expect("added location");
+            assert!(added.title == "Первая X" || added.title == "Вторая X");
+            assert_eq!(added.image, asset_id);
+            let asset = tab.assets.get(&asset_id).expect("referenced asset stays");
+            assert_eq!(
+                asset.status,
+                AssetStatus::Encoding,
+                "added location starts AVIF encoding"
+            );
+        }
+        assert!(app.pending_imports.is_empty());
+        assert_eq!(app.active_encoding(), Some((0, 1)));
+        let limit_toast = app.toasts.last().expect("failed duplicate toast");
+        assert_eq!(limit_toast.kind, ToastKind::Alert);
+        assert!(limit_toast.message.contains("достигнут лимит локаций"));
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        let asset = app
+            .tabs
+            .get(tab_id)
+            .expect("limit tab")
+            .assets
+            .get(&asset_id)
+            .expect("asset")
+            .clone();
+        assert_eq!(asset.status, AssetStatus::Ready);
+        assert!(asset.avif_data_url.is_some());
+        assert_eq!(app.active_encoding(), None);
+        assert!(app.encoding.is_empty());
+    }
+
+    #[test]
+    fn task11_async_import_missing_asset_toasts_unavailable() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        let bytes = task11_png_bytes_with_color([90, 90, 90, 255]);
+        let asset_id = asset_id_for_bytes(&bytes);
+        let token = app
+            .import_image_bytes_async(&bytes, "Пропавший")
+            .expect("queue");
+        assert!(app.pending_imports.contains_key(&token));
+        {
+            let tab = app.tabs.get_mut(tab_id).expect("demo tab");
+            let removed = tab.assets.remove(&asset_id);
+            assert!(removed.is_some(), "asset existed before forced removal");
+        }
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        {
+            let tab = app.tabs.get(tab_id).expect("demo tab");
+            assert_eq!(
+                tab.project.locations.len(),
+                3,
+                "no location is added for the unavailable asset"
+            );
+            assert_eq!(tab.history.undo_len(), 0);
+            assert!(!tab.assets.contains_key(&asset_id));
+        }
+        assert!(app.pending_imports.is_empty());
+        assert_eq!(app.active_encoding(), None);
+        assert!(app.encoding.is_empty());
+        assert_eq!(app.worker_pool.active_jobs(), 0);
+        let toast = app.toasts.last().expect("missing asset must alert");
+        assert_eq!(toast.kind, ToastKind::Alert);
+        assert!(toast.message.contains("изображение недоступно"));
+        assert!(toast.message.contains("Пропавший"));
     }
 }
