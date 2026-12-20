@@ -308,11 +308,12 @@ fn dto_serializes_in_layout_camel_case_and_roundtrips() {
     assert_eq!(node["id"], json!("loc-pass"));
     assert_eq!(node["src"], json!(file.project.nodes[0].src.as_str()));
     assert_eq!(node["w"], json!(372.0));
-    assert_eq!(node["aspect"], json!(1.4));
+    // serde_json serializes f32 via f64, so non-binary-exact values need f32 literals.
+    assert_eq!(node["aspect"], json!(1.4_f32));
     assert_eq!(node["zIndex"], json!(0));
     assert_eq!(node["groupId"], json!("grp-north"));
-    assert_eq!(node["anchors"][0]["u"], json!(0.84));
-    assert_eq!(node["anchors"][0]["v"], json!(0.3));
+    assert_eq!(node["anchors"][0]["u"], json!(0.84_f32));
+    assert_eq!(node["anchors"][0]["v"], json!(0.3_f32));
     assert!(node.get("z_index").is_none());
     assert!(node.get("group_id").is_none());
 
