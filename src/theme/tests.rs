@@ -29,11 +29,7 @@ fn screen_input() -> RawInput {
 
 /// Runs one headless pass and marks its texture delta as handled: egui 0.38
 /// panics in `TexturesDelta::drop` when a `FullOutput` is dropped unrendered.
-fn run_ui_cleared<R>(
-    ctx: &Context,
-    input: RawInput,
-    mut run: impl FnMut(&mut egui::Ui) -> R,
-) -> R {
+fn run_ui_cleared<R>(ctx: &Context, input: RawInput, mut run: impl FnMut(&mut egui::Ui) -> R) -> R {
     let mut result = None;
     let mut output = ctx.run_ui(input, |ui| {
         result = Some(run(ui));
