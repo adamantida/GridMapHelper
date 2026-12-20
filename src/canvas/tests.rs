@@ -4142,7 +4142,7 @@ fn input_road_tool_draft_preview_duplicate_cancel_and_creation() {
     click_world(&mut tab, &mut state, [60.0, 40.0], SelectModifiers::NONE);
     assert_eq!(
         state.draft.as_ref().map(|draft| draft.from.clone()),
-        Some(pin_a)
+        Some(pin_a.clone())
     );
     let outcome = click_world(&mut tab, &mut state, [850.0, 140.0], SelectModifiers::NONE);
     assert!(outcome.repaint);
