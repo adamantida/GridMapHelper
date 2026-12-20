@@ -25,3 +25,7 @@ Entries are workspace records, not authoritative runtime decisions.
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task6-avif.json | 2026-12-20-rust-mvp-execution evidence task6-avif |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task8-app.json | 2026-12-20-rust-mvp-execution evidence task8-app |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task9-canvas.json | 2026-12-20-rust-mvp-execution evidence task9-canvas |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-tasks10-12-ui.json | 2026-12-20-rust-mvp-execution evidence tasks10-12-ui |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task13-final.json | 2026-12-20-rust-mvp-execution evidence task13-final |
+| 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/gate-input-pack.json | 2026-12-20-rust-mvp-execution gate input pack |
+| 2026-12-20 | work | docs/aegis/work/2026-12-20-rust-mvp-execution/proof-bundle.md | 2026-12-20-rust-mvp-execution proof bundle |

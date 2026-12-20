@@ -2,9 +2,9 @@
   "schemaVersion": "aegis.schema.v0",
   "taskId": "rust-mvp",
   "lastCheckpointRef": "docs/aegis/work/2026-12-20-rust-mvp-execution/todo-checkpoint-draft.json",
-  "resumeInstruction": "Прочитать AGENTS, план 12.4, git log/status; master bf1aa75 + docs; ветки canvas-ui/shell-ui содержат незакоммиченную работу Task 10/12.",
+  "resumeInstruction": "master b66a955 (code) + docs commit; запустить fmt/clippy/nextest/release; документация актуальна.",
   "knownPartialWork": [
-    "Tasks 0–9 + QA sign-off"
+    "Tasks 0–13; Q11-01..19; F-01..F-14; 486 тестов; release build + launch smoke; README/AGENTS/план"
   ],
   "mustReadBeforeContinuing": [
     "docs/aegis/work/2026-12-20-rust-mvp-execution/10-intent.md",
@@ -12,6 +12,6 @@
     "docs/aegis/work/2026-12-20-rust-mvp-execution/todo-checkpoint-draft.json"
   ],
   "unsafeToAssume": [
-    "Task 10/12 не приняты; GUI-приёмка не проводилась; финальный QA не начат."
+    "Детальная визуальная/inтерактивная ручная приёмка §10 (безрамочный drag/resize, rfd-диалоги, explorer) не выполнялась; проверены headless-тесты и запуск/отклик/закрытие окна."
   ]
 }

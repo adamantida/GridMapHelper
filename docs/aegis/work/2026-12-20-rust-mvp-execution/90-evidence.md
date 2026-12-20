@@ -80,3 +80,23 @@
 - Summary: Task 9 sign-off after F-01..F-07 closed incl. WorkerPool integration; 262 tests passed, 6.931s; merged master bf1aa75.
 - Verifier: lead + qa-canvas-review
 - Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: tasks10-12-ui
+
+- Artifact key: task10-12-ui-checks
+- Slice ID: tasks10-12-ui
+- Type: command
+- Source: lead on master: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo nextest run --no-fail-fast
+- Summary: Tasks 10-12 QA sign-off: Task10 0 findings after T10-QA-01..13; Task11 0 after Q11-01..19; Task12 0 after QA12-01..07,N1..N3. 485 tests pass on final master.
+- Verifier: lead + qa-task10-review, qa-task11-review, qa-task12-review
+- Evidence status: evidence-finalized
+
+## EvidenceBundleDraft: task13-final
+
+- Artifact key: task13-f14-final
+- Slice ID: task13-final
+- Type: command
+- Source: lead on master b66a955: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo nextest run --no-fail-fast; cargo build --release; launch target/release/GridMapHelper.exe
+- Summary: F-14 fixed (delete confirmation isolated from inspector/calculator and focused text fields); master 486 tests passed (0 failed, 21.52s), fmt/clippy clean, release build exit 0, launch smoke title «Земли Семи Ветров — GridMapHelper», Responding=True, graceful close.
+- Verifier: lead
+- Evidence status: evidence-finalized

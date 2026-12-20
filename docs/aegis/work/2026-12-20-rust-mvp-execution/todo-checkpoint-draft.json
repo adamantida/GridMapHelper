@@ -1,19 +1,16 @@
 {
   "schemaVersion": "aegis.schema.v0",
   "taskId": "rust-mvp",
-  "currentTodo": "Tasks 1–9 влиты в master (bf1aa75); Task 10 (canvas-input) и Task 12 (shell-ui-views) в работе; далее Task 11 и Task 13",
+  "currentTodo": "MVP завершён: Tasks 0–13 merged, F-14 закрыт, 486 тестов, release-сборка и запуск проверены",
   "completedTodos": [
-    "Tasks 0–9 + QA sign-off"
+    "Tasks 0–13; Q11-01..19; F-01..F-14; 486 тестов; release build + launch smoke; README/AGENTS/план"
   ],
-  "activeSlice": "stage3-ui",
+  "activeSlice": "task13-final",
   "evidenceRefs": [
-    "task3-4-7-geometry-checks",
-    "task5-persistence-checks",
-    "task6-avif-pipeline-checks",
-    "task8-app-checks",
-    "task9-canvas-checks"
+    "task13-final-gates",
+    "task13-f14-final"
   ],
   "blockedOn": null,
-  "nextStep": "Дождаться API/реализации Task 10 и Task 12, назначить свежих QA для их тестов, затем Task 11 (оболочка/App) и Task 13 (интеграция/финальный QA/приёмка).",
+  "nextStep": "Финальный ответ пользователю; опционально — детальный человеческий визуальный проход §10.",
   "updatedAt": "2026-12-20"
 }

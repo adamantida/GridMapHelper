@@ -1,0 +1,11 @@
+{
+  "schemaVersion": "aegis.schema.v0",
+  "artifactKey": "task10-12-ui-checks",
+  "type": "command",
+  "source": "lead on master: cargo fmt -- --check; cargo clippy --all-targets -- -D warnings; cargo nextest run --no-fail-fast",
+  "summary": "Tasks 10-12 QA sign-off: Task10 0 findings after T10-QA-01..13; Task11 0 after Q11-01..19; Task12 0 after QA12-01..07,N1..N3. 485 tests pass on final master.",
+  "verifier": "lead + qa-task10-review, qa-task11-review, qa-task12-review",
+  "sliceId": "tasks10-12-ui",
+  "evidenceStatus": "evidence-finalized",
+  "updatedAt": "2026-12-20"
+}
