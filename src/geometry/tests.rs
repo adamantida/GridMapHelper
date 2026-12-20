@@ -2592,14 +2592,15 @@ fn overlapping_labels_follow_path_z_index_and_array_order() {
         "project-aware label hit prefers higher path z_index"
     );
 
-    // Подпись пути, отсутствующего в проекте, игнорируется; линия пути остаётся хитом.
+    // Подпись пути, отсутствующего в проекте, игнорируется; побеждает верхняя линия
+    // (way-first, z_index = 10, выше way-second с z_index = 9).
     let ghost = make_label("way-ghost");
     assert_eq!(
         hit_test_with_labels(&atlas, point, None, None, &[ghost]),
         Some(HitTarget::Path {
-            path_id: PathId::from("way-second"),
+            path_id: PathId::from("way-first"),
         }),
-        "label of an unknown path is ignored and the path line wins"
+        "label of an unknown path is ignored and the higher-z path line wins"
     );
     assert_eq!(
         hit_test_path_labels_in_project(&atlas, &[make_label("way-ghost")], point),
