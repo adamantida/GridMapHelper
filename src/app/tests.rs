@@ -2769,7 +2769,10 @@ fn add_anchor_add_path_and_group_blocks_respect_count_limits() {
     tab.selection = Selection::Location(LocationId::from("loc-max"));
     let before = tab.project.clone();
     let selection_before = tab.selection.clone();
-    assert_eq!(add_anchor(&mut tab, &LocationId::from("loc-max"), 0.5, 0.5), None);
+    assert_eq!(
+        add_anchor(&mut tab, &LocationId::from("loc-max"), 0.5, 0.5),
+        None
+    );
     assert_eq!(tab.project, before);
     assert_eq!(tab.selection, selection_before);
     assert_eq!(tab.history.undo_len(), 0);
@@ -2784,14 +2787,8 @@ fn add_anchor_add_path_and_group_blocks_respect_count_limits() {
         add_path(&mut tab, &missing, &pin0),
         Err(PathError::AnchorNotFound(missing.clone()))
     );
-    assert_eq!(
-        add_path(&mut tab, &pin0, &pin0),
-        Err(PathError::SameAnchor)
-    );
-    assert_eq!(
-        add_path(&mut tab, &pin0, &pin1),
-        Err(PathError::Duplicate)
-    );
+    assert_eq!(add_path(&mut tab, &pin0, &pin0), Err(PathError::SameAnchor));
+    assert_eq!(add_path(&mut tab, &pin0, &pin1), Err(PathError::Duplicate));
     assert_eq!(
         add_path(&mut tab, &pin62, &pin63),
         Err(PathError::TooManyPaths)
@@ -3054,10 +3051,7 @@ fn drag_and_inline_are_mutually_exclusive_and_reject_foreign_transaction() {
     assert_eq!(tab.project, project_before);
     assert_eq!(tab.history.transaction_snapshot().cloned(), snapshot);
     let inline = tab.inline_edit.as_ref().expect("inline must stay active");
-    assert_eq!(
-        inline.target,
-        InlineTarget::LocationTitle(loc_id("loc-a"))
-    );
+    assert_eq!(inline.target, InlineTarget::LocationTitle(loc_id("loc-a")));
     assert_eq!(inline.text, "Черновик");
     assert!(!update_drag(&mut tab, 10.0, 0.0));
     assert!(commit_inline_edit(&mut tab));
@@ -3218,10 +3212,7 @@ fn anchor_lookup_works_across_locations_for_paths_names_and_deletion() {
     let mut tab = self::tab();
     let pin_c = pin("pin-c");
     assert!(set_anchor_name(&mut tab, &pin_c, "Новые ворота"));
-    assert_eq!(
-        find_location(&tab, "loc-b").anchors[0].name,
-        "Новые ворота"
-    );
+    assert_eq!(find_location(&tab, "loc-b").anchors[0].name, "Новые ворота");
     let new_path = add_path(&mut tab, &pin("pin-b"), &pin_c).expect("path must be added");
     assert_eq!(find_path(&tab, new_path.as_str()).to, pin_c);
     assert_eq!(
