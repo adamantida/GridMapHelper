@@ -429,11 +429,7 @@ fn parallel_edges_and_ties_are_ordered_by_cost_then_path_id() {
     assert_eq!(routes.len(), 3);
     assert_eq!(
         routes.iter().map(Route::path_ids).collect::<Vec<_>>(),
-        vec![
-            vec![way("way-a")],
-            vec![way("way-b")],
-            vec![way("way-c")],
-        ]
+        vec![vec![way("way-a")], vec![way("way-b")], vec![way("way-c")],]
     );
     assert_eq!(
         routes
@@ -465,11 +461,7 @@ fn parallel_edges_and_ties_are_ordered_by_cost_then_path_id() {
             .iter()
             .map(Route::path_ids)
             .collect::<Vec<_>>(),
-        vec![
-            vec![way("way-a")],
-            vec![way("way-b")],
-            vec![way("way-c")],
-        ],
+        vec![vec![way("way-a")], vec![way("way-b")], vec![way("way-c")],],
         "PathId tie-break is independent of project path order"
     );
 }

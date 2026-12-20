@@ -25,14 +25,7 @@ fn anchor(id: &str, u: f32, v: f32) -> Anchor {
     }
 }
 
-fn location(
-    id: &str,
-    x: f32,
-    y: f32,
-    width: f32,
-    aspect: f32,
-    anchors: Vec<Anchor>,
-) -> Location {
+fn location(id: &str, x: f32, y: f32, width: f32, aspect: f32, anchors: Vec<Anchor>) -> Location {
     Location {
         id: LocationId::from(id),
         title: id.to_owned(),
@@ -66,12 +59,7 @@ fn path(id: &str, from: &str, to: &str, travel_hours: f32) -> Path {
     }
 }
 
-fn project(
-    title: &str,
-    locations: Vec<Location>,
-    paths: Vec<Path>,
-    notes: Vec<Note>,
-) -> Project {
+fn project(title: &str, locations: Vec<Location>, paths: Vec<Path>, notes: Vec<Note>) -> Project {
     Project {
         title: title.to_owned(),
         locations,
@@ -303,10 +291,7 @@ fn demo_project_alternatives_and_matrix_end_to_end() {
         None,
         "reverse direction has no roads"
     );
-    assert_eq!(
-        matrix.cost(&loc("loc-observatory"), &loc("loc-pass")),
-        None
-    );
+    assert_eq!(matrix.cost(&loc("loc-observatory"), &loc("loc-pass")), None);
     assert_eq!(matrix.cost(&loc("loc-harbor"), &loc("loc-pass")), None);
     assert_eq!(matrix.cost(&loc("loc-pass"), &loc("loc-pass")), Some(0.0));
     assert_eq!(matrix.cost_at(0, 2), Some(48.0));
@@ -376,7 +361,11 @@ fn parallel_edges_loops_and_unreachable_locations_end_to_end() {
         vec![way("way-b-fast")]
     );
     let sequences: HashSet<Vec<PathId>> = routes.iter().map(Route::path_ids).collect();
-    assert_eq!(sequences.len(), routes.len(), "route sequences must be unique");
+    assert_eq!(
+        sequences.len(),
+        routes.len(),
+        "route sequences must be unique"
+    );
 
     let matrix = CostMatrix::from_project(&project);
     assert_eq!(matrix.size(), 3);
@@ -395,14 +384,8 @@ fn parallel_edges_loops_and_unreachable_locations_end_to_end() {
         Some(0.0),
         "loop does not change the zero diagonal"
     );
-    assert_eq!(
-        matrix.cost(&loc("loc-isolated"), &loc("loc-a")),
-        None
-    );
-    assert_eq!(
-        matrix.cost(&loc("loc-a"), &loc("loc-isolated")),
-        None
-    );
+    assert_eq!(matrix.cost(&loc("loc-isolated"), &loc("loc-a")), None);
+    assert_eq!(matrix.cost(&loc("loc-a"), &loc("loc-isolated")), None);
     assert!(
         alternative_routes(&graph, &loc("loc-a"), &loc("loc-isolated"))
             .expect("unreachable pair is not an error")
@@ -417,12 +400,7 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
     let project = large_project();
     assert_eq!(project.locations.len(), 150);
     assert_eq!(project.paths.len(), 400);
-    assert_close(
-        chain_cost(0, 149),
-        186.0,
-        EPS,
-        "chain cost sanity check",
-    );
+    assert_close(chain_cost(0, 149), 186.0, EPS, "chain cost sanity check");
     let expected_short = chain_cost(0, 6);
 
     let started = Instant::now();
@@ -430,8 +408,8 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
     assert_eq!(graph.locations.len(), 150);
     assert_eq!(graph.edges.len(), 400);
 
-    let routes = alternative_routes(&graph, &loc("loc-000"), &loc("loc-006"))
-        .expect("short routes exist");
+    let routes =
+        alternative_routes(&graph, &loc("loc-000"), &loc("loc-006")).expect("short routes exist");
     assert_eq!(routes.len(), MAX_ROUTE_ALTERNATIVES);
     assert_close(
         routes[0].total_hours,
@@ -465,10 +443,7 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
             );
         }
         assert_eq!(route.legs[0].from_location, loc("loc-000"));
-        assert_eq!(
-            route.legs[route.legs.len() - 1].to_location,
-            loc("loc-006")
-        );
+        assert_eq!(route.legs[route.legs.len() - 1].to_location, loc("loc-006"));
         assert_close(
             route.legs.iter().map(|leg| leg.hours).sum::<f32>(),
             route.total_hours,
@@ -505,7 +480,10 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
         (149, 149),
     ] {
         let actual = matrix
-            .cost(&loc(&format!("loc-{from:03}")), &loc(&format!("loc-{to:03}")))
+            .cost(
+                &loc(&format!("loc-{from:03}")),
+                &loc(&format!("loc-{to:03}")),
+            )
             .expect("forward pair is reachable");
         assert_close(
             actual,
@@ -516,15 +494,15 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
     }
     for (from, to) in [(1usize, 0usize), (149, 0), (75, 74), (149, 148)] {
         assert_eq!(
-            matrix.cost(&loc(&format!("loc-{from:03}")), &loc(&format!("loc-{to:03}"))),
+            matrix.cost(
+                &loc(&format!("loc-{from:03}")),
+                &loc(&format!("loc-{to:03}"))
+            ),
             None,
             "no reverse edges exist"
         );
     }
-    assert_eq!(
-        matrix.cost(&loc("loc-000"), &loc("loc-000")),
-        Some(0.0)
-    );
+    assert_eq!(matrix.cost(&loc("loc-000"), &loc("loc-000")), Some(0.0));
     assert_close(
         matrix
             .cost(&loc("loc-000"), &loc("loc-149"))
