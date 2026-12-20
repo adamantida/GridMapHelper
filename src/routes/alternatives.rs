@@ -75,34 +75,31 @@ impl std::fmt::Display for RouteError {
 
 impl std::error::Error for RouteError {}
 
-struct QueueState {
+#[derive(Clone, Copy)]
+struct HeapEntry {
     cost: f64,
-    path_ids: Vec<PathId>,
     node: usize,
-    edges: Vec<usize>,
 }
 
-impl PartialEq for QueueState {
+impl PartialEq for HeapEntry {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for QueueState {}
+impl Eq for HeapEntry {}
 
-impl Ord for QueueState {
+impl Ord for HeapEntry {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Обратный порядок: меньшая стоимость и лексикографически меньший
-        // список PathId имеют больший приоритет в BinaryHeap.
+        // Обратный порядок: меньшая стоимость имеет больший приоритет в BinaryHeap.
         other
             .cost
             .total_cmp(&self.cost)
-            .then_with(|| other.path_ids.cmp(&self.path_ids))
             .then_with(|| other.node.cmp(&self.node))
     }
 }
 
-impl PartialOrd for QueueState {
+impl PartialOrd for HeapEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -157,52 +154,115 @@ fn dijkstra(
     if source == target {
         return Some((0.0, Vec::new()));
     }
-    let mut heap: BinaryHeap<QueueState> = BinaryHeap::new();
-    heap.push(QueueState {
+    let mut dist = vec![f64::INFINITY; count];
+    dist[source] = 0.0;
+    let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::new();
+    heap.push(HeapEntry {
         cost: 0.0,
-        path_ids: Vec::new(),
         node: source,
-        edges: Vec::new(),
     });
-    let mut settled = vec![false; count];
-    while let Some(state) = heap.pop() {
-        if settled[state.node] {
+    while let Some(entry) = heap.pop() {
+        if entry.cost != dist[entry.node] {
             continue;
         }
-        settled[state.node] = true;
-        if state.node == target {
-            return Some((state.cost, state.edges));
-        }
-        for &edge_index in graph.outgoing_indices(state.node) {
+        for &edge_index in graph.outgoing_indices(entry.node) {
             if banned_edges.contains(&edge_index) {
+                continue;
+            }
+            let Some(next_node) = graph.edge_target(edge_index) else {
+                continue;
+            };
+            if banned_nodes.get(next_node).copied().unwrap_or(false) {
                 continue;
             }
             let Some(edge) = graph.edges.get(edge_index) else {
                 continue;
             };
-            let Some(next_node) = graph.location_index(&edge.to) else {
-                continue;
-            };
-            if settled[next_node] || banned_nodes.get(next_node).copied().unwrap_or(false) {
-                continue;
+            let next_cost = entry.cost + f64::from(edge.hours);
+            if next_cost.is_finite() && next_cost < dist[next_node] {
+                dist[next_node] = next_cost;
+                heap.push(HeapEntry {
+                    cost: next_cost,
+                    node: next_node,
+                });
             }
-            let next_cost = state.cost + f64::from(edge.hours);
-            if !next_cost.is_finite() {
-                continue;
-            }
-            let mut path_ids = state.path_ids.clone();
-            path_ids.push(edge.path_id.clone());
-            let mut edges = state.edges.clone();
-            edges.push(edge_index);
-            heap.push(QueueState {
-                cost: next_cost,
-                path_ids,
-                node: next_node,
-                edges,
-            });
         }
     }
-    None
+    let total = dist[target];
+    if !total.is_finite() {
+        return None;
+    }
+
+    // Обратная достижимость по «тугим» рёбрам кратчайших путей: dist[u] + w == dist[v].
+    let mut can_reach = vec![false; count];
+    can_reach[target] = true;
+    let mut stack = vec![target];
+    while let Some(node) = stack.pop() {
+        for &edge_index in graph.incoming_indices(node) {
+            if banned_edges.contains(&edge_index) {
+                continue;
+            }
+            let Some(previous_node) = graph.edge_source(edge_index) else {
+                continue;
+            };
+            if can_reach[previous_node] || banned_nodes.get(previous_node).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(edge) = graph.edges.get(edge_index) else {
+                continue;
+            };
+            let previous_cost = dist[previous_node];
+            if previous_cost.is_finite() && previous_cost + f64::from(edge.hours) == dist[node] {
+                can_reach[previous_node] = true;
+                stack.push(previous_node);
+            }
+        }
+    }
+    if !can_reach[source] {
+        return None;
+    }
+
+    // Жадное восстановление лексикографически наименьшей последовательности PathId.
+    let mut edges = Vec::new();
+    let mut current = source;
+    while current != target {
+        let mut chosen: Option<usize> = None;
+        for &edge_index in graph.outgoing_indices(current) {
+            if banned_edges.contains(&edge_index) {
+                continue;
+            }
+            let Some(next_node) = graph.edge_target(edge_index) else {
+                continue;
+            };
+            if banned_nodes.get(next_node).copied().unwrap_or(false) || !can_reach[next_node] {
+                continue;
+            }
+            let Some(edge) = graph.edges.get(edge_index) else {
+                continue;
+            };
+            if dist[current] + f64::from(edge.hours) != dist[next_node] {
+                continue;
+            }
+            let better = match chosen {
+                None => true,
+                Some(best_index) => graph
+                    .edges
+                    .get(best_index)
+                    .is_none_or(|best_edge| edge.path_id.as_str() < best_edge.path_id.as_str()),
+            };
+            if better {
+                chosen = Some(edge_index);
+            }
+        }
+        let edge_index = chosen?;
+        edges.push(edge_index);
+        current = graph.edge_target(edge_index)?;
+        if edges.len() > count {
+            return None;
+        }
+    }
+    Some((total, edges))
 }
 
 fn build_route(graph: &RouteGraph, from: &LocationId, to: &LocationId, edges: &[usize]) -> Route {
@@ -304,10 +364,7 @@ pub fn k_shortest_routes(
         let mut root_nodes: Vec<usize> = Vec::with_capacity(previous.len() + 1);
         root_nodes.push(source);
         for &edge_index in &previous {
-            let Some(edge) = graph.edges.get(edge_index) else {
-                break;
-            };
-            let Some(next_node) = graph.location_index(&edge.to) else {
+            let Some(next_node) = graph.edge_target(edge_index) else {
                 break;
             };
             root_nodes.push(next_node);

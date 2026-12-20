@@ -2,8 +2,9 @@
 //! и waypoint-маркеры.
 //!
 //! Приоритет сверху вниз: ручка ресайза выбранной локации → waypoint-маркеры
-//! выбранного пути → якоря → подписи путей → блоки и пути по `z_index`
-//! (при равенстве: пути, заметки, локации; внутри типа — обратный порядок массива).
+//! выбранного пути → якоря → подписи и блоки/пути в едином `z_index`-порядке.
+//! Подпись наследует `z_index` своего пути и находится над его линией; при равном
+//! `z_index`: пути, заметки, локации; внутри типа — обратный порядок массива.
 
 use crate::model::{
     AnchorId, Location, LocationId, Note, NoteId, Path, PathId, PathRouting, PathShape, Project,
@@ -130,6 +131,10 @@ pub fn hit_test_path(project: &Project, point: [f32; 2], tolerance: f32) -> Opti
 }
 
 /// Попадание в подпись пути по готовому списку размещённых подписей.
+///
+/// Без проекта доступен только порядок списка: при перекрытии побеждает более
+/// поздняя подпись. Для ранжирования по `z_index` пути используйте
+/// [`hit_test_path_labels_in_project`] или полный [`hit_test_with_labels`].
 pub fn hit_test_path_labels(labels: &[PathLabel], point: [f32; 2]) -> Option<PathId> {
     for label in labels.iter().rev() {
         if label.rect.contains(point) {
@@ -137,6 +142,36 @@ pub fn hit_test_path_labels(labels: &[PathLabel], point: [f32; 2]) -> Option<Pat
         }
     }
     None
+}
+
+/// Попадание в подпись пути с учётом `z_index` пути-владельца.
+///
+/// Перекрывающиеся подписи упорядочиваются по `z_index` пути, при равенстве —
+/// по обратному порядку массива путей (поздний путь выше). Подписи путей,
+/// отсутствующих в проекте, игнорируются.
+pub fn hit_test_path_labels_in_project(
+    project: &Project,
+    labels: &[PathLabel],
+    point: [f32; 2],
+) -> Option<PathId> {
+    let mut best: Option<((i32, usize, usize), PathId)> = None;
+    for (label_index, label) in labels.iter().enumerate() {
+        if !label.rect.contains(point) {
+            continue;
+        }
+        let Some(path_index) = project
+            .paths
+            .iter()
+            .position(|path| path.id == label.path_id)
+        else {
+            continue;
+        };
+        let rank = (project.paths[path_index].z_index, path_index, label_index);
+        if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+            best = Some((rank, label.path_id.clone()));
+        }
+    }
+    best.map(|(_, path_id)| path_id)
 }
 
 /// Попадание в ручку ресайза выбранной локации.
@@ -187,12 +222,31 @@ pub fn hit_test_waypoint(
 /// `selected_location` и `selected_path` задают контекст выделения: ручка ресайза
 /// проверяется только у выбранной локации, waypoint-маркеры — только у выбранного
 /// пути. Подписи путей размещаются по размерам по умолчанию ([`layout_path_labels`]);
-/// для измеренных размеров используйте [`hit_test_path_labels`] с готовым списком.
+/// для измеренных размеров используйте [`hit_test_with_labels`].
 pub fn hit_test(
     project: &Project,
     point: [f32; 2],
     selected_location: Option<&LocationId>,
     selected_path: Option<&PathId>,
+) -> Option<HitTarget> {
+    let labels = layout_path_labels(project);
+    hit_test_with_labels(project, point, selected_location, selected_path, &labels)
+}
+
+/// Полный hit-test полотна с готовым списком подписей (например, измеренных canvas).
+///
+/// Цепочка приоритетов та же, что у [`hit_test`]: ручка ресайза выбранной локации →
+/// waypoint-маркеры выбранного пути → якоря → подписи и блоки/пути в едином
+/// `z_index`-порядке. Подпись участвует в `z_index`-порядке своего пути (`z_index`
+/// и позиция пути в массиве): блок с большим `z_index` перекрывает подпись;
+/// перекрывающиеся подписи сортируются по `z_index` пути, при равенстве — обратный
+/// порядок массива путей. Подписи путей, отсутствующих в проекте, игнорируются.
+pub fn hit_test_with_labels(
+    project: &Project,
+    point: [f32; 2],
+    selected_location: Option<&LocationId>,
+    selected_path: Option<&PathId>,
+    labels: &[PathLabel],
 ) -> Option<HitTarget> {
     if let Some(location_id) = hit_test_resize_handle(project, selected_location, point) {
         return Some(HitTarget::ResizeHandle { location_id });
@@ -206,38 +260,86 @@ pub fn hit_test(
             location_id,
         });
     }
-    let labels = layout_path_labels(project);
-    if let Some(path_id) = hit_test_path_labels(&labels, point) {
-        return Some(HitTarget::PathLabel { path_id });
+    let mut best: Option<(HitRank, HitTarget)> = None;
+    for (label_index, label) in labels.iter().enumerate() {
+        if !label.rect.contains(point) {
+            continue;
+        }
+        let Some(path_index) = project
+            .paths
+            .iter()
+            .position(|path| path.id == label.path_id)
+        else {
+            continue;
+        };
+        let rank = (
+            project.paths[path_index].z_index,
+            2,
+            path_index,
+            1,
+            label_index,
+        );
+        consider_hit(
+            &mut best,
+            rank,
+            HitTarget::PathLabel {
+                path_id: label.path_id.clone(),
+            },
+        );
     }
     for block in blocks_top_first(project) {
         match block {
-            Block::Path(_, path) => {
+            Block::Path(index, path) => {
+                let rank = (path.z_index, 2, index, 0, 0);
                 if let Some(geometry) = path_geometry(project, path)
                     && geometry.distance_to_point(point) <= PATH_HIT_TOLERANCE
                 {
-                    return Some(HitTarget::Path {
-                        path_id: path.id.clone(),
-                    });
+                    consider_hit(
+                        &mut best,
+                        rank,
+                        HitTarget::Path {
+                            path_id: path.id.clone(),
+                        },
+                    );
                 }
             }
-            Block::Note(_, note) => {
+            Block::Note(index, note) => {
                 if note_rect(note).contains(point) {
-                    return Some(HitTarget::Note {
-                        note_id: note.id.clone(),
-                    });
+                    consider_hit(
+                        &mut best,
+                        (note.z_index, 1, index, 0, 0),
+                        HitTarget::Note {
+                            note_id: note.id.clone(),
+                        },
+                    );
                 }
             }
-            Block::Location(_, location) => {
+            Block::Location(index, location) => {
                 if location_card_rect(location).contains(point) {
-                    return Some(HitTarget::Location {
-                        location_id: location.id.clone(),
-                    });
+                    consider_hit(
+                        &mut best,
+                        (location.z_index, 0, index, 0, 0),
+                        HitTarget::Location {
+                            location_id: location.id.clone(),
+                        },
+                    );
                 }
             }
         }
     }
-    None
+    best.map(|(_, target)| target)
+}
+
+/// Ранг попадания для выбора верхнего объекта: `(z_index, тип, индекс, подтип, порядок)`.
+///
+/// Тип: 0 — локация, 1 — заметка, 2 — путь/подпись. Подтип: 1 — подпись, 0 — линия
+/// пути. Порядок — позиция подписи в переданном списке (поздняя выше).
+type HitRank = (i32, u8, usize, u8, usize);
+
+fn consider_hit(best: &mut Option<(HitRank, HitTarget)>, rank: HitRank, target: HitTarget) {
+    if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
+        *best = Some((rank, target));
+    }
 }
 
 enum Block<'a> {
