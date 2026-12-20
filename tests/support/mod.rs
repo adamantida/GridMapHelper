@@ -62,6 +62,7 @@ pub fn path(id: &str, from: &str, to: &str, travel_hours: f32) -> Path {
         kind: PathKind::Road,
         shape: PathShape::Curved,
         routing: PathRouting::Over,
+        bidirectional: false,
         bend: 0.0,
         waypoints: Vec::new(),
         description: String::new(),

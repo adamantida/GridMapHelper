@@ -92,6 +92,7 @@ fn make_path(id: &str, from: &str, to: &str, shape: PathShape, routing: PathRout
         kind: PathKind::Road,
         shape,
         routing,
+        bidirectional: false,
         bend: 0.0,
         waypoints: Vec::new(),
         description: String::new(),

@@ -109,6 +109,8 @@ pub struct RoadDto {
     #[serde(default)]
     pub routing: PathRouting,
     #[serde(default)]
+    pub bidirectional: bool,
+    #[serde(default)]
     pub bend: f32,
     #[serde(default)]
     pub waypoints: Vec<PathWaypoint>,
@@ -118,10 +120,15 @@ pub struct RoadDto {
 }
 
 impl RoadDto {
-    /// Часы в пути: `travelHours`, иначе из `duration`, иначе `DEFAULT_TRAVEL_HOURS`.
+    /// Часы в пути: из разбираемой подписи `duration`, иначе `travelHours`,
+    /// иначе `DEFAULT_TRAVEL_HOURS`.
+    ///
+    /// Подпись на стрелке — человекочитаемый источник времени; `travelHours`
+    /// остаётся резервом для нераспознанных legacy-подписей.
     pub fn resolved_travel_hours(&self) -> f32 {
-        self.travel_hours
-            .unwrap_or_else(|| parse_duration_hours(&self.duration).unwrap_or(DEFAULT_TRAVEL_HOURS))
+        parse_duration_hours(&self.duration)
+            .or(self.travel_hours)
+            .unwrap_or(DEFAULT_TRAVEL_HOURS)
     }
 }
 
@@ -224,6 +231,7 @@ impl ProjectFile {
                 kind: path.kind,
                 shape: path.shape,
                 routing: path.routing,
+                bidirectional: path.bidirectional,
                 bend: path.bend,
                 waypoints: path.waypoints.clone(),
                 description: path.description.clone(),
@@ -333,6 +341,7 @@ impl ProjectFile {
                 kind: road.kind,
                 shape: road.shape,
                 routing: road.routing,
+                bidirectional: road.bidirectional,
                 bend: road.bend,
                 waypoints: road.waypoints.clone(),
                 description: road.description.clone(),

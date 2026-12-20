@@ -17,12 +17,14 @@ pub struct RouteEdge {
     pub hours: f32,
 }
 
-/// Ориентированный мультиграф локаций.
+/// Мультиграф локаций (ориентированный; двунаправленные пути дают два ребра).
 ///
 /// Вершины — все локации проекта в порядке `project.locations`. Рёбра — пути в
 /// порядке `project.paths`: параллельные пути дают параллельные рёбра, петли
 /// (оба якоря на одной локации), пути с несуществующими якорями и рёбра с
-/// неконечным или неположительным `travel_hours` игнорируются.
+/// неконечным или неположительным `travel_hours` игнорируются. Для пути с
+/// `bidirectional` сразу после прямого ребра добавляется обратное с теми же
+/// `path_id` и часами.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteGraph {
     /// Идентификаторы локаций в порядке проекта.
@@ -78,6 +80,19 @@ impl RouteGraph {
             incoming[to_index].push(edge_index);
             edge_sources.push(from_index);
             edge_targets.push(to_index);
+            if path.bidirectional {
+                let reverse_index = edges.len();
+                edges.push(RouteEdge {
+                    path_id: path.id.clone(),
+                    from: project.locations[to_index].id.clone(),
+                    to: project.locations[from_index].id.clone(),
+                    hours: path.travel_hours,
+                });
+                adjacency[to_index].push(reverse_index);
+                incoming[from_index].push(reverse_index);
+                edge_sources.push(to_index);
+                edge_targets.push(from_index);
+            }
         }
         Self {
             locations,

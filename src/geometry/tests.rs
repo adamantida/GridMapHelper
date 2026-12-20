@@ -58,6 +58,7 @@ fn path(id: &str, from: &str, to: &str) -> Path {
         kind: PathKind::Road,
         shape: PathShape::Curved,
         routing: PathRouting::Over,
+        bidirectional: false,
         bend: 0.0,
         waypoints: Vec::new(),
         description: String::new(),
@@ -2761,4 +2762,51 @@ fn hit_test_with_labels_uses_the_same_priority_chain_as_hit_test() {
         }),
         "prepared label is hit above the path line and location card"
     );
+}
+
+#[test]
+fn reverse_arrow_sits_arrow_gap_from_start_and_points_to_start_for_all_shapes() {
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let geometry = build_path_geometry(
+            [0.0, 0.0],
+            [320.0, 0.0],
+            shape,
+            PathRouting::Over,
+            0.15,
+            &[],
+            &[],
+        );
+        let (tip, dir) = geometry
+            .reverse_arrow()
+            .unwrap_or_else(|| panic!("{shape:?} must have a reverse arrow"));
+        assert_close(dist(tip, [0.0, 0.0]), ARROW_GAP, 1e-3, "reverse tip gap");
+        assert_close(
+            dist(geometry.tip, [320.0, 0.0]),
+            ARROW_GAP,
+            1e-3,
+            "forward tip gap",
+        );
+        assert!(tip[0] > 0.0, "{shape:?}: reverse tip lies inside the path");
+        assert!(
+            dir[0] < -0.5,
+            "{shape:?}: reverse arrow points back to A, dir={dir:?}"
+        );
+        let core = geometry.reverse_arrow_core().expect("reverse core");
+        let casing = geometry.reverse_arrow_casing().expect("reverse casing");
+        assert_point_close(core[0], tip, 1e-4, "reverse core starts at tip");
+        assert_point_close(casing[0], tip, 1e-4, "reverse casing starts at tip");
+    }
+
+    // Very short path: the reverse arrow stays within half the path length.
+    let short = build_path_geometry(
+        [0.0, 0.0],
+        [12.0, 0.0],
+        PathShape::Curved,
+        PathRouting::Over,
+        0.0,
+        &[],
+        &[],
+    );
+    let (tip, _) = short.reverse_arrow().expect("short reverse arrow");
+    assert!(dist(tip, [0.0, 0.0]) <= short.length() * 0.5 + 1e-3);
 }

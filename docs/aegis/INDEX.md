@@ -29,3 +29,4 @@ Entries are workspace records, not authoritative runtime decisions.
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/evidence-bundle-draft-task13-final.json | 2026-12-20-rust-mvp-execution evidence task13-final |
 | 2026-12-20 | artifact | docs/aegis/work/2026-12-20-rust-mvp-execution/gate-input-pack.json | 2026-12-20-rust-mvp-execution gate input pack |
 | 2026-12-20 | work | docs/aegis/work/2026-12-20-rust-mvp-execution/proof-bundle.md | 2026-12-20-rust-mvp-execution proof bundle |
+| 2026-12-20 | plan | docs/aegis/plans/2026-12-20-gridmaphelper-design-bidi-time.md | GridMapHelper — визуальный дизайн, двунаправленные стрелки и единицы времени |

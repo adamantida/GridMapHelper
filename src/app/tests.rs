@@ -92,6 +92,7 @@ fn sample_project() -> Project {
             kind: PathKind::Road,
             shape: PathShape::Curved,
             routing: PathRouting::Over,
+            bidirectional: false,
             bend: DEFAULT_BEND,
             waypoints: Vec::new(),
             description: "Караванная дорога.".to_owned(),
@@ -302,6 +303,7 @@ fn max_anchors_and_paths_project() -> Project {
                 kind: PathKind::Road,
                 shape: PathShape::Curved,
                 routing: PathRouting::Over,
+                bidirectional: false,
                 bend: 0.0,
                 waypoints: Vec::new(),
                 description: String::new(),
@@ -1188,6 +1190,59 @@ fn path_setters_update_fields_and_reject_invalid_values() {
     assert_eq!(tab.selection, Selection::None);
     assert_eq!(tab.route_highlight, None);
     assert!(!delete_path(&mut tab, &id));
+}
+
+#[test]
+fn path_time_units_and_bidirectional_actions_keep_label_and_hours_in_sync() {
+    let mut tab = self::tab();
+    let id = path_id("way-1");
+    let undo_before = tab.history.undo_len();
+
+    assert!(set_path_time(&mut tab, &id, 30.0, TimeUnit::Minute));
+    let path = find_path(&tab, "way-1");
+    assert_eq!(path.duration, "30 минут");
+    assert!((path.travel_hours - 0.5).abs() < 1e-5, "30 мин = 0,5 ч");
+    assert!(!set_path_time(&mut tab, &id, 30.0, TimeUnit::Minute));
+
+    assert!(set_path_time(&mut tab, &id, 2.0, TimeUnit::Day));
+    let path = find_path(&tab, "way-1");
+    assert_eq!(path.duration, "2 дня");
+    assert!((path.travel_hours - 48.0).abs() < 1e-5);
+
+    assert!(set_path_duration(&mut tab, &id, "1 час"));
+    let path = find_path(&tab, "way-1");
+    assert_eq!(path.duration, "1 час");
+    assert!((path.travel_hours - 1.0).abs() < 1e-5);
+    assert!(
+        !set_path_duration(&mut tab, &id, "долго"),
+        "неразбираемая подпись не меняет часы"
+    );
+    assert_eq!(find_path(&tab, "way-1").duration, "1 час");
+    assert!((find_path(&tab, "way-1").travel_hours - 1.0).abs() < 1e-5);
+
+    assert!(set_path_travel_hours(&mut tab, &id, 12.5));
+    let path = find_path(&tab, "way-1");
+    assert_eq!(path.duration, "12,5 часа");
+    assert!((path.travel_hours - 12.5).abs() < 1e-5);
+
+    assert!(set_path_time(&mut tab, &id, 45.0, TimeUnit::Second));
+    let path = find_path(&tab, "way-1");
+    assert_eq!(path.duration, "45 секунд");
+    assert!((path.travel_hours - 45.0 / 3600.0).abs() < 1e-6);
+
+    assert!(set_path_bidirectional(&mut tab, &id, true));
+    assert!(find_path(&tab, "way-1").bidirectional);
+    assert!(!set_path_bidirectional(&mut tab, &id, true));
+    assert_eq!(tab.history.undo_len(), undo_before + 6);
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert!(!set_path_time(&mut tab, &id, bad, TimeUnit::Hour), "{bad}");
+    }
+    assert_eq!(find_path(&tab, "way-1").duration, "45 секунд");
+    assert!(!set_path_bidirectional(
+        &mut tab,
+        &path_id("way-missing"),
+        true
+    ));
 }
 
 #[test]
@@ -2875,17 +2930,15 @@ fn text_setters_clip_to_char_limits_and_keep_project_valid() {
         long_title.clone()
     ));
 
-    assert!(set_path_duration(
-        &mut tab,
-        &path_id("way-1"),
-        long_title.clone()
-    ));
-    assert_eq!(find_path(&tab, "way-1").duration, title);
-    assert!(!set_path_duration(
-        &mut tab,
-        &path_id("way-1"),
-        long_title.clone()
-    ));
+    assert!(
+        !set_path_duration(&mut tab, &path_id("way-1"), long_title.clone()),
+        "неразбираемая подпись времени не принимается"
+    );
+    assert_ne!(find_path(&tab, "way-1").duration, title);
+    assert!(set_path_duration(&mut tab, &path_id("way-1"), "1 час"));
+    assert_eq!(find_path(&tab, "way-1").duration, "1 час");
+    assert_eq!(find_path(&tab, "way-1").travel_hours, 1.0);
+    assert!(!set_path_duration(&mut tab, &path_id("way-1"), "1 час"));
 
     assert!(set_path_description(
         &mut tab,
@@ -2990,10 +3043,24 @@ fn inline_edit_clips_text_to_field_limit_and_updates_model() {
         &mut tab,
         InlineTarget::PathDuration(path_id("way-1"))
     ));
+    assert!(update_inline_edit(&mut tab, "1 час"));
+    assert_eq!(find_path(&tab, "way-1").duration, "1 час");
+    assert_eq!(find_path(&tab, "way-1").travel_hours, 1.0);
+    assert!(commit_inline_edit(&mut tab));
+    assert_eq!(tab.history.undo_len(), 3);
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::PathDuration(path_id("way-1"))
+    ));
     assert!(update_inline_edit(&mut tab, long_title.clone()));
     assert_eq!(find_path(&tab, "way-1").duration, title);
     assert_eq!(tab.inline_edit.as_ref().expect("active").text, title);
-    assert!(commit_inline_edit(&mut tab));
+    assert!(
+        !commit_inline_edit(&mut tab),
+        "неразбираемая подпись не коммитится"
+    );
+    assert_eq!(find_path(&tab, "way-1").duration, "1 час");
+    assert_eq!(find_path(&tab, "way-1").travel_hours, 1.0);
     assert_eq!(tab.history.undo_len(), 3);
 
     assert!(begin_inline_edit(

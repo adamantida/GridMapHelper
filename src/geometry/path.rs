@@ -225,6 +225,44 @@ impl PathGeometry {
         arrow_core(self.tip, self.dir)
     }
 
+    /// Единичная касательная в начале пути (направление от A вдоль линии).
+    pub fn start_tangent(&self) -> [f32; 2] {
+        let dir = segments_start_dir(self.start, &self.segments);
+        if dir == [0.0, 0.0] { self.dir } else { dir }
+    }
+
+    /// Кончик и направление обратного наконечника у начала пути.
+    ///
+    /// Кончик отстоит от A на `ARROW_GAP` вдоль линии (но не дальше половины
+    /// длины, чтобы короткие пути не перекрывались), а направление смотрит в A.
+    /// `None` для вырожденной геометрии.
+    pub fn reverse_arrow(&self) -> Option<([f32; 2], [f32; 2])> {
+        let start_dir = self.start_tangent();
+        if start_dir == [0.0, 0.0] {
+            return None;
+        }
+        let length = self.length();
+        if !length.is_finite() || length <= EPSILON {
+            return None;
+        }
+        let gap = ARROW_GAP.min(length * 0.5);
+        Some((
+            add(self.start, scale(start_dir, gap)),
+            scale(start_dir, -1.0),
+        ))
+    }
+
+    /// Точки подложки обратного наконечника у начала пути.
+    pub fn reverse_arrow_casing(&self) -> Option<[[f32; 2]; 4]> {
+        self.reverse_arrow()
+            .map(|(tip, dir)| arrow_casing(tip, dir))
+    }
+
+    /// Точки ядра обратного наконечника у начала пути.
+    pub fn reverse_arrow_core(&self) -> Option<[[f32; 2]; 4]> {
+        self.reverse_arrow().map(|(tip, dir)| arrow_core(tip, dir))
+    }
+
     fn arc_table(&self) -> (Vec<[f32; 2]>, Vec<f32>) {
         self.arc_table_with_tolerance(0.05)
     }
@@ -1009,6 +1047,35 @@ fn segments_end_dir(start: [f32; 2], segments: &[PathSegment]) -> [f32; 2] {
         }
     }
     dir
+}
+
+fn segments_start_dir(start: [f32; 2], segments: &[PathSegment]) -> [f32; 2] {
+    let mut current = start;
+    for segment in segments {
+        match *segment {
+            PathSegment::Line { to } => {
+                let line_dir = normalize_or_zero(sub(to, current));
+                if line_dir != [0.0, 0.0] {
+                    return line_dir;
+                }
+                current = to;
+            }
+            PathSegment::Cubic { c1, c2, to } => {
+                let mut cubic_dir = normalize_or_zero(sub(c1, current));
+                if cubic_dir == [0.0, 0.0] {
+                    cubic_dir = normalize_or_zero(sub(c2, current));
+                }
+                if cubic_dir == [0.0, 0.0] {
+                    cubic_dir = normalize_or_zero(sub(to, current));
+                }
+                if cubic_dir != [0.0, 0.0] {
+                    return cubic_dir;
+                }
+                current = to;
+            }
+        }
+    }
+    [0.0, 0.0]
 }
 
 fn segment_length(start: [f32; 2], segment: &PathSegment) -> f32 {

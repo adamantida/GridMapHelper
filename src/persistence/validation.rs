@@ -177,6 +177,9 @@ fn validate_road<'a>(
             to: road.to.to_string(),
         });
     }
+    if let Some(hours) = road.travel_hours {
+        check_positive("roads.travelHours", hours)?;
+    }
     check_positive("roads.travelHours", road.resolved_travel_hours())?;
     check_finite("roads.bend", road.bend)?;
     check_count("roads.waypoints", road.waypoints.len(), MAX_WAYPOINTS)?;

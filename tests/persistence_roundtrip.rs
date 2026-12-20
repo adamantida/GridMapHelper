@@ -123,6 +123,7 @@ fn full_project() -> (Project, AssetStore, Viewport) {
             kind: PathKind::Secret,
             shape: PathShape::Flex,
             routing: PathRouting::Around,
+            bidirectional: false,
             bend: -0.2,
             waypoints: vec![
                 PathWaypoint {

@@ -1882,6 +1882,28 @@ fn draw_path(
             Stroke::NONE,
         ));
     }
+    if path.bidirectional
+        && let (Some(reverse_casing), Some(reverse_core)) = (
+            geometry.reverse_arrow_casing(),
+            geometry.reverse_arrow_core(),
+        )
+    {
+        let reverse_casing: Vec<Pos2> = reverse_casing
+            .iter()
+            .map(|&point| view.pos(point))
+            .collect();
+        let reverse_core: Vec<Pos2> = reverse_core.iter().map(|&point| view.pos(point)).collect();
+        painter.add(Shape::convex_polygon(
+            reverse_casing,
+            casing_color,
+            Stroke::NONE,
+        ));
+        painter.add(Shape::convex_polygon(
+            reverse_core,
+            core_color,
+            Stroke::NONE,
+        ));
+    }
 
     if let Some(label) = label {
         draw_path_label(painter, view, path, label, visual);

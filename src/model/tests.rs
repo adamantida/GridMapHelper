@@ -165,6 +165,7 @@ fn sample_path() -> Path {
         kind: PathKind::Secret,
         shape: PathShape::Flex,
         routing: PathRouting::Around,
+        bidirectional: false,
         bend: -0.2,
         waypoints: vec![
             PathWaypoint {
@@ -353,7 +354,6 @@ fn parse_duration_hours_rejects_empty_garbage_and_non_positive() {
         "три дня",
         "3",
         "3 недели",
-        "5 минут",
         "3.5.1 дня",
         "1,2,3 часа",
         "+3 дня",
@@ -390,6 +390,66 @@ fn parse_duration_hours_rejects_empty_garbage_and_non_positive() {
             None,
             "non-positive or non-finite duration {input:?} must be rejected"
         );
+    }
+}
+
+#[test]
+fn time_units_format_and_parse_minutes_seconds_hours_and_days() {
+    use crate::model::{TimeUnit, parse_duration_to_unit};
+
+    assert_eq!(TimeUnit::Second.label(), "сек");
+    assert_eq!(TimeUnit::Minute.label(), "мин");
+    assert_eq!(TimeUnit::Hour.label(), "час");
+    assert_eq!(TimeUnit::Day.label(), "день");
+    assert_eq!(TimeUnit::Second.format_duration(1.0), "1 секунда");
+    assert_eq!(TimeUnit::Second.format_duration(2.0), "2 секунды");
+    assert_eq!(TimeUnit::Second.format_duration(5.0), "5 секунд");
+    assert_eq!(TimeUnit::Minute.format_duration(1.0), "1 минута");
+    assert_eq!(TimeUnit::Minute.format_duration(2.0), "2 минуты");
+    assert_eq!(TimeUnit::Minute.format_duration(5.0), "5 минут");
+    assert_eq!(TimeUnit::Hour.format_duration(1.0), "1 час");
+    assert_eq!(TimeUnit::Hour.format_duration(2.0), "2 часа");
+    assert_eq!(TimeUnit::Hour.format_duration(5.0), "5 часов");
+    assert_eq!(TimeUnit::Hour.format_duration(0.5), "0,5 часа");
+    assert_eq!(TimeUnit::Hour.format_duration(1.5), "1,5 часа");
+    assert_eq!(TimeUnit::Day.format_duration(1.0), "1 день");
+    assert_eq!(TimeUnit::Day.format_duration(2.0), "2 дня");
+    assert_eq!(TimeUnit::Day.format_duration(5.0), "5 дней");
+
+    assert_eq!(
+        parse_duration_to_unit("30 сек"),
+        Some((30.0, TimeUnit::Second))
+    );
+    assert_eq!(
+        parse_duration_to_unit("45 секунд"),
+        Some((45.0, TimeUnit::Second))
+    );
+    assert_eq!(
+        parse_duration_to_unit("15 мин"),
+        Some((15.0, TimeUnit::Minute))
+    );
+    assert_eq!(
+        parse_duration_to_unit("2,5 минуты"),
+        Some((2.5, TimeUnit::Minute))
+    );
+    assert_eq!(parse_duration_to_unit("1 ч"), Some((1.0, TimeUnit::Hour)));
+    assert_eq!(parse_duration_to_unit("3 дня"), Some((3.0, TimeUnit::Day)));
+    assert_eq!(
+        parse_duration_to_unit("1 ночь"),
+        Some((8.0, TimeUnit::Hour))
+    );
+    assert_eq!(
+        parse_duration_to_unit("5 минут"),
+        Some((5.0, TimeUnit::Minute))
+    );
+    assert!((parse_duration_hours("30 мин").unwrap() - 0.5).abs() < 1e-6);
+    assert!((parse_duration_hours("45 сек").unwrap() - 45.0 / 3600.0).abs() < 1e-6);
+    assert!((parse_duration_hours("2 дня").unwrap() - 48.0).abs() < 1e-6);
+    for unit in TimeUnit::ALL {
+        let text = unit.format_duration(2.0);
+        let parsed = parse_duration_to_unit(&text).expect("formatted duration must parse");
+        assert_eq!(parsed.1, unit);
+        assert!((parsed.0 - 2.0).abs() < 1e-6, "{text}");
     }
 }
 

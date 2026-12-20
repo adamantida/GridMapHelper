@@ -128,6 +128,7 @@ fn demo_project() -> Project {
         kind,
         shape,
         routing,
+        bidirectional: false,
         bend,
         waypoints: Vec::new(),
         description: String::new(),
@@ -1624,11 +1625,19 @@ fn context_menu_path_choices_reflect_shape_routing_and_waypoints() {
     assert_eq!(model.name, "Соляной тракт · 2 дня");
     assert_eq!(
         menu_sections(&model),
-        vec!["Форма линии", "Прохождение", "Слой"]
+        vec!["Форма линии", "Прохождение", "Направление", "Слой"]
     );
     assert_eq!(
         menu_choice_labels(&model),
-        vec!["Изгибистая", "Гибкая", "Угловая", "По картинке", "В обход"]
+        vec![
+            "Изгибистая",
+            "Гибкая",
+            "Угловая",
+            "По картинке",
+            "В обход",
+            "В одну сторону",
+            "В обе стороны",
+        ]
     );
     assert_eq!(
         menu_labels(&model),
@@ -1639,6 +1648,8 @@ fn context_menu_path_choices_reflect_shape_routing_and_waypoints() {
             "Угловая",
             "По картинке",
             "В обход",
+            "В одну сторону",
+            "В обе стороны",
             "Развернуть направление",
             "Наверх",
             "Выше",
@@ -1674,6 +1685,23 @@ fn context_menu_path_choices_reflect_shape_routing_and_waypoints() {
         assert_eq!(
             choice.command,
             Some(ContextCommand::SetPathRouting(curved.clone(), routing)),
+            "{label}"
+        );
+    }
+    for (label, bidirectional, active) in [
+        ("В одну сторону", false, true),
+        ("В обе стороны", true, false),
+    ] {
+        let choice = menu_item(&model, label);
+        assert_eq!(choice.kind, ContextMenuItemKind::Choice, "{label}");
+        assert_eq!(choice.active, active, "{label}");
+        assert!(choice.enabled, "{label}");
+        assert_eq!(
+            choice.command,
+            Some(ContextCommand::SetPathBidirectional(
+                curved.clone(),
+                bidirectional
+            )),
             "{label}"
         );
     }
@@ -2542,10 +2570,10 @@ fn context_menu_keyboard_skips_disabled_items_and_handles_empty_menus() {
         &ContextTarget::Path(flex.clone()),
         &Selection::None,
     );
-    let expected = vec![0usize, 2, 3, 4, 6, 7, 9, 10, 14, 15, 16, 17, 19];
+    let expected = vec![0usize, 2, 3, 4, 6, 7, 9, 10, 12, 13, 17, 18, 19, 20, 22];
     assert_eq!(model.actionable_indices(), expected);
     let disabled = menu_index(&model, "Сбросить изгиб");
-    assert_eq!(disabled, 11);
+    assert_eq!(disabled, 14);
     assert!(!model.items[disabled].enabled);
     assert!(
         model.items[disabled].command.is_some(),
@@ -2577,7 +2605,7 @@ fn context_menu_keyboard_skips_disabled_items_and_handles_empty_menus() {
     );
 
     // The disabled reset between "Добавить изгиб" and the layer commands is skipped.
-    state.highlighted = Some(10);
+    state.highlighted = Some(13);
     assert_eq!(
         state.highlighted_command(),
         Some(&ContextCommand::AddWaypoint(flex.clone()))
@@ -2586,12 +2614,12 @@ fn context_menu_keyboard_skips_disabled_items_and_handles_empty_menus() {
         menu_key_action(&mut state, Key::ArrowDown),
         MenuKeyAction::MoveHighlight
     );
-    assert_eq!(state.highlighted, Some(14));
+    assert_eq!(state.highlighted, Some(17));
     assert_eq!(
         menu_key_action(&mut state, Key::ArrowUp),
         MenuKeyAction::MoveHighlight
     );
-    assert_eq!(state.highlighted, Some(10));
+    assert_eq!(state.highlighted, Some(13));
 
     // Enter/Space on a non-actionable index are ignored.
     state.highlighted = Some(disabled);
@@ -2763,7 +2791,7 @@ fn context_menu_geometry_helpers_measure_and_clamp() {
         &ContextTarget::Path(PathId::from("way-flex")),
         &Selection::None,
     );
-    assert_eq!(context_menu_height(&flex_model.items), 582.0);
+    assert_eq!(context_menu_height(&flex_model.items), 665.0);
 
     let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
     let size = vec2(CONTEXT_MENU_WIDTH, 300.0);
@@ -5339,9 +5367,66 @@ fn show_tool_rail_headless_renders_and_handles_clicks() {
 
 use crate::canvas::inline_edit::{
     INLINE_BORDER, INLINE_PADDING, InlineEditOutcome, InlineKeyAction, apply_inline_key,
-    inline_editor_id, inline_editor_inset, inline_key_action, inline_target_at_world,
-    inline_target_at_world_measured, inline_text_origin, inline_text_rect, show_inline_editor,
+    compact_title_content_width, inline_editor_id, inline_editor_inset, inline_key_action,
+    inline_target_at_world, inline_target_at_world_measured, inline_text_origin, inline_text_rect,
+    show_inline_editor,
 };
+
+#[test]
+fn compact_inline_title_width_fits_text_without_spanning_whole_plaque() {
+    let ctx = headless_ctx();
+    let project = demo_project();
+    let viewport = input_viewport();
+    let camera = Camera::default();
+    let title_target = InlineTarget::LocationTitle(LocationId::from("loc-a"));
+    let max_rect = inline_text_rect(&ctx, &project, camera, viewport, &title_target)
+        .expect("loc-a title rect");
+    let inset = inline_editor_inset(camera.zoom);
+    let max_content = max_rect.width() - 2.0 * inset;
+    let compact = compact_title_content_width(
+        &ctx,
+        &title_target,
+        "Старый перевал",
+        max_content,
+        camera.zoom,
+    )
+    .expect("compact location width");
+    let measured = text::measure_text(
+        &ctx,
+        "Старый перевал",
+        TextRole::LocationTitle.style(),
+        camera.zoom,
+        TextWrap::none(),
+    )
+    .x;
+    assert!(
+        compact >= measured + 9.9,
+        "compact={compact}, measured={measured}"
+    );
+    assert!(
+        compact < max_content - 20.0,
+        "short title must not stretch across the whole plaque: {compact} vs {max_content}"
+    );
+    let long = "я".repeat(400);
+    let bounded = compact_title_content_width(&ctx, &title_target, &long, max_content, camera.zoom)
+        .expect("bounded width");
+    assert!((bounded - max_content).abs() < 1e-4);
+    let note_target = InlineTarget::NoteTitle(NoteId::from("note-2"));
+    let note_compact =
+        compact_title_content_width(&ctx, &note_target, "Заметка-2", 208.0, camera.zoom)
+            .expect("compact note width");
+    assert!(note_compact < 208.0);
+    assert!(
+        compact_title_content_width(
+            &ctx,
+            &InlineTarget::PathName(PathId::from("way-around")),
+            "Соляной тракт",
+            200.0,
+            camera.zoom
+        )
+        .is_none()
+    );
+}
 
 fn inline_field(tab: &AtlasTab, target: &InlineTarget) -> String {
     let value = match target {
@@ -7021,6 +7106,7 @@ fn qa12_shifted_label_project() -> Project {
             kind: PathKind::Road,
             shape: PathShape::Curved,
             routing: PathRouting::Over,
+            bidirectional: false,
             bend: 0.0,
             waypoints: Vec::new(),
             description: String::new(),
@@ -7143,6 +7229,7 @@ fn qa03_long_cyrillic_label_project() -> Project {
             kind: PathKind::Road,
             shape: PathShape::Curved,
             routing: PathRouting::Over,
+            bidirectional: false,
             bend: 0.0,
             waypoints: Vec::new(),
             description: String::new(),

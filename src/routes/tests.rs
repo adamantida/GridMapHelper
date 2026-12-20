@@ -50,6 +50,7 @@ fn path(id: &str, from: &str, to: &str, hours: f32) -> Path {
         kind: PathKind::Road,
         shape: PathShape::Curved,
         routing: PathRouting::Over,
+        bidirectional: false,
         bend: 0.0,
         waypoints: Vec::new(),
         description: String::new(),
@@ -117,6 +118,57 @@ fn demo_project() -> Project {
             ),
         ],
     )
+}
+
+#[test]
+fn bidirectional_path_adds_reverse_edge_routes_and_matrix_both_ways() {
+    let mut bidi = path("way-bidi", "pin-a", "pin-b", 12.0);
+    bidi.bidirectional = true;
+    let project = project(
+        "Двунаправленная стрелка",
+        vec![
+            location("loc-a", vec![anchor("pin-a", 0.5, 0.5)]),
+            location("loc-b", vec![anchor("pin-b", 0.5, 0.5)]),
+            location("loc-c", vec![anchor("pin-c", 0.5, 0.5)]),
+        ],
+        vec![bidi, path("way-bc", "pin-b", "pin-c", 3.0)],
+    );
+    let graph = RouteGraph::from_project(&project);
+    assert_eq!(graph.edges.len(), 3, "direct + reverse + one-way edge");
+    let reverse = graph
+        .outgoing_edges(&loc("loc-b"))
+        .into_iter()
+        .find(|edge| edge.to == loc("loc-a"))
+        .expect("reverse edge from bidирекционный path");
+    assert_eq!(reverse.path_id, way("way-bidi"));
+    assert_close(reverse.hours, 12.0, EPS, "reverse edge hours");
+
+    let forward = shortest_route(&graph, &loc("loc-a"), &loc("loc-b")).expect("A -> B");
+    let backward = shortest_route(&graph, &loc("loc-b"), &loc("loc-a")).expect("B -> A");
+    assert_close(forward.total_hours, 12.0, EPS, "forward route");
+    assert_close(backward.total_hours, 12.0, EPS, "backward route");
+    assert_eq!(backward.path_ids(), vec![way("way-bidi")]);
+    let via_c = shortest_route(&graph, &loc("loc-b"), &loc("loc-c")).expect("B -> C");
+    assert_close(via_c.total_hours, 3.0, EPS, "one-way edge unchanged");
+
+    let matrix = CostMatrix::from_project(&project);
+    assert_close(
+        matrix
+            .cost(&loc("loc-a"), &loc("loc-b"))
+            .expect("A->B cost"),
+        12.0,
+        EPS,
+        "A -> B matrix",
+    );
+    assert_close(
+        matrix
+            .cost(&loc("loc-b"), &loc("loc-a"))
+            .expect("B->A cost"),
+        12.0,
+        EPS,
+        "B -> A matrix",
+    );
+    assert!(matrix.cost(&loc("loc-c"), &loc("loc-b")).is_none());
 }
 
 #[test]

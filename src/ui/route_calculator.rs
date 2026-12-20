@@ -298,7 +298,10 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
         });
         ui.vertical(|ui| {
             ui.add_space(18.0);
-            if small_button(ui, "⇄", swap_w, BUTTON_HEIGHT).clicked() {
+            if small_button(ui, "↔", swap_w, BUTTON_HEIGHT)
+                .on_hover_text("Поменять местами")
+                .clicked()
+            {
                 std::mem::swap(&mut new_from, &mut new_to);
             }
         });
@@ -582,7 +585,7 @@ fn route_card(
             name_color,
         );
         let route_line = format!(
-            "{} → {}",
+            "{} — {}",
             location_display_title(project, &leg.from_location),
             location_display_title(project, &leg.to_location)
         );
@@ -810,7 +813,7 @@ fn small_button(ui: &mut Ui, label: &str, width: f32, height: f32) -> Response {
         Stroke::new(1.0, stroke),
         StrokeKind::Inside,
     );
-    let font = FontId::new(13.0, FontRole::SansBold.family());
+    let font = FontId::new(13.0, FontRole::MonoBold.family());
     let color = if hovered { p.text } else { p.text_2 };
     let galley = painter.layout_no_wrap(label.to_owned(), font, color);
     painter.galley(rect.center() - galley.size() * 0.5, galley, color);

@@ -803,43 +803,43 @@ pub const fn status_colors(kind: StatusKind) -> StatusColors {
 // ----------------------------------------------------------------------
 
 /// Ширина инспектора на широком окне (px).
-pub const INSPECTOR_WIDTH: f32 = 316.0;
+pub const INSPECTOR_WIDTH: f32 = 400.0;
 /// Ширина инспектора на узком окне (px).
-pub const INSPECTOR_WIDTH_NARROW: f32 = 294.0;
+pub const INSPECTOR_WIDTH_NARROW: f32 = 360.0;
 /// Порог узкого окна, на котором инспектор сужается до 294 px.
-pub const INSPECTOR_NARROW_BREAKPOINT: f32 = 1240.0;
+pub const INSPECTOR_NARROW_BREAKPOINT: f32 = 1320.0;
 /// Боковые отступы содержимого инспектора (px).
-pub const INSPECTOR_SIDE_PADDING: f32 = 14.0;
+pub const INSPECTOR_SIDE_PADDING: f32 = 18.0;
 /// Боковые отступы инспектора на узком окне (px).
-pub const INSPECTOR_SIDE_PADDING_NARROW: f32 = 12.0;
+pub const INSPECTOR_SIDE_PADDING_NARROW: f32 = 16.0;
 /// Верхний отступ содержимого инспектора (px).
-pub const INSPECTOR_TOP_PADDING: f32 = 16.0;
+pub const INSPECTOR_TOP_PADDING: f32 = 18.0;
 /// Нижний отступ содержимого инспектора (px).
-pub const INSPECTOR_BOTTOM_PADDING: f32 = 22.0;
+pub const INSPECTOR_BOTTOM_PADDING: f32 = 24.0;
 /// Вертикальный интервал между секциями инспектора (px).
-pub const SECTION_GAP: f32 = 12.0;
+pub const SECTION_GAP: f32 = 14.0;
 /// Внутренний верхний отступ секции до разделителя (px).
-pub const SECTION_PADDING_TOP: f32 = 11.0;
+pub const SECTION_PADDING_TOP: f32 = 12.0;
 /// Отступ от заголовка секции до содержимого (px).
-pub const SECTION_HEAD_GAP: f32 = 8.0;
+pub const SECTION_HEAD_GAP: f32 = 9.0;
 /// Высота поля ввода/кнопки в инспекторе (px).
-pub const FIELD_HEIGHT: f32 = 32.0;
+pub const FIELD_HEIGHT: f32 = 34.0;
 /// Высота кнопки в инспекторе (px).
-pub const BUTTON_HEIGHT: f32 = 32.0;
+pub const BUTTON_HEIGHT: f32 = 34.0;
 /// Высота плотной строки списка (px).
-pub const DENSE_ROW_HEIGHT: f32 = 32.0;
+pub const DENSE_ROW_HEIGHT: f32 = 34.0;
 /// Минимальная высота плотной строки списка (px).
-pub const DENSE_ROW_MIN_HEIGHT: f32 = 32.0;
+pub const DENSE_ROW_MIN_HEIGHT: f32 = 34.0;
 /// Максимальная высота плотной строки списка (px).
-pub const DENSE_ROW_MAX_HEIGHT: f32 = 34.0;
+pub const DENSE_ROW_MAX_HEIGHT: f32 = 36.0;
 /// Кегль заголовка инспектора (px).
-pub const HEADING_SIZE: f32 = 21.0;
+pub const HEADING_SIZE: f32 = 22.0;
 /// Минимальный кегль основного текста инспектора (px).
-pub const BODY_SIZE_MIN: f32 = 11.0;
+pub const BODY_SIZE_MIN: f32 = 11.5;
 /// Максимальный кегль основного текста инспектора (px).
-pub const BODY_SIZE_MAX: f32 = 12.0;
+pub const BODY_SIZE_MAX: f32 = 12.5;
 /// Высота ledger-строки статистики (px).
-pub const LEDGER_HEIGHT: f32 = 32.0;
+pub const LEDGER_HEIGHT: f32 = 34.0;
 
 /// Набор токенов плотности инспектора для текущей ширины окна.
 #[derive(Debug, Clone, Copy, PartialEq)]

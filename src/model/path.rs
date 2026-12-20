@@ -51,6 +51,10 @@ pub struct Path {
     pub shape: PathShape,
     #[serde(default)]
     pub routing: PathRouting,
+    /// Двунаправленная стрелка: наконечники на обоих концах, путь доступен
+    /// в калькуляторе маршрутов и матрице в обе стороны.
+    #[serde(default)]
+    pub bidirectional: bool,
     #[serde(default)]
     pub bend: f32,
     #[serde(default)]
@@ -66,6 +70,96 @@ pub struct Path {
 pub struct PathWaypoint {
     pub along: f32,
     pub across: f32,
+}
+
+/// Единица времени в пути, выбираемая в инспекторе.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimeUnit {
+    /// Секунды.
+    Second,
+    /// Минуты.
+    Minute,
+    /// Часы.
+    Hour,
+    /// Дни (24 часа).
+    Day,
+}
+
+impl TimeUnit {
+    /// Все единицы в порядке выбора.
+    pub const ALL: [Self; 4] = [Self::Second, Self::Minute, Self::Hour, Self::Day];
+
+    /// Короткая подпись для выпадающего списка.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Second => "сек",
+            Self::Minute => "мин",
+            Self::Hour => "час",
+            Self::Day => "день",
+        }
+    }
+
+    /// Сколько часов в одной единице.
+    #[must_use]
+    pub const fn hours_per_unit(self) -> f32 {
+        match self {
+            Self::Second => 1.0 / 3600.0,
+            Self::Minute => 1.0 / 60.0,
+            Self::Hour => 1.0,
+            Self::Day => 24.0,
+        }
+    }
+
+    /// Русские формы существительного: `(1, 2, 5)`.
+    #[must_use]
+    pub const fn plural_forms(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Second => ("секунда", "секунды", "секунд"),
+            Self::Minute => ("минута", "минуты", "минут"),
+            Self::Hour => ("час", "часа", "часов"),
+            Self::Day => ("день", "дня", "дней"),
+        }
+    }
+
+    /// Подпись времени в пути для числа `value` в этой единице.
+    ///
+    /// Целые числа согласуются с числом (1 час, 2 часа, 5 часов); дробные
+    /// используют форму для 2–4 (1,5 часа, 0,5 дня).
+    #[must_use]
+    pub fn format_duration(self, value: f32) -> String {
+        let quantity = format_quantity(value);
+        let (one, few, many) = self.plural_forms();
+        let form = if value.is_finite() && (value - value.round()).abs() > 1.0e-6 {
+            few
+        } else {
+            let rounded = value.abs().round() as i64;
+            let mod100 = rounded % 100;
+            let mod10 = rounded % 10;
+            if (11..=14).contains(&mod100) {
+                many
+            } else if mod10 == 1 {
+                one
+            } else if (2..=4).contains(&mod10) {
+                few
+            } else {
+                many
+            }
+        };
+        format!("{quantity} {form}")
+    }
+}
+
+fn format_quantity(value: f32) -> String {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if (rounded - rounded.round()).abs() < 1.0e-6 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let text = format!("{rounded:.3}");
+        text.trim_end_matches('0')
+            .trim_end_matches('.')
+            .replace('.', ",")
+    }
 }
 
 impl PathWaypoint {
@@ -103,7 +197,8 @@ impl PathWaypoint {
     }
 }
 
-/// Разбирает подпись времени в пути (`«3 дня»`, `«4 часа»`, `«1 ночь»`) в часы.
+/// Разбирает подпись времени в пути (`«3 дня»`, `«4 часа»`, `«1 ночь»`,
+/// `«30 мин»`, `«45 сек»`) в часы.
 ///
 /// Число должно быть положительным целым или десятичным (разделитель `.` или `,`);
 /// регистр единицы не важен, пробелы по краям и между числом и единицей допускаются.
@@ -111,6 +206,20 @@ impl PathWaypoint {
 /// неположительного/неконечного числа или неконечного результата.
 /// Значение по умолчанию не подставляет.
 pub fn parse_duration_hours(duration: &str) -> Option<f32> {
+    let (amount, unit) = parse_duration_to_unit(duration)?;
+    let hours = amount * unit.hours_per_unit();
+    (hours.is_finite() && hours > 0.0).then_some(hours)
+}
+
+/// Разбирает подпись времени в пути в пару `(значение, единица)`.
+///
+/// Поддерживаются секунды (`сек`, `секунда`, `секунды`, `секунд`), минуты
+/// (`мин`, `минута`, `минуты`, `минут`), часы (`ч`, `час`, `часа`, `часов`),
+/// дни (`д`, `день`, `дня`, `дней`) и устаревшая «ночь» (= 8 часов).
+/// Возвращает `None` для пустой строки, мусора, отсутствия единицы,
+/// неположительного/неконечного числа или неконечного результата.
+#[must_use]
+pub fn parse_duration_to_unit(duration: &str) -> Option<(f32, TimeUnit)> {
     let trimmed = duration.trim();
     if trimmed.is_empty() {
         return None;
@@ -123,15 +232,19 @@ pub fn parse_duration_hours(duration: &str) -> Option<f32> {
     let amount = parse_positive_decimal(&trimmed[..number_end])?;
 
     let unit = trimmed[number_end..].trim_start().to_lowercase();
-    let hours_per_unit = match unit.as_str() {
-        "день" | "дня" | "дней" => 24.0,
-        "ночь" | "ночи" | "ночей" => 8.0,
-        "час" | "часа" | "часов" => 1.0,
+    let (value, time_unit) = match unit.as_str() {
+        "сек" | "секунда" | "секунды" | "секунд" => {
+            (amount, TimeUnit::Second)
+        }
+        "мин" | "минута" | "минуты" | "минут" => (amount, TimeUnit::Minute),
+        "ч" | "час" | "часа" | "часов" => (amount, TimeUnit::Hour),
+        "д" | "день" | "дня" | "дней" => (amount, TimeUnit::Day),
+        "ночь" | "ночи" | "ночей" => (amount * 8.0, TimeUnit::Hour),
         _ => return None,
     };
-
-    let hours = amount * hours_per_unit;
-    (hours.is_finite() && hours > 0.0).then_some(hours)
+    let hours = value * time_unit.hours_per_unit();
+    (value.is_finite() && value > 0.0 && hours.is_finite() && hours > 0.0)
+        .then_some((value, time_unit))
 }
 
 fn parse_positive_decimal(token: &str) -> Option<f32> {

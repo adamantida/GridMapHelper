@@ -31,15 +31,15 @@ use crate::app::{
     remove_from_group, remove_last_waypoint, rename_group, reset_waypoints, resize_location,
     set_anchor_name, set_group_color, set_location_description, set_location_position,
     set_location_title, set_note_text, set_note_title, set_note_tone, set_path_bend,
-    set_path_description, set_path_duration, set_path_kind, set_path_name, set_path_routing,
-    set_path_shape, set_path_travel_hours, swap_path_direction, ungroup,
+    set_path_bidirectional, set_path_description, set_path_kind, set_path_name, set_path_routing,
+    set_path_shape, set_path_time, swap_path_direction, ungroup,
 };
 use crate::assets::DecodedImage;
 use crate::geometry::{MAX_BEND, MIN_BEND, anchor_world_pos_by_id};
 use crate::model::{
     Anchor, AnchorId, AssetId, GroupColor, GroupId, Location, LocationId, MAX_GROUP_NAME_CHARS,
     MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS, NoteId, NoteTone, Path, PathId, PathKind,
-    PathRouting, PathShape, Project,
+    PathRouting, PathShape, Project, TimeUnit, parse_duration_to_unit,
 };
 use crate::theme::{
     BUTTON_HEIGHT, DENSE_ROW_HEIGHT, FIELD_HEIGHT, FontRole, GROUP_COLORS, InspectorDensity,
@@ -129,6 +129,7 @@ impl InspectorState {
             state.draft = None;
             state.error = None;
             state.bend_draft = None;
+            state.time_unit = None;
             state.commit_requested = false;
         }
     }
@@ -149,6 +150,7 @@ struct TabUiState {
     draft: Option<FieldDraft>,
     error: Option<(FieldKey, &'static str)>,
     bend_draft: Option<(PathId, f32)>,
+    time_unit: Option<(PathId, TimeUnit)>,
     action_error: Option<&'static str>,
     last_selection: Option<Selection>,
     thumbnails: HashMap<AssetId, egui::TextureHandle>,
@@ -163,6 +165,7 @@ impl std::fmt::Debug for TabUiState {
             .field("draft", &self.draft)
             .field("error", &self.error)
             .field("bend_draft", &self.bend_draft)
+            .field("time_unit", &self.time_unit)
             .field("action_error", &self.action_error)
             .field("last_selection", &self.last_selection)
             .field("thumbnails", &self.thumbnails.len())
@@ -187,9 +190,8 @@ enum FieldKey {
     LocationWidth(LocationId),
     AnchorName(AnchorId),
     PathName(PathId),
-    PathDuration(PathId),
+    PathTime(PathId),
     PathDescription(PathId),
-    PathTravelHours(PathId),
     NoteTitle(NoteId),
     NoteText(NoteId),
     GroupName(GroupId),
@@ -218,6 +220,7 @@ pub fn show_inspector(
             previous_state.draft = None;
             previous_state.error = None;
             previous_state.bend_draft = None;
+            previous_state.time_unit = None;
         }
         state.active_tab = Some(tab.tab_id);
     }
@@ -274,6 +277,7 @@ fn sync_selection(tab: &mut AtlasTab, state: &mut TabUiState) {
     state.last_selection = Some(tab.selection.clone());
     state.action_error = None;
     state.bend_draft = None;
+    state.time_unit = None;
     state.error = None;
     state.commit_requested = false;
     let _ = commit_draft(tab, state);
@@ -367,11 +371,11 @@ fn render_overview(
         let to = anchor_owner(project, &path.to);
         let route = match (from, to) {
             (Some((from_loc, _)), Some((to_loc, _))) => format!(
-                "{} → {}",
+                "{} — {}",
                 display_title(&from_loc.title),
                 display_title(&to_loc.title)
             ),
-            _ => "? → ?".to_owned(),
+            _ => "? — ?".to_owned(),
         };
         path_rows.push((path.id.clone(), path_label(path), route, path.kind));
     }
@@ -420,7 +424,7 @@ fn render_overview(
                 let mut clicked = None;
                 ScrollArea::vertical()
                     .id_salt("gridmap_inspector_paths")
-                    .max_height(240.0)
+                    .max_height(260.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -477,7 +481,7 @@ fn render_overview(
                 let mut clicked = None;
                 ScrollArea::vertical()
                     .id_salt("gridmap_inspector_locations")
-                    .max_height(260.0)
+                    .max_height(280.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -1021,9 +1025,9 @@ fn render_anchor(
                                 .map(|(loc, _)| display_title(&loc.title))
                                 .unwrap_or_else(|| "?".to_owned());
                             let sub = if from_here {
-                                format!("отсюда → {other_loc}")
+                                format!("отсюда — {other_loc}")
                             } else {
-                                format!("→ сюда {other_loc}")
+                                format!("сюда — {other_loc}")
                             };
                             let row = entity_row(
                                 ui,
@@ -1093,7 +1097,7 @@ fn render_path(
     };
     let eyebrow = format!("Путь · {}", kind_label(path.kind));
     let sub = format!(
-        "{} → {}",
+        "{} — {}",
         display_title(&from_loc.title),
         display_title(&to_loc.title)
     );
@@ -1119,18 +1123,9 @@ fn render_path(
             ui.add_space(8.0);
             field_label(ui, "Время в пути");
             ui.add_space(4.0);
-            let duration_key = FieldKey::PathDuration(id.clone());
-            text_field(
-                ui,
-                tab,
-                state,
-                duration_key.clone(),
-                path.duration.clone(),
-                FieldKind::Single {
-                    hint: "Например, 3 дня",
-                },
-            );
-            field_error(ui, state, &duration_key);
+            let time_key = FieldKey::PathTime(id.clone());
+            path_time_editor(ui, tab, state, id, &path);
+            field_error(ui, state, &time_key);
             ui.add_space(8.0);
             field_label(ui, "Описание пути");
             ui.add_space(4.0);
@@ -1150,7 +1145,7 @@ fn render_path(
             ui.add_space(6.0);
             field_note(
                 ui,
-                "Название и время видны на стрелке. Их можно править прямо на ней или в этих полях.",
+                "Название и время видны на стрелке. Время вводится числом с единицей: подпись и часы для расчёта обновляются автоматически.",
             );
         });
     }
@@ -1212,6 +1207,39 @@ fn render_path(
                     "Ползунок доступен для изгибистой линии с прохождением «По картинке».",
                 );
             }
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "path.direction",
+        "Направление стрелки",
+        None,
+    ) {
+        ui.push_id("path.direction", |ui| {
+            let items = [
+                SegItem {
+                    label: "В одну сторону",
+                    color: None,
+                    diamond: false,
+                },
+                SegItem {
+                    label: "В обе стороны",
+                    color: None,
+                    diamond: false,
+                },
+            ];
+            let selected = usize::from(path.bidirectional);
+            if let Some(index) = segmented(ui, &items, selected) {
+                set_path_bidirectional(tab, id, index == 1);
+            }
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Двунаправленная стрелка рисует наконечники с обоих концов; путь учитывается в калькуляторе маршрутов и матрице в обе стороны.",
+            );
         });
     }
 
@@ -1385,28 +1413,6 @@ fn render_path(
         });
     }
 
-    if section_header(ui, state, density, "path.hours", "Часов для расчёта", None) {
-        ui.push_id("path.hours", |ui| {
-            let key = FieldKey::PathTravelHours(id.clone());
-            text_field(
-                ui,
-                tab,
-                state,
-                key.clone(),
-                format_number(path.travel_hours),
-                FieldKind::Single {
-                    hint: "Например, 48",
-                },
-            );
-            field_error(ui, state, &key);
-            ui.add_space(6.0);
-            field_note(
-                ui,
-                "Используется калькулятором маршрутов. Подпись «Время в пути» на стрелке остаётся прежней.",
-            );
-        });
-    }
-
     if section_header(ui, state, density, "path.layer", "Слой", None) {
         ui.push_id("path.layer", |ui| {
             layer_controls(ui, tab);
@@ -1435,7 +1441,7 @@ fn render_path(
             ui.add_space(4.0);
             ui.add(
                 Label::new(
-                    RichText::new("↓ ведёт к")
+                    RichText::new("ведёт к")
                         .font(FontId::new(9.5, FontRole::SansBold.family()))
                         .color(palette().faint),
                 )
@@ -2172,19 +2178,9 @@ fn apply_field(tab: &mut AtlasTab, key: &FieldKey, text: &str) -> Result<(), &'s
         FieldKey::PathName(id) => {
             set_path_name(tab, id, text);
         }
-        FieldKey::PathDuration(id) => {
-            set_path_duration(tab, id, text);
-        }
+        FieldKey::PathTime(_) => {}
         FieldKey::PathDescription(id) => {
             set_path_description(tab, id, text);
-        }
-        FieldKey::PathTravelHours(id) => {
-            let value = parse_number(text)
-                .ok_or("Введите положительное число часов, например 48 или 48,5.")?;
-            if !value.is_finite() || value <= 0.0 {
-                return Err("Часы для расчёта должны быть положительным числом.");
-            }
-            set_path_travel_hours(tab, id, value);
         }
         FieldKey::NoteTitle(id) => {
             set_note_title(tab, id, text);
@@ -2209,10 +2205,9 @@ fn field_section(key: &FieldKey) -> &'static str {
             "location.frame"
         }
         FieldKey::AnchorName(_) => "anchor.main",
-        FieldKey::PathName(_) | FieldKey::PathDuration(_) | FieldKey::PathDescription(_) => {
+        FieldKey::PathName(_) | FieldKey::PathDescription(_) | FieldKey::PathTime(_) => {
             "path.label"
         }
-        FieldKey::PathTravelHours(_) => "path.hours",
         FieldKey::NoteTitle(_) | FieldKey::NoteText(_) => "note.text",
         FieldKey::GroupName(_) => "group.main",
     }
@@ -2264,21 +2259,24 @@ fn field_current_text(tab: &AtlasTab, key: &FieldKey) -> Option<String> {
             .iter()
             .find(|path| &path.id == id)
             .map(|path| path.name.clone()),
-        FieldKey::PathDuration(id) => project
+        FieldKey::PathTime(id) => project
             .paths
             .iter()
             .find(|path| &path.id == id)
-            .map(|path| path.duration.clone()),
+            .map(|path| {
+                let unit = parse_duration_to_unit(&path.duration)
+                    .map(|(_, unit)| unit)
+                    .unwrap_or(TimeUnit::Hour);
+                let value = parse_duration_to_unit(&path.duration)
+                    .map(|(value, _)| value)
+                    .unwrap_or_else(|| path.travel_hours / unit.hours_per_unit());
+                format_number(value)
+            }),
         FieldKey::PathDescription(id) => project
             .paths
             .iter()
             .find(|path| &path.id == id)
             .map(|path| path.description.clone()),
-        FieldKey::PathTravelHours(id) => project
-            .paths
-            .iter()
-            .find(|path| &path.id == id)
-            .map(|path| format_number(path.travel_hours)),
         FieldKey::NoteTitle(id) => project
             .notes
             .iter()
@@ -2308,6 +2306,36 @@ fn commit_field_text(
     // изменилось относительно исходного (например, черновик уже закоммичен),
     // повторный коммит старого текста откатил бы правку и создал лишнюю запись.
     if field_current_text(tab, key).as_deref() != Some(original) {
+        return;
+    }
+    if let FieldKey::PathTime(id) = key {
+        let Some(value) = parse_number(text).filter(|value| value.is_finite() && *value > 0.0)
+        else {
+            state.error = Some((key.clone(), "Введите положительное число времени."));
+            return;
+        };
+        let unit = state
+            .time_unit
+            .as_ref()
+            .filter(|(unit_path, _)| unit_path == id)
+            .map(|(_, unit)| *unit)
+            .or_else(|| {
+                tab.project
+                    .paths
+                    .iter()
+                    .find(|path| &path.id == id)
+                    .and_then(|path| parse_duration_to_unit(&path.duration).map(|(_, unit)| unit))
+            })
+            .unwrap_or(TimeUnit::Hour);
+        let _ = set_path_time(tab, id, value, unit);
+        state.time_unit = Some((id.clone(), unit));
+        if state
+            .error
+            .as_ref()
+            .is_some_and(|(error_key, _)| error_key == key)
+        {
+            state.error = None;
+        }
         return;
     }
     match apply_field(tab, key, text) {
@@ -2342,6 +2370,114 @@ fn commit_if_hidden(tab: &mut AtlasTab, state: &mut TabUiState) {
     }
 }
 
+fn path_time_editor(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    id: &PathId,
+    path: &Path,
+) {
+    let key = FieldKey::PathTime(id.clone());
+    let parsed = parse_duration_to_unit(&path.duration);
+    let stored_unit = state
+        .time_unit
+        .as_ref()
+        .filter(|(unit_path, _)| unit_path == id)
+        .map(|(_, unit)| *unit);
+    let unit = stored_unit
+        .or_else(|| parsed.map(|(_, unit)| unit))
+        .unwrap_or(TimeUnit::Hour);
+    let current_value = parsed
+        .map(|(value, _)| value)
+        .unwrap_or_else(|| path.travel_hours / unit.hours_per_unit());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let total = ui.available_width();
+        let unit_width = 104.0;
+        let value_width = (total - unit_width - 8.0).max(80.0);
+        text_field_sized(
+            ui,
+            tab,
+            state,
+            key.clone(),
+            format_number(current_value),
+            FieldKind::Single {
+                hint: "Например, 1",
+            },
+            value_width,
+        );
+        let mut chosen = unit;
+        ui.scope(|ui| {
+            let p = palette();
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            for widget in [
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+                &mut widgets.open,
+            ] {
+                widget.bg_fill = p.input_bg;
+                widget.weak_bg_fill = p.input_bg;
+                widget.bg_stroke = Stroke::new(1.0, p.line);
+                widget.fg_stroke = Stroke::new(1.0, p.text);
+                widget.corner_radius = CornerRadius::same(8);
+            }
+            widgets.hovered.bg_stroke = Stroke::new(1.0, p.line_strong);
+            widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
+            ui.spacing_mut().interact_size.y = FIELD_HEIGHT;
+            egui::ComboBox::from_id_salt("gridmap_inspector_path_time_unit")
+                .selected_text(unit.label())
+                .width(unit_width)
+                .show_ui(ui, |ui| {
+                    for candidate in TimeUnit::ALL {
+                        ui.selectable_value(&mut chosen, candidate, candidate.label());
+                    }
+                });
+        });
+        if chosen != unit {
+            let draft_value = state
+                .draft
+                .as_ref()
+                .filter(|draft| draft.key == key)
+                .and_then(|draft| parse_number(&draft.text))
+                .filter(|value| value.is_finite() && *value > 0.0);
+            let current_hours = draft_value
+                .map(|value| value * unit.hours_per_unit())
+                .or_else(|| parsed.map(|(value, parsed_unit)| value * parsed_unit.hours_per_unit()))
+                .unwrap_or(path.travel_hours);
+            let new_value = current_hours / chosen.hours_per_unit();
+            if current_hours.is_finite()
+                && current_hours > 0.0
+                && new_value.is_finite()
+                && new_value > 0.0
+            {
+                let _ = set_path_time(tab, id, new_value, chosen);
+                state.time_unit = Some((id.clone(), chosen));
+                state.draft = None;
+                state.error = None;
+            } else {
+                state.error = Some((key.clone(), "Введите положительное число времени."));
+            }
+        }
+    });
+    let hours_now = tab
+        .project
+        .paths
+        .iter()
+        .find(|candidate| &candidate.id == id)
+        .map_or(path.travel_hours, |candidate| candidate.travel_hours);
+    ui.add_space(6.0);
+    let derived = format!("Для расчёта: {} ч", format_number(hours_now));
+    ui.add(
+        Label::new(
+            RichText::new(derived)
+                .font(FontId::new(11.0, FontRole::Mono.family()))
+                .color(palette().muted),
+        )
+        .wrap(),
+    );
+}
+
 fn text_field(
     ui: &mut Ui,
     tab: &mut AtlasTab,
@@ -2349,6 +2485,19 @@ fn text_field(
     key: FieldKey,
     current: String,
     kind: FieldKind,
+) {
+    let width = ui.available_width();
+    text_field_sized(ui, tab, state, key, current, kind, width);
+}
+
+fn text_field_sized(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    key: FieldKey,
+    current: String,
+    kind: FieldKind,
+    width: f32,
 ) {
     let p = palette();
     let limit = field_char_limit(&key);
@@ -2369,7 +2518,6 @@ fn text_field(
         FieldKind::Single { hint } => (false, hint, 1),
         FieldKind::Multiline { hint, rows } => (true, hint, rows),
     };
-    let width = ui.available_width();
     let height = if multiline {
         (rows as f32 * 15.0 + 18.0).max(64.0)
     } else {
@@ -3200,7 +3348,7 @@ fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {
             Sense::hover()
         },
     );
-    let value_width = 38.0;
+    let value_width = 44.0;
     let track_left = rect.left() + 4.0;
     let track_right = (rect.right() - value_width - 8.0).max(track_left + 20.0);
     let center_y = rect.center().y;

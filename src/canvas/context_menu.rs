@@ -108,6 +108,8 @@ pub enum ContextCommand {
     SetPathShape(PathId, PathShape),
     /// «Прохождение» → `set_path_routing`.
     SetPathRouting(PathId, PathRouting),
+    /// «Направление» → `set_path_bidirectional`.
+    SetPathBidirectional(PathId, bool),
     /// «Развернуть направление» → `swap_path_direction`.
     SwapPathDirection(PathId),
     /// «Добавить изгиб» → `add_waypoint`.
@@ -798,6 +800,17 @@ fn path_menu(project: &Project, id: &PathId) -> ContextMenuModel {
             ContextCommand::SetPathRouting(id.clone(), PathRouting::Around),
             path.routing == PathRouting::Around,
         ),
+        ContextMenuItem::section("Направление"),
+        ContextMenuItem::choice(
+            "В одну сторону",
+            ContextCommand::SetPathBidirectional(id.clone(), false),
+            !path.bidirectional,
+        ),
+        ContextMenuItem::choice(
+            "В обе стороны",
+            ContextCommand::SetPathBidirectional(id.clone(), true),
+            path.bidirectional,
+        ),
         ContextMenuItem::separator(),
         ContextMenuItem::action(
             "Развернуть направление",
@@ -1197,6 +1210,9 @@ pub fn apply_context_command(
         }
         ContextCommand::SetPathRouting(path_id, routing) => {
             outcome.repaint = actions::set_path_routing(tab, &path_id, routing);
+        }
+        ContextCommand::SetPathBidirectional(path_id, bidirectional) => {
+            outcome.repaint = actions::set_path_bidirectional(tab, &path_id, bidirectional);
         }
         ContextCommand::SwapPathDirection(path_id) => {
             if actions::swap_path_direction(tab, &path_id) {
@@ -1603,7 +1619,7 @@ pub fn show_context_menu(
                 Stroke::new(1.0, p.line),
             );
             if window.hidden_above > 0 {
-                let label = format!("▲ Скрыто выше: {}", window.hidden_above);
+                let label = format!("Скрыто выше: {}", window.hidden_above);
                 if draw_scroll_indicator(ui, content_width, &label) {
                     scroll_click = Some(ScrollDirection::Up);
                 }
@@ -1627,7 +1643,7 @@ pub fn show_context_menu(
                 }
             }
             if window.hidden_below > 0 {
-                let label = format!("▼ Скрыто ниже: {}", window.hidden_below);
+                let label = format!("Скрыто ниже: {}", window.hidden_below);
                 if draw_scroll_indicator(ui, content_width, &label) {
                     scroll_click = Some(ScrollDirection::Down);
                 }

@@ -369,6 +369,44 @@ pub fn inline_text_rect(
     ))
 }
 
+/// Компактная ширина содержимого inline-редактора заголовка.
+///
+/// Для `LocationTitle`/`NoteTitle` поле подстраивается под текущий текст с
+/// небольшим запасом и не растягивается на всю табличку/карточку; при длинном
+/// тексте ширина ограничивается `max_content`. Для остальных целей `None`.
+pub(crate) fn compact_title_content_width(
+    ctx: &Context,
+    target: &InlineTarget,
+    text: &str,
+    max_content: f32,
+    zoom: f32,
+) -> Option<f32> {
+    let (placeholder, style, min_base) = match target {
+        InlineTarget::LocationTitle(_) => (
+            layout::LOCATION_TITLE_PLACEHOLDER,
+            TextRole::LocationTitle.style(),
+            96.0_f32,
+        ),
+        InlineTarget::NoteTitle(_) => (
+            layout::NOTE_TITLE_PLACEHOLDER,
+            TextRole::NoteTitle.style(),
+            110.0_f32,
+        ),
+        _ => return None,
+    };
+    let displayed = if text.trim().is_empty() {
+        placeholder
+    } else {
+        text
+    };
+    let measured = text::measure_text(ctx, displayed, style, zoom, TextWrap::none()).x;
+    Some(
+        (measured + 10.0 * zoom)
+            .max(min_base * zoom)
+            .min(max_content.max(24.0)),
+    )
+}
+
 // ----------------------------------------------------------------------
 // Определение поля под мировой точкой (двойной клик)
 // ----------------------------------------------------------------------
@@ -667,7 +705,7 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
     let Some(edit) = tab.inline_edit.clone() else {
         return outcome;
     };
-    let Some(rect) = inline_text_rect(ctx, &tab.project, tab.camera, viewport, &target) else {
+    let Some(mut rect) = inline_text_rect(ctx, &tab.project, tab.camera, viewport, &target) else {
         // Объект исчез (например, после Undo) — отменяем редактирование.
         let _ = cancel_inline_edit(tab);
         ctx.data_mut(|data| {
@@ -678,6 +716,12 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
         return outcome;
     };
     let zoom = tab.camera.zoom;
+    let inset = inline_editor_inset(zoom);
+    let max_content = (rect.width() - 2.0 * inset).max(24.0);
+    if let Some(content) = compact_title_content_width(ctx, &target, &edit.text, max_content, zoom)
+    {
+        rect.set_width(content + 2.0 * inset);
+    }
     let style = inline_style(tab, &target, zoom);
     let pad = (INLINE_PADDING * zoom).round().clamp(1.0, 12.0) as i8;
     let inset = inline_editor_inset(zoom);

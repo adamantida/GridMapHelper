@@ -1314,6 +1314,7 @@ fn large_project(location_count: usize) -> Project {
             kind,
             shape,
             routing,
+            bidirectional: false,
             bend: 0.1,
             waypoints,
             description: format!("Описание пути номер {}.", index + 1),
@@ -2141,19 +2142,19 @@ fn inspector_overview_ignores_invalid_thumbnail_without_panicking() {
 
 #[test]
 fn inspector_density_tokens_keep_compact_rows_and_widths() {
-    assert_eq!(DENSE_ROW_HEIGHT, 32.0);
-    assert_eq!(FIELD_HEIGHT, 32.0);
-    assert_eq!(BUTTON_HEIGHT, 32.0);
-    assert_eq!(LEDGER_HEIGHT, 32.0);
-    assert_eq!(InspectorDensity::WIDE.dense_row_height, 32.0);
-    assert_eq!(InspectorDensity::NARROW.dense_row_height, 32.0);
-    assert_eq!(InspectorDensity::WIDE.ledger_height, 32.0);
-    assert_eq!(InspectorDensity::WIDE.field_height, 32.0);
-    assert_eq!(InspectorDensity::WIDE.button_height, 32.0);
-    assert_eq!(InspectorDensity::WIDE.width, 316.0);
-    assert_eq!(InspectorDensity::NARROW.width, 294.0);
-    assert_eq!(InspectorDensity::WIDE.side_padding, 14.0);
-    assert_eq!(InspectorDensity::NARROW.side_padding, 12.0);
+    assert_eq!(DENSE_ROW_HEIGHT, 34.0);
+    assert_eq!(FIELD_HEIGHT, 34.0);
+    assert_eq!(BUTTON_HEIGHT, 34.0);
+    assert_eq!(LEDGER_HEIGHT, 34.0);
+    assert_eq!(InspectorDensity::WIDE.dense_row_height, 34.0);
+    assert_eq!(InspectorDensity::NARROW.dense_row_height, 34.0);
+    assert_eq!(InspectorDensity::WIDE.ledger_height, 34.0);
+    assert_eq!(InspectorDensity::WIDE.field_height, 34.0);
+    assert_eq!(InspectorDensity::WIDE.button_height, 34.0);
+    assert_eq!(InspectorDensity::WIDE.width, 400.0);
+    assert_eq!(InspectorDensity::NARROW.width, 360.0);
+    assert_eq!(InspectorDensity::WIDE.side_padding, 18.0);
+    assert_eq!(InspectorDensity::NARROW.side_padding, 16.0);
     assert_eq!(
         InspectorDensity::for_window_width(1440.0),
         InspectorDensity::WIDE
@@ -4226,24 +4227,25 @@ fn inspector_reverse_click_from_hours_to_path_name_preserves_hours_and_history()
     let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     let fields = input_field_rects(&frame.shapes);
     assert!(
-        fields.len() >= 4,
+        fields.len() >= 3,
         "path fields must render: {}",
         fields.len()
     );
     let name_rect = fields[0];
-    let hours_rect = fields[3];
-    assert!(hours_rect.top() > name_rect.top());
+    let time_rect = fields[1];
+    assert!(time_rect.top() > name_rect.top());
 
     let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
     let _ = type_into_focused(&ctx, "Новый тракт", &mut tab, &mut state);
-    let _ = click_inspector(&ctx, hours_rect.center(), &mut tab, &mut state);
+    let _ = click_inspector(&ctx, time_rect.center(), &mut tab, &mut state);
     assert_eq!(demo_path(&tab, DEMO_SALT_ROAD_ID).name, "Новый тракт");
     assert_eq!(tab.history.undo_len(), 1);
 
-    let _ = type_into_focused(&ctx, "60", &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "2", &mut tab, &mut state);
     assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 72.0);
     let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
-    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 60.0);
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 48.0);
+    assert_eq!(demo_path(&tab, DEMO_SALT_ROAD_ID).duration, "2 дня");
     assert_eq!(demo_path(&tab, DEMO_SALT_ROAD_ID).name, "Новый тракт");
     assert_eq!(tab.history.undo_len(), 2);
 
@@ -4253,7 +4255,7 @@ fn inspector_reverse_click_from_hours_to_path_name_preserves_hours_and_history()
         demo_path(&tab, DEMO_SALT_ROAD_ID).name,
         "Соляной тракт Севера"
     );
-    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 60.0);
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 48.0);
     assert_eq!(tab.history.undo_len(), 3);
 }
 

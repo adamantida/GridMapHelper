@@ -40,50 +40,50 @@ fn run_ui_cleared<R>(ctx: &Context, input: RawInput, mut run: impl FnMut(&mut eg
 
 #[test]
 fn inspector_density_tokens_match_the_contract() {
-    assert_eq!(INSPECTOR_WIDTH, 316.0);
-    assert_eq!(INSPECTOR_WIDTH_NARROW, 294.0);
-    assert_eq!(INSPECTOR_NARROW_BREAKPOINT, 1240.0);
-    assert_eq!(INSPECTOR_SIDE_PADDING, 14.0);
-    assert_eq!(INSPECTOR_SIDE_PADDING_NARROW, 12.0);
-    assert_eq!(INSPECTOR_TOP_PADDING, 16.0);
-    assert_eq!(INSPECTOR_BOTTOM_PADDING, 22.0);
-    assert_eq!(SECTION_GAP, 12.0);
-    assert_eq!(SECTION_HEAD_GAP, 8.0);
-    assert_eq!(FIELD_HEIGHT, 32.0);
-    assert_eq!(BUTTON_HEIGHT, 32.0);
-    assert_eq!(DENSE_ROW_HEIGHT, 32.0);
-    assert_eq!(LEDGER_HEIGHT, 32.0);
-    assert_eq!(HEADING_SIZE, 21.0);
-    assert_eq!(BODY_SIZE_MIN, 11.0);
-    assert_eq!(BODY_SIZE_MAX, 12.0);
+    assert_eq!(INSPECTOR_WIDTH, 400.0);
+    assert_eq!(INSPECTOR_WIDTH_NARROW, 360.0);
+    assert_eq!(INSPECTOR_NARROW_BREAKPOINT, 1320.0);
+    assert_eq!(INSPECTOR_SIDE_PADDING, 18.0);
+    assert_eq!(INSPECTOR_SIDE_PADDING_NARROW, 16.0);
+    assert_eq!(INSPECTOR_TOP_PADDING, 18.0);
+    assert_eq!(INSPECTOR_BOTTOM_PADDING, 24.0);
+    assert_eq!(SECTION_GAP, 14.0);
+    assert_eq!(SECTION_HEAD_GAP, 9.0);
+    assert_eq!(FIELD_HEIGHT, 34.0);
+    assert_eq!(BUTTON_HEIGHT, 34.0);
+    assert_eq!(DENSE_ROW_HEIGHT, 34.0);
+    assert_eq!(LEDGER_HEIGHT, 34.0);
+    assert_eq!(HEADING_SIZE, 22.0);
+    assert_eq!(BODY_SIZE_MIN, 11.5);
+    assert_eq!(BODY_SIZE_MAX, 12.5);
     let (body_min, body_max) = (BODY_SIZE_MIN, BODY_SIZE_MAX);
-    assert!(body_min >= 11.0 && body_max <= 12.0);
+    assert!(body_min >= 11.5 && body_max <= 12.5);
 
     let wide = InspectorDensity::WIDE;
-    assert_eq!(wide.width, 316.0);
-    assert_eq!(wide.side_padding, 14.0);
-    assert_eq!(wide.section_gap, 12.0);
-    assert_eq!(wide.field_height, 32.0);
-    assert_eq!(wide.button_height, 32.0);
-    assert_eq!(wide.dense_row_height, 32.0);
-    assert_eq!(wide.ledger_height, 32.0);
-    assert_eq!(wide.heading_size, 21.0);
-    assert_eq!(wide.body_size, 12.0);
-    assert_eq!(wide.small_size, 11.0);
+    assert_eq!(wide.width, 400.0);
+    assert_eq!(wide.side_padding, 18.0);
+    assert_eq!(wide.section_gap, 14.0);
+    assert_eq!(wide.field_height, 34.0);
+    assert_eq!(wide.button_height, 34.0);
+    assert_eq!(wide.dense_row_height, 34.0);
+    assert_eq!(wide.ledger_height, 34.0);
+    assert_eq!(wide.heading_size, 22.0);
+    assert_eq!(wide.body_size, 12.5);
+    assert_eq!(wide.small_size, 11.5);
 
     let narrow = InspectorDensity::NARROW;
-    assert_eq!(narrow.width, 294.0);
-    assert_eq!(narrow.side_padding, 12.0);
+    assert_eq!(narrow.width, 360.0);
+    assert_eq!(narrow.side_padding, 16.0);
     assert_eq!(narrow.field_height, FIELD_HEIGHT);
     assert_eq!(narrow.ledger_height, LEDGER_HEIGHT);
 
     assert_eq!(InspectorDensity::default(), InspectorDensity::WIDE);
     assert_eq!(
-        InspectorDensity::for_window_width(1240.0),
+        InspectorDensity::for_window_width(1320.0),
         InspectorDensity::NARROW
     );
     assert_eq!(
-        InspectorDensity::for_window_width(1240.1),
+        InspectorDensity::for_window_width(1320.1),
         InspectorDensity::WIDE
     );
     assert_eq!(

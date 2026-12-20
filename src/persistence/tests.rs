@@ -63,6 +63,7 @@ fn road(id: &str, from: &str, to: &str) -> RoadDto {
         kind: PathKind::Road,
         shape: PathShape::Curved,
         routing: PathRouting::Over,
+        bidirectional: false,
         bend: 0.0,
         waypoints: Vec::new(),
         description: String::new(),
@@ -132,6 +133,7 @@ fn valid_file() -> ProjectFile {
                 kind: PathKind::Road,
                 shape: PathShape::Curved,
                 routing: PathRouting::Over,
+                bidirectional: false,
                 bend: -0.2,
                 waypoints: vec![PathWaypoint {
                     along: 0.25,
@@ -264,7 +266,7 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
 }
 
 #[test]
-fn resolved_travel_hours_prefers_explicit_value_then_parses_duration() {
+fn resolved_travel_hours_prefers_parseable_duration_then_explicit_value() {
     let mut road = road("way-test", "pin-a", "pin-b");
     assert_eq!(road.travel_hours, Some(1.0));
     assert_eq!(road.resolved_travel_hours(), 1.0);
@@ -285,7 +287,37 @@ fn resolved_travel_hours_prefers_explicit_value_then_parses_duration() {
 
     road.duration = "3 дня".to_owned();
     road.travel_hours = Some(12.5);
-    assert_eq!(road.resolved_travel_hours(), 12.5);
+    assert_eq!(
+        road.resolved_travel_hours(),
+        72.0,
+        "подпись на стрелке синхронизирует часы для расчёта"
+    );
+    road.duration = "неизвестно".to_owned();
+    assert_eq!(
+        road.resolved_travel_hours(),
+        12.5,
+        "нераспознанная legacy-подпись оставляет резервный travelHours"
+    );
+}
+
+#[test]
+fn bidirectional_defaults_false_for_legacy_files_and_roundtrips_true() {
+    let mut dto = road("way-bidi", "pin-a", "pin-b");
+    assert!(!dto.bidirectional);
+    dto.duration = "1 час".to_owned();
+    dto.bidirectional = true;
+    let value = serde_json::to_value(&dto).expect("serialize road");
+    assert_eq!(value["bidirectional"], json!(true));
+    let mut legacy = value.clone();
+    legacy
+        .as_object_mut()
+        .expect("object")
+        .remove("bidirectional");
+    let from_legacy: RoadDto = serde_json::from_value(legacy).expect("legacy road");
+    assert!(!from_legacy.bidirectional);
+    let roundtrip: RoadDto = serde_json::from_value(value).expect("roundtrip road");
+    assert!(roundtrip.bidirectional);
+    assert_eq!(roundtrip.resolved_travel_hours(), 1.0);
 }
 
 #[test]

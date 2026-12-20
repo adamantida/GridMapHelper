@@ -504,6 +504,7 @@ pub fn add_path(tab: &mut AtlasTab, from: &AnchorId, to: &AnchorId) -> Result<Pa
         kind: PathKind::Road,
         shape: PathShape::Curved,
         routing: PathRouting::Over,
+        bidirectional: false,
         bend: DEFAULT_BEND,
         waypoints: Vec::new(),
         description: String::new(),
@@ -568,22 +569,30 @@ pub fn set_path_name(tab: &mut AtlasTab, path_id: &PathId, name: impl Into<Strin
     tab.history.record(before, &tab.project)
 }
 
-/// Меняет отображаемую подпись времени в пути (`duration`).
+/// Меняет подпись времени в пути (`duration`) и синхронизирует часы для расчёта.
+///
+/// Допускаются только разбираемые подписи (`3 дня`, `1 час`, `30 мин`,
+/// `45 сек`, `1 ночь`); при изменении `travel_hours` пересчитывается из той же
+/// подписи, чтобы текст на стрелке и калькулятор маршрутов не расходились.
 pub fn set_path_duration(
     tab: &mut AtlasTab,
     path_id: &PathId,
     duration: impl Into<String>,
 ) -> bool {
     let duration = clamp_text(duration, MAX_TITLE_CHARS);
+    let Some(hours) = parse_duration_hours(&duration) else {
+        return false;
+    };
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
-    if path.duration == duration {
+    if path.duration == duration && path.travel_hours == hours {
         return false;
     }
     let before = tab.project.clone();
     if let Some(path) = find_path_mut(&mut tab.project, path_id) {
         path.duration = duration;
+        path.travel_hours = hours;
     }
     tab.history.record(before, &tab.project)
 }
@@ -641,20 +650,71 @@ pub fn set_path_bend(tab: &mut AtlasTab, path_id: &PathId, bend: f32) -> bool {
     tab.history.record(before, &tab.project)
 }
 
-/// Задаёт время в пути для калькулятора маршрутов; допустимо только конечное `> 0`.
+/// Задаёт время в пути в часах и синхронизирует подпись на стрелке.
+///
+/// Допустимо только конечное положительное число часов; подпись форматируется
+/// в часах (`1 час`, `2 часа`, `0,5 часа`) и всегда соответствует расчётному
+/// времени. Для ввода в других единицах используйте [`set_path_time`].
 pub fn set_path_travel_hours(tab: &mut AtlasTab, path_id: &PathId, hours: f32) -> bool {
     if !hours.is_finite() || hours <= 0.0 {
         return false;
     }
+    let duration = TimeUnit::Hour.format_duration(hours);
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
-    if path.travel_hours == hours {
+    if path.travel_hours == hours && path.duration == duration {
         return false;
     }
     let before = tab.project.clone();
     if let Some(path) = find_path_mut(&mut tab.project, path_id) {
         path.travel_hours = hours;
+        path.duration = duration;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Задаёт время в пути числом в выбранной единице (`сек`/`мин`/`час`/`день`).
+///
+/// Одной записью истории обновляются и подпись на стрелке, и часы для
+/// калькулятора маршрутов/матрицы. Возвращает `true`, если проект изменился.
+pub fn set_path_time(tab: &mut AtlasTab, path_id: &PathId, value: f32, unit: TimeUnit) -> bool {
+    if !value.is_finite() || value <= 0.0 {
+        return false;
+    }
+    let hours = value * unit.hours_per_unit();
+    if !hours.is_finite() || hours <= 0.0 {
+        return false;
+    }
+    let duration = unit.format_duration(value);
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if path.travel_hours == hours && path.duration == duration {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(path) = find_path_mut(&mut tab.project, path_id) {
+        path.travel_hours = hours;
+        path.duration = duration;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Переключает двунаправленность стрелки пути.
+///
+/// Двунаправленный путь рисует наконечники с обоих концов и учитывается
+/// калькулятором маршрутов и матрицей в обе стороны.
+pub fn set_path_bidirectional(tab: &mut AtlasTab, path_id: &PathId, bidirectional: bool) -> bool {
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if path.bidirectional == bidirectional {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(path) = find_path_mut(&mut tab.project, path_id) {
+        path.bidirectional = bidirectional;
     }
     tab.history.record(before, &tab.project)
 }
@@ -1313,6 +1373,11 @@ pub fn update_inline_edit(tab: &mut AtlasTab, text: impl Into<String>) -> bool {
         return false;
     }
     edit.text.clone_from(&text);
+    let parsed_hours = if matches!(target, InlineTarget::PathDuration(_)) {
+        parse_duration_hours(&text)
+    } else {
+        None
+    };
     let Some(slot) = inline_text_mut(&mut tab.project, &target) else {
         return false;
     };
@@ -1320,13 +1385,24 @@ pub fn update_inline_edit(tab: &mut AtlasTab, text: impl Into<String>) -> bool {
         return false;
     }
     *slot = text;
+    if let (InlineTarget::PathDuration(path_id), Some(hours)) = (&target, parsed_hours)
+        && let Some(path) = find_path_mut(&mut tab.project, path_id)
+    {
+        path.travel_hours = hours;
+    }
     true
 }
 
 /// Завершает inline-редактирование (Enter/blur) и фиксирует одну запись истории.
 /// Возвращает `true`, если проект изменился и запись создана.
 pub fn commit_inline_edit(tab: &mut AtlasTab) -> bool {
-    if tab.inline_edit.take().is_none() {
+    let Some(edit) = tab.inline_edit.take() else {
+        return false;
+    };
+    if matches!(edit.target, InlineTarget::PathDuration(_))
+        && parse_duration_hours(&edit.text).is_none()
+    {
+        let _ = tab.history.cancel_transaction(&mut tab.project);
         return false;
     }
     tab.history.commit_transaction(&tab.project)
