@@ -1,0 +1,4428 @@
+//! Модульные тесты Task 12: компактный инспектор и ledger-статистика,
+//! калькулятор маршрутов, модалки, тосты и пустое состояние атласа.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui::{
+    Context, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2,
+    RawInput, Rect, TouchPhase, Ui, Vec2, pos2, vec2,
+};
+
+use crate::app::{
+    AtlasTab, BlockRef, ConfirmAction, ConfirmDialog, Selection, TabId, Toast, ToastKind,
+};
+use crate::assets::{
+    AssetStore, DecodedImage, asset_id_for_bytes, asset_id_from_hash, content_hash,
+    encode_data_url, find_asset_by_hash, insert_image_from_bytes,
+};
+use crate::demo::{
+    DEMO_FORGOTTEN_TRAIL_ID, DEMO_GROUP_ID, DEMO_HARBOR_ID, DEMO_OBSERVATORY_ID, DEMO_PASS_ID,
+    DEMO_RUMOR_NOTE_ID, DEMO_SALT_ROAD_ID, DEMO_SECRET_NOTE_ID, DEMO_SMUGGLERS_TRAIL_ID,
+    demo_project, demo_tab,
+};
+use crate::geometry::{MAX_BEND, MIN_BEND};
+use crate::model::*;
+use crate::routes::{Route, RouteError, RouteLeg};
+use crate::theme::{
+    BUTTON_HEIGHT, DENSE_ROW_HEIGHT, FIELD_HEIGHT, FontRole, InspectorDensity, LEDGER_HEIGHT,
+    palette,
+};
+use crate::ui::*;
+
+use super::widgets::{display_title, field_label, truncate_text};
+
+fn screen_input_size(width: f32, height: f32) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+        ..Default::default()
+    }
+}
+
+fn screen_input() -> RawInput {
+    screen_input_size(1440.0, 900.0)
+}
+
+fn input_with_events(events: Vec<Event>) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0))),
+        events,
+        ..Default::default()
+    }
+}
+
+fn escape_event() -> Event {
+    Event::Key {
+        key: Key::Escape,
+        physical_key: Some(Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// Runs one headless pass and clears its texture delta before `FullOutput` is
+/// dropped: egui 0.38 panics in `TexturesDelta::drop` on unapplied deltas.
+fn run_ui_cleared<R>(ctx: &Context, input: RawInput, mut run: impl FnMut(&mut Ui) -> R) -> R {
+    let mut result = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        result = Some(run(ui));
+    });
+    output.textures_delta.clear();
+    result.expect("run_ui must invoke the closure exactly once")
+}
+
+fn headless_ctx() -> Context {
+    let ctx = Context::default();
+    crate::theme::apply(&ctx);
+    run_ui_cleared(&ctx, screen_input(), |_ui| {});
+    ctx
+}
+
+fn assert_close(actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() <= 1.0e-4,
+        "expected {expected}, got {actual}"
+    );
+}
+
+// ----------------------------------------------------------------------
+// Форматирование часов, дней и матрицы
+// ----------------------------------------------------------------------
+
+#[test]
+fn format_hours_value_handles_integers_fractions_rounding_and_non_finite() {
+    assert_eq!(format_hours_value(48.0), "48");
+    assert_eq!(format_hours_value(8.0), "8");
+    assert_eq!(format_hours_value(72.0), "72");
+    assert_eq!(format_hours_value(0.0), "0");
+    assert_eq!(format_hours_value(-0.0), "0");
+    assert_eq!(format_hours_value(1.5), "1,5");
+    assert_eq!(format_hours_value(24.0), "24");
+    assert_eq!(format_hours_value(80.0), "80");
+    assert_eq!(format_hours_value(0.25), "0,25");
+    assert_eq!(format_hours_value(0.1), "0,1");
+    assert_eq!(format_hours_value(1.23456), "1,23");
+    assert_eq!(format_hours_value(1.006), "1,01");
+    assert_eq!(format_hours_value(0.996), "1");
+    assert_eq!(format_hours_value(-2.5), "-2,5");
+    assert_eq!(format_hours_value(-24.0), "-24");
+    assert_eq!(format_hours_value(f32::NAN), "—");
+    assert_eq!(format_hours_value(f32::INFINITY), "—");
+    assert_eq!(format_hours_value(f32::NEG_INFINITY), "—");
+}
+
+#[test]
+fn format_hours_appends_unit_and_handles_non_finite() {
+    assert_eq!(format_hours(48.0), "48 ч");
+    assert_eq!(format_hours(8.0), "8 ч");
+    assert_eq!(format_hours(72.0), "72 ч");
+    assert_eq!(format_hours(0.0), "0 ч");
+    assert_eq!(format_hours(1.5), "1,5 ч");
+    assert_eq!(format_hours(24.0), "24 ч");
+    assert_eq!(format_hours(80.0), "80 ч");
+    assert_eq!(format_hours(0.25), "0,25 ч");
+    assert_eq!(format_hours(1.23456), "1,23 ч");
+    assert_eq!(format_hours(-1.5), "-1,5 ч");
+    assert_eq!(format_hours(-24.0), "-24 ч");
+    assert_eq!(format_hours(f32::NAN), "—");
+    assert_eq!(format_hours(f32::INFINITY), "—");
+    assert_eq!(format_hours(f32::NEG_INFINITY), "—");
+}
+
+#[test]
+fn format_matrix_value_handles_costs_missing_edges_and_non_finite() {
+    assert_eq!(format_matrix_value(Some(0.0)), "0");
+    assert_eq!(format_matrix_value(Some(72.0)), "72");
+    assert_eq!(format_matrix_value(Some(8.0)), "8");
+    assert_eq!(format_matrix_value(Some(48.0)), "48");
+    assert_eq!(format_matrix_value(Some(80.0)), "80");
+    assert_eq!(format_matrix_value(Some(1.5)), "1,5");
+    assert_eq!(format_matrix_value(Some(0.25)), "0,25");
+    assert_eq!(format_matrix_value(Some(-1.5)), "-1,5");
+    assert_eq!(format_matrix_value(None), "—");
+    assert_eq!(format_matrix_value(Some(f32::NAN)), "—");
+    assert_eq!(format_matrix_value(Some(f32::INFINITY)), "—");
+    assert_eq!(format_matrix_value(Some(f32::NEG_INFINITY)), "—");
+}
+
+#[test]
+fn format_hours_days_keeps_short_trips_in_hours() {
+    assert_eq!(format_hours_days(8.0), "8 ч");
+    assert_eq!(format_hours_days(0.0), "0 ч");
+    assert_eq!(format_hours_days(1.5), "1,5 ч");
+    assert_eq!(format_hours_days(0.25), "0,25 ч");
+    assert_eq!(format_hours_days(23.5), "23,5 ч");
+    assert_eq!(format_hours_days(-24.0), "-24 ч");
+    assert_eq!(format_hours_days(-1.5), "-1,5 ч");
+    assert_eq!(format_hours_days(f32::NAN), "—");
+    assert_eq!(format_hours_days(f32::INFINITY), "—");
+    assert_eq!(format_hours_days(f32::NEG_INFINITY), "—");
+}
+
+#[test]
+fn format_hours_days_rounds_days_to_tenths_and_uses_russian_plural_forms() {
+    assert_eq!(format_hours_days(24.0), "24 ч ≈ 1 день");
+    assert_eq!(format_hours_days(48.0), "48 ч ≈ 2 дня");
+    assert_eq!(format_hours_days(72.0), "72 ч ≈ 3 дня");
+    assert_eq!(format_hours_days(80.0), "80 ч ≈ 3,3 дня");
+    assert_eq!(format_hours_days(36.0), "36 ч ≈ 1,5 дня");
+    assert_eq!(format_hours_days(30.0), "30 ч ≈ 1,3 дня");
+    assert_eq!(format_hours_days(96.0), "96 ч ≈ 4 дня");
+    assert_eq!(format_hours_days(120.0), "120 ч ≈ 5 дней");
+    assert_eq!(format_hours_days(144.0), "144 ч ≈ 6 дней");
+    assert_eq!(format_hours_days(264.0), "264 ч ≈ 11 дней");
+    assert_eq!(format_hours_days(288.0), "288 ч ≈ 12 дней");
+    assert_eq!(format_hours_days(504.0), "504 ч ≈ 21 день");
+    assert_eq!(format_hours_days(528.0), "528 ч ≈ 22 дня");
+    assert_eq!(format_hours_days(552.0), "552 ч ≈ 23 дня");
+    assert_eq!(format_hours_days(600.0), "600 ч ≈ 25 дней");
+}
+
+#[test]
+fn plural_ru_handles_russian_cases_and_teens() {
+    let cases = [
+        (0, "many"),
+        (1, "one"),
+        (2, "few"),
+        (3, "few"),
+        (4, "few"),
+        (5, "many"),
+        (10, "many"),
+        (11, "many"),
+        (12, "many"),
+        (13, "many"),
+        (14, "many"),
+        (15, "many"),
+        (20, "many"),
+        (21, "one"),
+        (22, "few"),
+        (24, "few"),
+        (25, "many"),
+        (100, "many"),
+        (101, "one"),
+        (102, "few"),
+        (111, "many"),
+        (112, "many"),
+        (121, "one"),
+        (122, "few"),
+    ];
+    for (n, expected) in cases {
+        assert_eq!(
+            super::plural_ru(n, "one", "few", "many"),
+            expected,
+            "n = {n}"
+        );
+    }
+}
+
+// ----------------------------------------------------------------------
+// Пустые состояния калькулятора маршрутов
+// ----------------------------------------------------------------------
+
+fn default_route_state() -> RouteDialogState {
+    RouteDialogState::default()
+}
+
+fn route_state(from: &str, to: &str) -> RouteDialogState {
+    let mut state = default_route_state();
+    state.from = Some(LocationId::from(from));
+    state.to = Some(LocationId::from(to));
+    state
+}
+
+fn sample_route() -> Route {
+    Route {
+        from: LocationId::from(DEMO_PASS_ID),
+        to: LocationId::from(DEMO_OBSERVATORY_ID),
+        total_hours: 48.0,
+        legs: vec![RouteLeg {
+            path_id: PathId::from(DEMO_SMUGGLERS_TRAIL_ID),
+            from_location: LocationId::from(DEMO_PASS_ID),
+            to_location: LocationId::from(DEMO_OBSERVATORY_ID),
+            hours: 48.0,
+        }],
+    }
+}
+
+#[test]
+fn route_dialog_state_default_is_open_on_routes_tab_without_results() {
+    let state = RouteDialogState::default();
+    assert_eq!(state, RouteDialogState::default());
+    assert!(state.open);
+    assert_eq!(state.tab, RouteTab::Routes);
+    assert_eq!(RouteTab::default(), RouteTab::Routes);
+    assert_ne!(RouteTab::Matrix, RouteTab::Routes);
+    assert_eq!(state.from, None);
+    assert_eq!(state.to, None);
+    assert!(state.routes.is_empty());
+    assert_eq!(state.selected, None);
+    assert_eq!(state.error, None);
+    assert!(!state.calculated);
+}
+
+#[test]
+fn routes_empty_state_reports_each_reason_in_priority_order() {
+    let demo = demo_project();
+    let empty = Project::default();
+
+    // Пустой проект важнее любых выбранных/ошибочных полей состояния.
+    let mut state = route_state("loc-missing", "loc-missing");
+    state.error = Some(RouteError::UnknownSource(LocationId::from("loc-missing")));
+    assert_eq!(
+        routes_empty_state(&empty, &state),
+        Some(RoutesEmptyState::NoLocations)
+    );
+
+    let state = default_route_state();
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::IncompleteSelection)
+    );
+    let mut state = route_state(DEMO_PASS_ID, "loc-missing");
+    state.calculated = true;
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::IncompleteSelection)
+    );
+    let mut state = route_state("loc-missing", DEMO_PASS_ID);
+    state.calculated = true;
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::IncompleteSelection)
+    );
+    let mut state = route_state("loc-missing", "loc-missing");
+    state.calculated = true;
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::IncompleteSelection)
+    );
+
+    // Меньше двух локаций — выбрать две разные нельзя, даже если from == to.
+    let single = Project {
+        title: "Одна локация".to_owned(),
+        locations: vec![demo.locations[0].clone()],
+        ..Project::default()
+    };
+    let mut state = route_state(DEMO_PASS_ID, DEMO_PASS_ID);
+    state.calculated = true;
+    assert_eq!(
+        routes_empty_state(&single, &state),
+        Some(RoutesEmptyState::IncompleteSelection)
+    );
+
+    // Совпадение локаций важнее ошибки и флага расчёта.
+    let mut state = route_state(DEMO_PASS_ID, DEMO_PASS_ID);
+    state.error = Some(RouteError::UnknownTarget(LocationId::from("loc-x")));
+    state.calculated = true;
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::SameLocation)
+    );
+
+    // Ошибка важнее флага расчёта и непустого списка маршрутов.
+    let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+    let error = RouteError::TooManyAlternatives {
+        requested: MAX_ROUTE_ALTERNATIVES + 1,
+        max: MAX_ROUTE_ALTERNATIVES,
+    };
+    state.error = Some(error.clone());
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::Error(error))
+    );
+
+    let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::NotCalculated)
+    );
+    state.calculated = true;
+    assert_eq!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::NoRoute)
+    );
+    state.routes = vec![sample_route()];
+    assert_eq!(routes_empty_state(&demo, &state), None);
+    state.error = Some(RouteError::UnknownSource(LocationId::from("loc-x")));
+    assert!(matches!(
+        routes_empty_state(&demo, &state),
+        Some(RoutesEmptyState::Error(_))
+    ));
+}
+
+#[test]
+fn routes_empty_state_messages_are_specific_and_include_route_error() {
+    let cases = [
+        (
+            RoutesEmptyState::NoLocations,
+            "В атласе пока нет локаций. Добавьте локации и пути — тогда калькулятор построит маршруты.",
+        ),
+        (
+            RoutesEmptyState::IncompleteSelection,
+            "Выберите, откуда и куда построить маршрут: нужны две разные локации.",
+        ),
+        (
+            RoutesEmptyState::SameLocation,
+            "Откуда и куда совпадают. Выберите разные локации.",
+        ),
+        (
+            RoutesEmptyState::NotCalculated,
+            "Выберите локации и нажмите «Рассчитать» — покажем до 5 вариантов пути.",
+        ),
+        (
+            RoutesEmptyState::NoRoute,
+            "Маршрут не найден: из выбранной локации нет пути в нужном направлении. Проверьте направление стрелок или выберите другую пару.",
+        ),
+    ];
+    for (state, expected) in cases {
+        assert_eq!(state.message(), expected);
+    }
+
+    let source_id = LocationId::from("loc-x");
+    let unknown_source = RoutesEmptyState::Error(RouteError::UnknownSource(source_id));
+    assert_eq!(
+        unknown_source.message(),
+        "Не удалось рассчитать маршрут: Локация-источник «loc-x» не найдена."
+    );
+    let target_id = LocationId::from("loc-y");
+    let unknown_target = RoutesEmptyState::Error(RouteError::UnknownTarget(target_id));
+    assert_eq!(
+        unknown_target.message(),
+        "Не удалось рассчитать маршрут: Локация-назначение «loc-y» не найдена."
+    );
+    let too_many = RoutesEmptyState::Error(RouteError::TooManyAlternatives {
+        requested: 6,
+        max: MAX_ROUTE_ALTERNATIVES,
+    });
+    assert_eq!(
+        too_many.message(),
+        "Не удалось рассчитать маршрут: Запрошено маршрутов: 6, допустимо не более 5."
+    );
+}
+
+// ----------------------------------------------------------------------
+// Ledger-статистика и пустой экран
+// ----------------------------------------------------------------------
+
+fn project_with_counts(
+    locations: usize,
+    anchors_each: usize,
+    paths: usize,
+    notes: usize,
+) -> Project {
+    let demo = demo_project();
+    let mut location = demo.locations[0].clone();
+    location.anchors = demo.locations[0]
+        .anchors
+        .iter()
+        .take(anchors_each)
+        .cloned()
+        .collect();
+    let path = demo.paths[0].clone();
+    let note = demo.notes[1].clone();
+    Project {
+        title: "Тестовый атлас".to_owned(),
+        locations: vec![location; locations],
+        paths: vec![path; paths],
+        notes: vec![note; notes],
+        groups: Vec::new(),
+    }
+}
+
+fn stat(value: usize, label: &'static str) -> LedgerStat {
+    LedgerStat { value, label }
+}
+
+#[test]
+fn ledger_stats_empty_project_uses_zero_plural_forms() {
+    let stats = ledger_stats(&Project::default());
+    assert_eq!(LEDGER_PAIRS, 4);
+    assert_eq!(stats.len(), 4);
+    assert_eq!(
+        stats,
+        [
+            stat(0, "локаций"),
+            stat(0, "точек"),
+            stat(0, "путей"),
+            stat(0, "заметок"),
+        ]
+    );
+}
+
+#[test]
+fn ledger_stats_demo_project_counts_locations_anchors_paths_and_notes() {
+    let stats = ledger_stats(&demo_project());
+    assert_eq!(
+        stats,
+        [
+            stat(3, "локации"),
+            stat(6, "точек"),
+            stat(3, "пути"),
+            stat(2, "заметки"),
+        ]
+    );
+}
+
+#[test]
+fn ledger_stats_sums_anchors_and_agrees_with_plural_rules() {
+    let empty = ledger_stats(&project_with_counts(0, 0, 0, 0));
+    assert_eq!(empty.map(|entry| entry.value), [0, 0, 0, 0]);
+
+    assert_eq!(
+        ledger_stats(&project_with_counts(1, 1, 1, 1)),
+        [
+            stat(1, "локация"),
+            stat(1, "точка"),
+            stat(1, "путь"),
+            stat(1, "заметка"),
+        ]
+    );
+    assert_eq!(
+        ledger_stats(&project_with_counts(2, 1, 2, 2)),
+        [
+            stat(2, "локации"),
+            stat(2, "точки"),
+            stat(2, "пути"),
+            stat(2, "заметки"),
+        ]
+    );
+    assert_eq!(
+        ledger_stats(&project_with_counts(5, 2, 5, 5)),
+        [
+            stat(5, "локаций"),
+            stat(10, "точек"),
+            stat(5, "путей"),
+            stat(5, "заметок"),
+        ]
+    );
+    assert_eq!(
+        ledger_stats(&project_with_counts(11, 1, 0, 0)),
+        [
+            stat(11, "локаций"),
+            stat(11, "точек"),
+            stat(0, "путей"),
+            stat(0, "заметок"),
+        ]
+    );
+    assert_eq!(
+        ledger_stats(&project_with_counts(21, 0, 21, 0)),
+        [
+            stat(21, "локация"),
+            stat(0, "точек"),
+            stat(21, "путь"),
+            stat(0, "заметок"),
+        ]
+    );
+    assert_eq!(
+        ledger_stats(&project_with_counts(22, 1, 0, 0)),
+        [
+            stat(22, "локации"),
+            stat(22, "точки"),
+            stat(0, "путей"),
+            stat(0, "заметок"),
+        ]
+    );
+}
+
+#[test]
+fn empty_state_is_shown_only_without_locations_paths_and_notes() {
+    let expected = EmptyState {
+        title: EMPTY_ATLAS_TITLE,
+        hint: EMPTY_ATLAS_HINT,
+    };
+    assert_eq!(EMPTY_ATLAS_TITLE, "Атлас пока пуст");
+    assert_eq!(
+        EMPTY_ATLAS_HINT,
+        "Добавьте изображение или загрузите готовый атлас — локации появятся в рамках, а между их точками можно будет провести пути."
+    );
+    assert_eq!(empty_state(&Project::default()), Some(expected));
+
+    // Одни только группы (или непустой заголовок) не наполняют атлас.
+    let only_groups = Project {
+        title: "Только группа".to_owned(),
+        groups: vec![Group {
+            id: GroupId::from("grp-1"),
+            name: "Одна группа".to_owned(),
+            color: GroupColor::Mint,
+        }],
+        ..Project::default()
+    };
+    assert_eq!(empty_state(&only_groups), Some(expected));
+    assert_eq!(empty_state(&demo_project()), None);
+
+    let demo = demo_project();
+    let only_location = Project {
+        locations: vec![demo.locations[0].clone()],
+        ..Project::default()
+    };
+    assert_eq!(empty_state(&only_location), None);
+    let only_path = Project {
+        paths: vec![demo.paths[0].clone()],
+        ..Project::default()
+    };
+    assert_eq!(empty_state(&only_path), None);
+    let only_note = Project {
+        notes: vec![demo.notes[0].clone()],
+        ..Project::default()
+    };
+    assert_eq!(empty_state(&only_note), None);
+}
+
+// ----------------------------------------------------------------------
+// Модалки, тосты, пустой экран и справочные окна (headless egui)
+// ----------------------------------------------------------------------
+
+fn sample_confirm(save_label: Option<&str>) -> ConfirmDialog {
+    ConfirmDialog {
+        title: "Закрыть вкладку?".to_owned(),
+        message: "В атласе «Земли Семи Ветров» есть несохранённые изменения.".to_owned(),
+        save_label: save_label.map(str::to_owned),
+        confirm_label: "Закрыть без сохранения".to_owned(),
+        cancel_label: "Отмена".to_owned(),
+        action: ConfirmAction::CloseTab(TabId::new(1)),
+    }
+}
+
+#[test]
+fn confirm_dialog_renders_with_and_without_save_button_headless() {
+    let ctx = headless_ctx();
+    let with_save = sample_confirm(Some("Сохранить…"));
+    let without_save = sample_confirm(None);
+    let close_window = ConfirmDialog {
+        action: ConfirmAction::CloseWindow {
+            dirty_titles: vec!["Земли Семи Ветров".to_owned(), "Новый атлас".to_owned()],
+        },
+        ..sample_confirm(Some("Сохранить активную…"))
+    };
+    assert_eq!(with_save.save_label.as_deref(), Some("Сохранить…"));
+    assert_eq!(without_save.save_label, None);
+    assert_eq!(
+        close_window.save_label.as_deref(),
+        Some("Сохранить активную…")
+    );
+    assert!(matches!(
+        &close_window.action,
+        ConfirmAction::CloseWindow { .. }
+    ));
+
+    for dialog in [&with_save, &without_save, &close_window] {
+        let choice = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_confirm_dialog(ui.ctx(), dialog)
+        });
+        assert_eq!(choice, None, "без ввода диалог не выбирает действие");
+        // Повторный кадр проверяет устойчивость модального слоя.
+        let choice = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_confirm_dialog(ui.ctx(), dialog)
+        });
+        assert_eq!(choice, None);
+    }
+}
+
+#[test]
+fn confirm_dialog_escape_returns_cancel() {
+    let ctx = headless_ctx();
+    let dialog = sample_confirm(Some("Сохранить…"));
+    let first = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_confirm_dialog(ui.ctx(), &dialog)
+    });
+    assert_eq!(first, None);
+
+    let choice = run_ui_cleared(&ctx, input_with_events(vec![escape_event()]), |ui| {
+        show_confirm_dialog(ui.ctx(), &dialog)
+    });
+    assert_eq!(choice, Some(ConfirmChoice::Cancel));
+}
+
+#[test]
+fn error_dialog_builders_and_headless_rendering() {
+    let basic = ErrorDialog::new(
+        "Не удалось открыть файл",
+        "Файл повреждён или имеет неверный формат.",
+    );
+    assert_eq!(basic.title, "Не удалось открыть файл");
+    assert_eq!(basic.message, "Файл повреждён или имеет неверный формат.");
+    assert_eq!(basic.details, None);
+    assert_eq!(basic.close_label, "Понятно");
+
+    let details = "line 12, column 3: expected value\n".repeat(20);
+    let detailed = basic.clone().with_details(details);
+    let details_text = detailed.details.as_deref().unwrap_or_default();
+    assert!(details_text.contains("line 12"));
+    assert_eq!(details_text.lines().count(), 20);
+    assert_eq!(detailed.close_label, "Понятно");
+
+    let custom = ErrorDialog {
+        close_label: "Закрыть".to_owned(),
+        ..basic.clone()
+    };
+    assert_eq!(custom.close_label, "Закрыть");
+
+    let ctx = headless_ctx();
+    for dialog in [&basic, &detailed, &custom] {
+        let closed = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_error_dialog(ui.ctx(), dialog)
+        });
+        assert!(!closed, "без ввода окно ошибки не закрывается");
+    }
+
+    let closed = run_ui_cleared(&ctx, input_with_events(vec![escape_event()]), |ui| {
+        show_error_dialog(ui.ctx(), &detailed)
+    });
+    assert!(closed, "Esc должен закрывать окно ошибки");
+}
+
+#[test]
+fn toasts_render_empty_single_and_all_kinds_headless() {
+    let ctx = headless_ctx();
+    let none: [Toast; 0] = [];
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_toasts(ui.ctx(), &none);
+    });
+
+    let toasts = [
+        Toast::info("Черновик восстановлен"),
+        Toast::success("Атлас сохранён"),
+        Toast::alert("Не удалось закодировать изображение — сохранён исходник"),
+        Toast::new(
+            "Очень длинное уведомление о прогрессе фонового кодирования. ".repeat(12),
+            ToastKind::Alert,
+        ),
+    ];
+    assert_eq!(toasts[0].kind, ToastKind::Info);
+    assert_eq!(toasts[1].kind, ToastKind::Success);
+    assert_eq!(toasts[2].kind, ToastKind::Alert);
+    assert_eq!(toasts[3].kind, ToastKind::Alert);
+    assert_eq!(Toast::new("Тест", ToastKind::Info), Toast::info("Тест"));
+
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_toasts(ui.ctx(), &toasts);
+    });
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_toasts(ui.ctx(), &toasts[..1]);
+    });
+}
+
+#[test]
+fn empty_state_screen_returns_true_only_for_empty_project_headless() {
+    let ctx = headless_ctx();
+    let empty = Project::default();
+    let demo = demo_project();
+    let only_groups = Project {
+        groups: vec![Group {
+            id: GroupId::from("grp-1"),
+            name: "Одна группа".to_owned(),
+            color: GroupColor::Rose,
+        }],
+        ..Project::default()
+    };
+
+    let shown = run_ui_cleared(&ctx, screen_input(), |ui| show_empty_state(ui, &empty));
+    assert!(shown);
+    let shown = run_ui_cleared(&ctx, screen_input(), |ui| show_empty_state(ui, &demo));
+    assert!(!shown);
+    let shown = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_empty_state(ui, &only_groups)
+    });
+    assert!(shown);
+
+    // Узкая область не должна ломать центрирование подсказки.
+    let narrow = screen_input_size(180.0, 320.0);
+    let shown = run_ui_cleared(&ctx, narrow, |ui| show_empty_state(ui, &empty));
+    assert!(shown);
+}
+
+#[test]
+fn shortcuts_and_about_dialogs_track_open_state_headless() {
+    let ctx = headless_ctx();
+
+    let mut open = true;
+    let still_open = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_shortcuts_dialog(ui.ctx(), &mut open)
+    });
+    assert!(still_open);
+    assert!(open);
+    let still_open = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_shortcuts_dialog(ui.ctx(), &mut open)
+    });
+    assert!(still_open);
+    let mut closed = false;
+    let still_open = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_shortcuts_dialog(ui.ctx(), &mut closed)
+    });
+    assert!(!still_open);
+    assert!(!closed);
+
+    let mut about_open = true;
+    let still_open = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_about_dialog(ui.ctx(), &mut about_open)
+    });
+    assert!(still_open);
+    assert!(about_open);
+    let still_open = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_about_dialog(ui.ctx(), &mut about_open)
+    });
+    assert!(still_open);
+    let mut about_closed = false;
+    let still_open = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_about_dialog(ui.ctx(), &mut about_closed)
+    });
+    assert!(!still_open);
+    assert!(!about_closed);
+}
+
+// ----------------------------------------------------------------------
+// Калькулятор маршрутов (headless egui)
+// ----------------------------------------------------------------------
+
+#[test]
+fn route_calculator_renders_no_locations_for_empty_atlas_in_both_tabs() {
+    let ctx = headless_ctx();
+    let mut tab = AtlasTab::new(TabId::new(3));
+    assert!(tab.project.locations.is_empty());
+
+    for route_tab in [RouteTab::Routes, RouteTab::Matrix] {
+        let mut state = default_route_state();
+        state.tab = route_tab;
+        run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab);
+        });
+        assert!(state.open);
+        assert_eq!(state.tab, route_tab);
+        assert_eq!(state.from, None);
+        assert_eq!(state.to, None);
+        assert!(state.routes.is_empty());
+        assert_eq!(state.selected, None);
+        assert_eq!(state.error, None);
+        assert!(!state.calculated);
+        assert_eq!(
+            routes_empty_state(&tab.project, &state),
+            Some(RoutesEmptyState::NoLocations)
+        );
+        assert_eq!(tab.route_highlight, None);
+    }
+    assert!(tab.project.locations.is_empty());
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn route_calculator_syncs_demo_selection_without_calculating_until_requested() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = default_route_state();
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert!(state.open);
+    assert_eq!(state.tab, RouteTab::Routes);
+    assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
+    assert_eq!(state.to, Some(LocationId::from(DEMO_HARBOR_ID)));
+    assert!(!state.calculated);
+    assert!(state.routes.is_empty());
+    assert_eq!(state.selected, None);
+    assert_eq!(state.error, None);
+    assert_eq!(
+        routes_empty_state(&tab.project, &state),
+        Some(RoutesEmptyState::NotCalculated)
+    );
+    assert_eq!(tab.route_highlight, None);
+    assert_eq!(tab.project, demo_project());
+}
+
+#[test]
+fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+    state.calculated = true;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+
+    assert!(state.open);
+    assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
+    assert_eq!(state.to, Some(LocationId::from(DEMO_OBSERVATORY_ID)));
+    assert!(state.calculated);
+    assert_eq!(state.error, None);
+    assert_eq!(state.routes.len(), 2);
+    assert!(state.routes.len() <= MAX_ROUTE_ALTERNATIVES);
+
+    let first = &state.routes[0];
+    assert_eq!(first.from, LocationId::from(DEMO_PASS_ID));
+    assert_eq!(first.to, LocationId::from(DEMO_OBSERVATORY_ID));
+    assert_close(first.total_hours, 48.0);
+    assert_eq!(first.legs.len(), 1);
+    assert_eq!(
+        first.path_ids(),
+        vec![PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]
+    );
+    assert_eq!(first.legs[0].path_id, PathId::from(DEMO_SMUGGLERS_TRAIL_ID));
+    assert_eq!(first.legs[0].from_location, LocationId::from(DEMO_PASS_ID));
+    assert_eq!(
+        first.legs[0].to_location,
+        LocationId::from(DEMO_OBSERVATORY_ID)
+    );
+    assert_close(first.legs[0].hours, 48.0);
+
+    let second = &state.routes[1];
+    assert_eq!(second.from, LocationId::from(DEMO_PASS_ID));
+    assert_eq!(second.to, LocationId::from(DEMO_OBSERVATORY_ID));
+    assert_close(second.total_hours, 80.0);
+    assert_eq!(second.legs.len(), 2);
+    assert_eq!(
+        second.path_ids(),
+        vec![
+            PathId::from(DEMO_SALT_ROAD_ID),
+            PathId::from(DEMO_FORGOTTEN_TRAIL_ID)
+        ]
+    );
+    assert_eq!(second.legs[0].path_id, PathId::from(DEMO_SALT_ROAD_ID));
+    assert_eq!(second.legs[0].from_location, LocationId::from(DEMO_PASS_ID));
+    assert_eq!(second.legs[0].to_location, LocationId::from(DEMO_HARBOR_ID));
+    assert_close(second.legs[0].hours, 72.0);
+    assert_eq!(
+        second.legs[1].path_id,
+        PathId::from(DEMO_FORGOTTEN_TRAIL_ID)
+    );
+    assert_eq!(
+        second.legs[1].from_location,
+        LocationId::from(DEMO_HARBOR_ID)
+    );
+    assert_eq!(
+        second.legs[1].to_location,
+        LocationId::from(DEMO_OBSERVATORY_ID)
+    );
+    assert_close(second.legs[1].hours, 8.0);
+
+    assert_eq!(state.selected, Some(0));
+    assert_eq!(
+        tab.route_highlight,
+        Some(HashSet::from([PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]))
+    );
+    assert_eq!(routes_empty_state(&tab.project, &state), None);
+    assert_eq!(tab.project, demo_project());
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn route_calculator_matrix_tab_renders_and_preserves_route_highlight() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+    state.calculated = true;
+    state.tab = RouteTab::Matrix;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert!(state.open);
+    assert_eq!(state.tab, RouteTab::Matrix);
+    assert_eq!(state.routes.len(), 2);
+    assert_eq!(state.selected, Some(0));
+    assert_eq!(
+        tab.route_highlight,
+        Some(HashSet::from([PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]))
+    );
+
+    // Второй кадр использует кэш матрицы и не сбрасывает выбранный маршрут.
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert_eq!(state.routes.len(), 2);
+    assert_eq!(state.selected, Some(0));
+    assert_eq!(
+        tab.route_highlight,
+        Some(HashSet::from([PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]))
+    );
+    assert_eq!(tab.project, demo_project());
+}
+
+#[test]
+fn route_calculator_recalculates_when_project_changes() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+    state.calculated = true;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert_eq!(state.routes.len(), 2);
+    assert_close(state.routes[0].total_hours, 48.0);
+    assert_close(state.routes[1].total_hours, 80.0);
+    assert_eq!(state.selected, Some(0));
+
+    // Меняем часы тропы контрабандистов: 48 → 60, второй маршрут остаётся 80 ч.
+    let smugglers = tab
+        .project
+        .paths
+        .iter_mut()
+        .find(|path| path.id.as_str() == DEMO_SMUGGLERS_TRAIL_ID)
+        .expect("демо-путь way-smugglers должен существовать");
+    smugglers.travel_hours = 60.0;
+    state.tab = RouteTab::Matrix;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert_eq!(state.tab, RouteTab::Matrix);
+    assert_eq!(state.routes.len(), 2);
+    assert_close(state.routes[0].total_hours, 60.0);
+    assert_close(state.routes[1].total_hours, 80.0);
+    assert_eq!(
+        state.routes[0].path_ids(),
+        vec![PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]
+    );
+    assert_eq!(state.selected, Some(0));
+    assert_eq!(
+        tab.route_highlight,
+        Some(HashSet::from([PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]))
+    );
+}
+
+#[test]
+fn route_calculator_shows_no_route_for_unreachable_direction() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = route_state(DEMO_HARBOR_ID, DEMO_PASS_ID);
+    state.calculated = true;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert!(state.calculated);
+    assert_eq!(state.error, None);
+    assert!(state.routes.is_empty());
+    assert_eq!(state.selected, None);
+    assert_eq!(tab.route_highlight, None);
+    assert_eq!(
+        routes_empty_state(&tab.project, &state),
+        Some(RoutesEmptyState::NoRoute)
+    );
+    assert_eq!(tab.project, demo_project());
+}
+
+#[test]
+fn route_calculator_with_single_location_shows_incomplete_selection_state() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let pass = tab.project.locations[0].clone();
+    tab.project.locations = vec![pass];
+    tab.project.paths.clear();
+    tab.project.notes.clear();
+    tab.project.groups.clear();
+
+    let mut state = default_route_state();
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert!(state.open);
+    assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
+    assert_eq!(state.to, Some(LocationId::from(DEMO_PASS_ID)));
+    assert!(!state.calculated);
+    assert!(state.routes.is_empty());
+    assert_eq!(
+        routes_empty_state(&tab.project, &state),
+        Some(RoutesEmptyState::IncompleteSelection)
+    );
+
+    // Вкладка «Матрица» с одной локацией рисует таблицу 1×1 без паники.
+    state.tab = RouteTab::Matrix;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert_eq!(state.tab, RouteTab::Matrix);
+    assert!(state.open);
+    assert_eq!(
+        routes_empty_state(&tab.project, &state),
+        Some(RoutesEmptyState::IncompleteSelection)
+    );
+}
+
+#[test]
+fn route_calculator_renders_error_state_without_recalculating() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+    let error = RouteError::UnknownSource(LocationId::from("loc-missing"));
+    state.error = Some(error.clone());
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert!(!state.calculated);
+    assert!(state.routes.is_empty());
+    assert_eq!(state.selected, None);
+    assert_eq!(state.error, Some(error.clone()));
+    assert_eq!(
+        routes_empty_state(&tab.project, &state),
+        Some(RoutesEmptyState::Error(error))
+    );
+    assert_eq!(tab.route_highlight, None);
+    assert_eq!(tab.project, demo_project());
+}
+
+#[test]
+fn route_calculator_closed_state_clears_highlight_and_skips_sync() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.set_route_highlight([PathId::from(DEMO_SALT_ROAD_ID)]);
+    let mut state = default_route_state();
+    state.open = false;
+    state.from = Some(LocationId::from("loc-unknown"));
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert!(!state.open);
+    assert_eq!(state.from, Some(LocationId::from("loc-unknown")));
+    assert_eq!(state.to, None);
+    assert!(state.routes.is_empty());
+    assert!(!state.calculated);
+    assert_eq!(tab.route_highlight, None);
+    assert_eq!(tab.project, demo_project());
+}
+
+#[test]
+fn route_calculator_scrolls_many_routes_and_large_matrix_headless() {
+    let ctx = headless_ctx();
+    let project = large_project(24);
+    let mut tab = AtlasTab::with_project(TabId::new(8), project);
+    let mut state = route_state("loc-many-00", "loc-many-23");
+    state.calculated = true;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert!(state.calculated);
+    assert_eq!(state.error, None);
+    assert_eq!(state.routes.len(), 1);
+    assert_eq!(state.routes[0].legs.len(), 23);
+    // 23 ребра с часами 1,2,3,4,5 по кругу: 4×15 + 1 + 2 + 3 = 66.
+    assert_close(state.routes[0].total_hours, 66.0);
+    assert_eq!(state.selected, Some(0));
+    let highlight = tab
+        .route_highlight
+        .as_ref()
+        .expect("выбранный маршрут должен подсвечиваться");
+    assert_eq!(highlight.len(), 23);
+    assert!(highlight.contains(&PathId::from("way-many-00")));
+    assert!(highlight.contains(&PathId::from("way-many-22")));
+
+    state.tab = RouteTab::Matrix;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
+    assert_eq!(state.tab, RouteTab::Matrix);
+    assert_eq!(state.routes.len(), 1);
+    assert_eq!(state.selected, Some(0));
+    assert_eq!(
+        tab.route_highlight
+            .as_ref()
+            .map(|highlight| highlight.len()),
+        Some(23)
+    );
+}
+
+// ----------------------------------------------------------------------
+// Инспектор (headless egui)
+// ----------------------------------------------------------------------
+
+fn inspector_selections() -> Vec<Selection> {
+    let mut multi = HashSet::new();
+    multi.insert(BlockRef::Location(LocationId::from(DEMO_HARBOR_ID)));
+    multi.insert(BlockRef::Location(LocationId::from(DEMO_OBSERVATORY_ID)));
+    multi.insert(BlockRef::Note(NoteId::from(DEMO_SECRET_NOTE_ID)));
+    vec![
+        Selection::None,
+        Selection::Location(LocationId::from(DEMO_PASS_ID)),
+        Selection::Location(LocationId::from(DEMO_OBSERVATORY_ID)),
+        Selection::Anchor(AnchorId::from("pin-pass-north")),
+        Selection::Anchor(AnchorId::from("pin-obs-garden")),
+        Selection::Path(PathId::from(DEMO_SALT_ROAD_ID)),
+        Selection::Path(PathId::from(DEMO_SMUGGLERS_TRAIL_ID)),
+        Selection::Path(PathId::from(DEMO_FORGOTTEN_TRAIL_ID)),
+        Selection::Note(NoteId::from(DEMO_RUMOR_NOTE_ID)),
+        Selection::Note(NoteId::from(DEMO_SECRET_NOTE_ID)),
+        Selection::Group(GroupId::from(DEMO_GROUP_ID)),
+        Selection::Multi(multi),
+    ]
+}
+
+#[test]
+fn show_inspector_renders_every_demo_selection_without_mutating_state() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = InspectorState::default();
+    let expected = demo_project();
+
+    for selection in inspector_selections() {
+        tab.selection = selection.clone();
+        let response = run_ui_cleared(&ctx, screen_input(), |ui| {
+            egui::Panel::right("inspector_test_host")
+                .resizable(false)
+                .exact_size(316.0)
+                .show(ui, |ui| show_inspector(ui, &mut tab, &mut state))
+                .inner
+        });
+        assert_eq!(response.delete_request, None);
+        assert_eq!(tab.selection, selection);
+        assert_eq!(tab.project, expected);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(tab.inline_edit.is_none());
+        assert!(tab.drag.is_none());
+    }
+
+    // Один InspectorState обслуживает несколько вкладок по TabId.
+    let mut second_tab = demo_tab(TabId::new(2));
+    second_tab.selection = Selection::Path(PathId::from(DEMO_FORGOTTEN_TRAIL_ID));
+    let response = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_inspector_panel(ui, &mut second_tab, &mut state)
+    });
+    assert_eq!(response.delete_request, None);
+    assert_eq!(second_tab.project, expected);
+    assert_eq!(second_tab.history.undo_len(), 0);
+}
+
+#[test]
+fn show_inspector_panel_renders_empty_atlas_and_stale_selections_headless() {
+    let ctx = headless_ctx();
+    let mut tab = AtlasTab::new(TabId::new(4));
+    let mut state = InspectorState::default();
+
+    let mut stale_multi = HashSet::new();
+    stale_multi.insert(BlockRef::Location(LocationId::from("loc-missing")));
+    stale_multi.insert(BlockRef::Note(NoteId::from("note-missing")));
+    let selections = [
+        Selection::None,
+        Selection::Location(LocationId::from("loc-missing")),
+        Selection::Anchor(AnchorId::from("pin-missing")),
+        Selection::Path(PathId::from("way-missing")),
+        Selection::Note(NoteId::from("note-missing")),
+        Selection::Group(GroupId::from("grp-missing")),
+        Selection::Multi(stale_multi),
+    ];
+    for selection in selections {
+        tab.selection = selection;
+        let response = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_inspector_panel(ui, &mut tab, &mut state)
+        });
+        assert_eq!(response.delete_request, None);
+        assert!(tab.project.locations.is_empty());
+        assert!(tab.project.paths.is_empty());
+        assert!(tab.project.notes.is_empty());
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    // Узкое окно (≤ 1240 px): панель 294 px, обзор пустого атласа.
+    tab.selection = Selection::None;
+    let response = run_ui_cleared(&ctx, screen_input_size(1100.0, 700.0), |ui| {
+        show_inspector_panel(ui, &mut tab, &mut state)
+    });
+    assert_eq!(response.delete_request, None);
+    assert!(tab.project.locations.is_empty());
+}
+
+fn large_project(location_count: usize) -> Project {
+    let demo = demo_project();
+    let template = &demo.locations[0];
+    let group_id = GroupId::from("grp-large");
+    let mut locations = Vec::with_capacity(location_count);
+    let mut notes = Vec::with_capacity(location_count);
+    let mut paths = Vec::with_capacity(location_count.saturating_sub(1));
+
+    for index in 0..location_count {
+        let mut location = template.clone();
+        location.id = LocationId::from(format!("loc-many-{index:02}"));
+        location.title = format!("Локация {}", index + 1);
+        location.description = format!("Описание большой локации номер {}.", index + 1);
+        location.x = (index % 8) as f32 * 280.0;
+        location.y = (index / 8) as f32 * 240.0;
+        location.anchors = (0..4)
+            .map(|anchor_index| Anchor {
+                id: AnchorId::from(format!("pin-many-{index:02}-{anchor_index}")),
+                name: format!("Точка {}", anchor_index + 1),
+                u: 0.2 + 0.2 * anchor_index as f32,
+                v: 0.25 + 0.15 * (anchor_index % 2) as f32,
+            })
+            .collect();
+        location.group_id = if index < 20 {
+            Some(group_id.clone())
+        } else {
+            None
+        };
+        locations.push(location);
+
+        let tone = match index % 3 {
+            0 => NoteTone::Parchment,
+            1 => NoteTone::Ink,
+            _ => NoteTone::Wine,
+        };
+        let attachment = if index == 0 {
+            Some(NoteAttachment {
+                location_id: LocationId::from("loc-many-00"),
+                u: 0.1,
+                v: 0.2,
+            })
+        } else {
+            None
+        };
+        notes.push(Note {
+            id: NoteId::from(format!("note-many-{index:02}")),
+            x: 40.0 + index as f32 * 12.0,
+            y: 60.0 + index as f32 * 8.0,
+            tone,
+            title: format!("Заметка {}", index + 1),
+            text: format!("Текст заметки номер {}.", index + 1),
+            z_index: DEFAULT_BLOCK_Z,
+            group_id: if index < 20 {
+                Some(group_id.clone())
+            } else {
+                None
+            },
+            attachment,
+        });
+    }
+
+    for index in 0..location_count.saturating_sub(1) {
+        let hours = (index % 5 + 1) as f32;
+        let (shape, routing) = match index % 3 {
+            0 => (PathShape::Curved, PathRouting::Over),
+            1 => (PathShape::Flex, PathRouting::Over),
+            _ => (PathShape::Angular, PathRouting::Around),
+        };
+        let kind = match index % 3 {
+            0 => PathKind::Road,
+            1 => PathKind::Trail,
+            _ => PathKind::Secret,
+        };
+        let waypoints = if shape == PathShape::Curved {
+            Vec::new()
+        } else {
+            vec![
+                PathWaypoint {
+                    along: 0.33,
+                    across: 0.12,
+                },
+                PathWaypoint {
+                    along: 0.67,
+                    across: -0.12,
+                },
+            ]
+        };
+        paths.push(Path {
+            id: PathId::from(format!("way-many-{index:02}")),
+            from: AnchorId::from(format!("pin-many-{index:02}-1")),
+            to: AnchorId::from(format!("pin-many-{:02}-2", index + 1)),
+            name: format!("Тракт {}", index + 1),
+            duration: format!("{hours} ч"),
+            travel_hours: hours,
+            kind,
+            shape,
+            routing,
+            bend: 0.1,
+            waypoints,
+            description: format!("Описание пути номер {}.", index + 1),
+            z_index: DEFAULT_PATH_Z,
+        });
+    }
+
+    Project {
+        title: "Большой атлас".to_owned(),
+        locations,
+        paths,
+        notes,
+        groups: vec![Group {
+            id: group_id,
+            name: "Большая группа".to_owned(),
+            color: GroupColor::Violet,
+        }],
+    }
+}
+
+#[test]
+fn show_inspector_panel_handles_large_project_and_scrolling_headless() {
+    let ctx = headless_ctx();
+    let mut tab = AtlasTab::with_project(TabId::new(9), large_project(48));
+    let expected = tab.project.clone();
+    let mut state = InspectorState::default();
+
+    let mut multi_blocks = HashSet::new();
+    for index in 0..6 {
+        let location_id = LocationId::from(format!("loc-many-{index:02}"));
+        multi_blocks.insert(BlockRef::Location(location_id));
+        let note_id = NoteId::from(format!("note-many-{index:02}"));
+        multi_blocks.insert(BlockRef::Note(note_id));
+    }
+    let selections = [
+        Selection::None,
+        Selection::Location(LocationId::from("loc-many-00")),
+        Selection::Location(LocationId::from("loc-many-40")),
+        Selection::Anchor(AnchorId::from("pin-many-10-2")),
+        Selection::Path(PathId::from("way-many-00")),
+        Selection::Path(PathId::from("way-many-01")),
+        Selection::Path(PathId::from("way-many-02")),
+        Selection::Note(NoteId::from("note-many-00")),
+        Selection::Note(NoteId::from("note-many-30")),
+        Selection::Group(GroupId::from("grp-large")),
+        Selection::Multi(multi_blocks),
+    ];
+    for selection in selections {
+        tab.selection = selection.clone();
+        let response = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_inspector_panel(ui, &mut tab, &mut state)
+        });
+        assert_eq!(response.delete_request, None);
+        assert_eq!(tab.selection, selection);
+        assert_eq!(tab.project, expected);
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    // Повторный кадр выбранной группы и узкое окно с большим проектом.
+    tab.selection = Selection::Group(GroupId::from("grp-large"));
+    let response = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_inspector_panel(ui, &mut tab, &mut state)
+    });
+    assert_eq!(response.delete_request, None);
+    tab.selection = Selection::None;
+    let response = run_ui_cleared(&ctx, screen_input_size(1100.0, 700.0), |ui| {
+        show_inspector_panel(ui, &mut tab, &mut state)
+    });
+    assert_eq!(response.delete_request, None);
+    assert_eq!(tab.project, expected);
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+// ----------------------------------------------------------------------
+// QA12-07: взаимодействие с инспектором, калькулятором и общие helpers
+// ----------------------------------------------------------------------
+
+struct FrameOutput {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    texture_ids_set: Vec<egui::TextureId>,
+}
+
+struct TextShapeInfo {
+    text: String,
+    pos: Pos2,
+    size: Vec2,
+}
+
+fn run_ui_frame<R>(
+    ctx: &Context,
+    input: RawInput,
+    mut run: impl FnMut(&mut Ui) -> R,
+) -> (R, FrameOutput) {
+    let mut result = None;
+    let mut output = ctx.run_ui(input, |ui| {
+        result = Some(run(ui));
+    });
+    let texture_ids_set: Vec<egui::TextureId> = output.textures_delta.set.keys().copied().collect();
+    let shapes = std::mem::take(&mut output.shapes);
+    output.textures_delta.clear();
+    (
+        result.expect("run_ui must invoke the closure exactly once"),
+        FrameOutput {
+            shapes,
+            texture_ids_set,
+        },
+    )
+}
+
+fn visit_shape(shape: &egui::Shape, visit: &mut impl FnMut(&egui::Shape)) {
+    visit(shape);
+    if let egui::Shape::Vec(children) = shape {
+        for child in children {
+            visit_shape(child, visit);
+        }
+    }
+}
+
+fn text_shape_positions(shapes: &[egui::epaint::ClippedShape]) -> Vec<TextShapeInfo> {
+    let mut out = Vec::new();
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                out.push(TextShapeInfo {
+                    text: text.galley.text().to_owned(),
+                    pos: text.pos,
+                    size: text.galley.size(),
+                });
+            }
+        });
+    }
+    out
+}
+
+fn textured_meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::TextureId, Rect, Rect)> {
+    let mut out = Vec::new();
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Mesh(mesh) = shape
+                && let Some(first) = mesh.vertices.first()
+            {
+                let mut min = first.pos;
+                let mut max = first.pos;
+                let mut uv_min = first.uv;
+                let mut uv_max = first.uv;
+                for vertex in &mesh.vertices {
+                    min.x = min.x.min(vertex.pos.x);
+                    min.y = min.y.min(vertex.pos.y);
+                    max.x = max.x.max(vertex.pos.x);
+                    max.y = max.y.max(vertex.pos.y);
+                    uv_min.x = uv_min.x.min(vertex.uv.x);
+                    uv_min.y = uv_min.y.min(vertex.uv.y);
+                    uv_max.x = uv_max.x.max(vertex.uv.x);
+                    uv_max.y = uv_max.y.max(vertex.uv.y);
+                }
+                out.push((
+                    mesh.texture_id,
+                    Rect::from_min_max(min, max),
+                    Rect::from_min_max(uv_min, uv_max),
+                ));
+            }
+        });
+    }
+    out
+}
+
+fn input_field_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+    let fill = palette().input_bg;
+    let mut rects = Vec::new();
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(rect_shape) = shape
+                && rect_shape.fill == fill
+                && rect_shape.rect.width() > 100.0
+                && ((rect_shape.rect.height() - FIELD_HEIGHT).abs() < 0.5
+                    || rect_shape.rect.height() >= 60.0)
+            {
+                rects.push(rect_shape.rect);
+            }
+        });
+    }
+    rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    rects
+}
+
+fn pointer_button_event(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn key_event(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn text_event(text: &str) -> Event {
+    Event::Text(text.to_owned())
+}
+
+fn tall_screen_input() -> RawInput {
+    screen_input_size(1440.0, 1600.0)
+}
+
+fn raw_events_tall(events: Vec<Event>) -> RawInput {
+    RawInput {
+        events,
+        ..tall_screen_input()
+    }
+}
+
+fn inspector_frame(
+    ctx: &Context,
+    input: RawInput,
+    tab: &mut AtlasTab,
+    state: &mut InspectorState,
+) -> (InspectorResponse, FrameOutput) {
+    run_ui_frame(ctx, input, |ui| {
+        egui::Panel::right("inspector_interaction_host")
+            .resizable(false)
+            .exact_size(316.0)
+            .show(ui, |ui| show_inspector(ui, tab, state))
+            .inner
+    })
+}
+
+fn click_inspector(
+    ctx: &Context,
+    pos: Pos2,
+    tab: &mut AtlasTab,
+    state: &mut InspectorState,
+) -> FrameOutput {
+    let press = raw_events_tall(vec![
+        Event::PointerMoved(pos),
+        pointer_button_event(pos, true),
+    ]);
+    let _ = inspector_frame(ctx, press, tab, state);
+    let release = raw_events_tall(vec![pointer_button_event(pos, false)]);
+    inspector_frame(ctx, release, tab, state).1
+}
+
+fn type_into_focused(
+    ctx: &Context,
+    text: &str,
+    tab: &mut AtlasTab,
+    state: &mut InspectorState,
+) -> FrameOutput {
+    let select_all = raw_events_tall(vec![key_event(Key::A, Modifiers::COMMAND)]);
+    let _ = inspector_frame(ctx, select_all, tab, state);
+    let typed = raw_events_tall(vec![text_event(text)]);
+    inspector_frame(ctx, typed, tab, state).1
+}
+
+fn demo_location<'a>(tab: &'a AtlasTab, id: &str) -> &'a Location {
+    tab.project
+        .locations
+        .iter()
+        .find(|location| location.id.as_str() == id)
+        .expect("demo location must exist")
+}
+
+fn demo_note<'a>(tab: &'a AtlasTab, id: &str) -> &'a Note {
+    tab.project
+        .notes
+        .iter()
+        .find(|note| note.id.as_str() == id)
+        .expect("demo note must exist")
+}
+
+fn demo_path<'a>(tab: &'a AtlasTab, id: &str) -> &'a Path {
+    tab.project
+        .paths
+        .iter()
+        .find(|path| path.id.as_str() == id)
+        .expect("demo path must exist")
+}
+
+fn demo_group<'a>(tab: &'a AtlasTab, id: &str) -> &'a Group {
+    tab.project
+        .groups
+        .iter()
+        .find(|group| group.id.as_str() == id)
+        .expect("demo group must exist")
+}
+
+fn thumbnail_rgba(width: u32, height: u32) -> Vec<u8> {
+    [200_u8, 120, 60, 255].repeat((width * height) as usize)
+}
+
+fn wheel_events(delta_y: f32, modifiers: Modifiers) -> Vec<Event> {
+    vec![
+        Event::ModifiersChanged(modifiers),
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0.0, delta_y),
+            phase: TouchPhase::Move,
+            source: MouseWheelSource::Unknown,
+            modifiers,
+        },
+    ]
+}
+
+fn route_frame_at(
+    ctx: &Context,
+    time: f64,
+    mut input: RawInput,
+    state: &mut RouteDialogState,
+    tab: &mut AtlasTab,
+) -> FrameOutput {
+    input.time = Some(time);
+    run_ui_frame(ctx, input, |ui| {
+        show_route_calculator(ui.ctx(), state, tab);
+    })
+    .1
+}
+
+fn assert_same_public_route_state(actual: &RouteDialogState, expected: &RouteDialogState) {
+    assert_eq!(actual.open, expected.open);
+    assert_eq!(actual.tab, expected.tab);
+    assert_eq!(actual.from, expected.from);
+    assert_eq!(actual.to, expected.to);
+    assert_eq!(actual.routes, expected.routes);
+    assert_eq!(actual.selected, expected.selected);
+    assert_eq!(actual.error, expected.error);
+    assert_eq!(actual.calculated, expected.calculated);
+}
+
+fn matrix_body_rect(shapes: &[egui::epaint::ClippedShape]) -> Rect {
+    let mut found = None;
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(rect_shape) = shape
+                && (rect_shape.rect.height() - 340.0).abs() < 1.0
+                && rect_shape.rect.width() > 300.0
+            {
+                found = Some(rect_shape.rect);
+            }
+        });
+    }
+    found.expect("matrix body rect must be painted")
+}
+
+fn matrix_header_positions(shapes: &[egui::epaint::ClippedShape]) -> (Pos2, Pos2) {
+    let mut positions: Vec<Pos2> = text_shape_positions(shapes)
+        .into_iter()
+        .filter(|shape| shape.text == "Локация 1")
+        .map(|shape| shape.pos)
+        .collect();
+    assert!(
+        positions.len() >= 2,
+        "expected matrix row and column headers, got {positions:?}"
+    );
+    positions.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let row = positions[0];
+    let col = *positions.last().expect("at least two headers");
+    (row, col)
+}
+
+fn matrix_scrollbar_thumbs(shapes: &[egui::epaint::ClippedShape]) -> (Rect, Rect) {
+    let mut horizontal = None;
+    let mut vertical = None;
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(rect_shape) = shape {
+                let rect = rect_shape.rect;
+                if (rect.height() - 4.0).abs() < 0.01 && rect.width() >= 18.0 {
+                    horizontal = Some(rect);
+                } else if (rect.width() - 4.0).abs() < 0.01 && rect.height() >= 18.0 {
+                    vertical = Some(rect);
+                }
+            }
+        });
+    }
+    (
+        horizontal.expect("horizontal scrollbar thumb must be painted"),
+        vertical.expect("vertical scrollbar thumb must be painted"),
+    )
+}
+
+fn bend_track_segment(shapes: &[egui::epaint::ClippedShape]) -> (Pos2, Pos2) {
+    let color = palette().line_strong;
+    let mut found = None;
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::LineSegment { points, stroke } = shape
+                && (stroke.width - 4.0).abs() < 0.01
+                && stroke.color == color
+                && (points[0].y - points[1].y).abs() < 0.01
+            {
+                found = Some((points[0], points[1]));
+            }
+        });
+    }
+    found.expect("enabled bend slider track must be painted")
+}
+
+fn tiny_png(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(width, height, image::Rgba(color));
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut cursor, image::ImageFormat::Png)
+        .expect("test PNG must encode");
+    cursor.into_inner()
+}
+
+#[test]
+fn inspector_tab_transition_commits_title_and_commit_pending_commits_description() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+
+    let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(response.delete_request, None);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(
+        fields.len() >= 2,
+        "title and description fields must render"
+    );
+    let title_rect = fields[0];
+    let desc_rect = fields[1];
+    assert_close(title_rect.height(), FIELD_HEIGHT);
+    assert!(desc_rect.height() > title_rect.height());
+    assert_close(title_rect.width(), desc_rect.width());
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let new_title = "Перевал Ветров";
+    let typed = type_into_focused(&ctx, new_title, &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+    assert_eq!(tab.history.undo_len(), 0);
+    assert!(
+        text_shape_positions(&typed.shapes)
+            .iter()
+            .any(|shape| shape.text == new_title)
+    );
+
+    // Tab commits the first field and moves focus to the description field.
+    let _ = inspector_frame(
+        &ctx,
+        raw_events_tall(vec![key_event(Key::Tab, Modifiers::NONE)]),
+        &mut tab,
+        &mut state,
+    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, new_title);
+    assert_eq!(tab.history.undo_len(), 1);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Горный тракт и застава на границе королевства."
+    );
+
+    let new_description = "Новое описание перевала для проверки коммита.";
+    let typed_desc = type_into_focused(&ctx, new_description, &mut tab, &mut state);
+    assert!(
+        text_shape_positions(&typed_desc.shapes)
+            .iter()
+            .any(|shape| shape.text == new_description)
+    );
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Горный тракт и застава на границе королевства."
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        new_description
+    );
+    assert_eq!(tab.history.undo_len(), 2);
+    assert!(
+        !state.commit_pending(&mut tab),
+        "second commit has no draft"
+    );
+}
+
+#[test]
+fn inspector_click_transition_commits_previous_field_and_cancel_pending_discards_draft() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let desc_rect = fields[1];
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Старый перевал Севера", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+
+    // Clicking another text field commits the previous field's draft.
+    let _ = click_inspector(&ctx, desc_rect.center(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).title,
+        "Старый перевал Севера"
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "Черновик описания", &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Горный тракт и застава на границе королевства."
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+
+    state.cancel_pending(tab.tab_id);
+    assert!(
+        !state.commit_pending(&mut tab),
+        "cancel_pending must drop the draft"
+    );
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Горный тракт и застава на границе королевства."
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(
+        !text_shape_positions(&frame.shapes)
+            .iter()
+            .any(|shape| shape.text.contains("Черновик описания"))
+    );
+    state.cancel_pending(TabId::new(999));
+}
+
+#[test]
+fn inspector_collapsing_section_commits_title_draft() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(!fields.is_empty());
+    let title_rect = fields[0];
+    let header = text_shape_positions(&frame.shapes)
+        .into_iter()
+        .find(|shape| shape.text == "НАЗВАНИЕ И ОПИСАНИЕ")
+        .expect("location.main section header must render");
+    let header_click = pos2(header.pos.x + 24.0, header.pos.y + header.size.y * 0.5);
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Свёрнутый перевал", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+    assert_eq!(tab.history.undo_len(), 0);
+
+    let _ = click_inspector(&ctx, header_click, &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Свёрнутый перевал");
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(
+        !state.commit_pending(&mut tab),
+        "collapsing must already commit the draft"
+    );
+
+    let (_, collapsed) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let texts = text_shape_positions(&collapsed.shapes);
+    assert!(
+        texts
+            .iter()
+            .any(|shape| shape.text == "НАЗВАНИЕ И ОПИСАНИЕ")
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|shape| shape.text == "Название на табличке")
+    );
+    assert!(
+        !input_field_rects(&collapsed.shapes)
+            .iter()
+            .any(|rect| (rect.top() - title_rect.top()).abs() < 1.0)
+    );
+}
+
+#[test]
+fn inspector_switching_tab_without_commit_pending_discards_previous_draft() {
+    let ctx = headless_ctx();
+    let mut tab_one = demo_tab(TabId::new(1));
+    tab_one.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut tab_two = demo_tab(TabId::new(2));
+    tab_two.selection = Selection::Location(LocationId::from(DEMO_HARBOR_ID));
+    let mut state = InspectorState::default();
+
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab_one, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(!fields.is_empty());
+    let _ = click_inspector(&ctx, fields[0].center(), &mut tab_one, &mut state);
+    let _ = type_into_focused(&ctx, "Черновик первой вкладки", &mut tab_one, &mut state);
+    assert_eq!(
+        demo_location(&tab_one, DEMO_PASS_ID).title,
+        "Старый перевал"
+    );
+
+    // Switching the active tab without commit_pending drops the old tab's draft.
+    let _ = inspector_frame(&ctx, tall_screen_input(), &mut tab_two, &mut state);
+    assert_eq!(
+        demo_location(&tab_one, DEMO_PASS_ID).title,
+        "Старый перевал"
+    );
+    assert_eq!(tab_one.history.undo_len(), 0);
+    assert!(!state.commit_pending(&mut tab_one));
+
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab_one, &mut state);
+    assert_eq!(
+        demo_location(&tab_one, DEMO_PASS_ID).title,
+        "Старый перевал"
+    );
+    assert_eq!(tab_one.history.undo_len(), 0);
+    assert!(
+        !text_shape_positions(&frame.shapes)
+            .iter()
+            .any(|shape| shape.text.contains("Черновик первой вкладки"))
+    );
+}
+
+#[test]
+fn inspector_limits_title_and_description_lengths_before_commit() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let long_description = "Д".repeat(MAX_TEXT_CHARS + 50);
+    let expected_description: String = long_description.chars().take(MAX_TEXT_CHARS).collect();
+    tab.project.locations[0].description = long_description;
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID)
+            .description
+            .chars()
+            .count(),
+        MAX_TEXT_CHARS + 50,
+        "rendering must not mutate the project"
+    );
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let desc_rect = fields[1];
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let too_long = "Ж".repeat(MAX_TITLE_CHARS + 50);
+    let expected_title: String = too_long.chars().take(MAX_TITLE_CHARS).collect();
+    let typed = type_into_focused(&ctx, &too_long, &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+    let title_shape = text_shape_positions(&typed.shapes)
+        .into_iter()
+        .map(|shape| shape.text)
+        .find(|text| text.starts_with('Ж'))
+        .expect("typed title must be painted");
+    assert_eq!(title_shape.chars().count(), MAX_TITLE_CHARS);
+    assert_eq!(title_shape, expected_title);
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, expected_title);
+
+    // Focusing a description longer than MAX_TEXT_CHARS trims the draft buffer.
+    let _ = click_inspector(&ctx, desc_rect.center(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID)
+            .description
+            .chars()
+            .count(),
+        MAX_TEXT_CHARS + 50
+    );
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        expected_description
+    );
+    assert_eq!(tab.history.undo_len(), 2);
+}
+
+#[test]
+fn inspector_bend_slider_uses_min_and_max_bend_and_commits_value() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Path(PathId::from(DEMO_SALT_ROAD_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let (left, right) = bend_track_segment(&frame.shapes);
+    assert_close(left.y, right.y);
+    assert!(right.x > left.x + 20.0);
+
+    let path_bend = |tab: &AtlasTab| -> f32 {
+        tab.project
+            .paths
+            .iter()
+            .find(|path| path.id.as_str() == DEMO_SALT_ROAD_ID)
+            .expect("demo path must exist")
+            .bend
+    };
+    assert_close(path_bend(&tab), -0.2);
+    assert_close(MIN_BEND, -0.6);
+    assert_close(MAX_BEND, 0.6);
+
+    let _ = click_inspector(&ctx, left, &mut tab, &mut state);
+    assert_close(path_bend(&tab), MIN_BEND);
+    assert_eq!(tab.history.undo_len(), 1);
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert!(
+        text_shape_positions(&frame.shapes)
+            .iter()
+            .any(|shape| shape.text == "-60")
+    );
+
+    let _ = click_inspector(&ctx, right, &mut tab, &mut state);
+    assert_close(path_bend(&tab), MAX_BEND);
+    assert_eq!(tab.history.undo_len(), 2);
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert!(
+        text_shape_positions(&frame.shapes)
+            .iter()
+            .any(|shape| shape.text == "+60")
+    );
+
+    let middle = pos2((left.x + right.x) * 0.5, left.y);
+    let _ = click_inspector(&ctx, middle, &mut tab, &mut state);
+    assert_close(path_bend(&tab), 0.0);
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_overview_handles_max_length_description_without_hanging() {
+    let ctx = headless_ctx();
+    let mut project = demo_project();
+    project.locations[0].description = "Длинное описание локации. ".repeat(800);
+    assert!(project.locations[0].description.chars().count() >= MAX_TEXT_CHARS);
+    let mut tab = AtlasTab::with_project(TabId::new(11), project);
+    tab.selection = Selection::None;
+    let mut state = InspectorState::default();
+
+    let started = Instant::now();
+    let (response, frame) = inspector_frame(&ctx, screen_input(), &mut tab, &mut state);
+    let elapsed = started.elapsed();
+    assert_eq!(response.delete_request, None);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "overview with a long description took {elapsed:?}"
+    );
+    let texts = text_shape_positions(&frame.shapes);
+    let truncated_sub = texts
+        .iter()
+        .find(|shape| shape.text.starts_with("2 точки · ") && shape.text.contains('…'));
+    assert!(
+        truncated_sub.is_some(),
+        "long location description must be elided in the overview row"
+    );
+    let truncated_sub = truncated_sub.expect("checked above");
+    assert!(truncated_sub.text.chars().count() < 400);
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn inspector_overview_creates_and_paints_thumbnail_texture_headless() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let Some(asset) = tab.assets.get_mut(&pass_image) else {
+        panic!("demo asset must exist");
+    };
+    asset.thumbnail = Some(Arc::new(DecodedImage::new(2, 2, rgba)));
+    let mut state = InspectorState::default();
+
+    let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(response.delete_request, None);
+    let textured = textured_meshes(&frame.shapes);
+    assert_eq!(
+        textured.len(),
+        1,
+        "only the location with a thumbnail must paint a textured mesh"
+    );
+    let (thumb_id, thumb_rect, uv) = textured[0];
+    assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+    assert!((10.0..40.0).contains(&thumb_rect.width()));
+    assert!((10.0..40.0).contains(&thumb_rect.height()));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1600.0));
+    assert!(screen.contains(thumb_rect.min));
+    assert!(screen.contains(thumb_rect.max));
+    assert!(
+        frame.texture_ids_set.contains(&thumb_id),
+        "thumbnail texture must be uploaded on first paint"
+    );
+    assert!(format!("{state:?}").contains("thumbnails: 1"));
+
+    let (_, second) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let textured_again = textured_meshes(&second.shapes);
+    assert_eq!(textured_again.len(), 1);
+    assert_eq!(textured_again[0].0, thumb_id);
+    assert!(
+        !second.texture_ids_set.contains(&thumb_id),
+        "cached thumbnail must not be uploaded again"
+    );
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn inspector_overview_ignores_invalid_thumbnail_without_panicking() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let Some(asset) = tab.assets.get_mut(&pass_image) else {
+        panic!("demo asset must exist");
+    };
+    asset.thumbnail = Some(Arc::new(DecodedImage::new(2, 2, vec![255, 0, 0, 255])));
+    let mut state = InspectorState::default();
+
+    let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(response.delete_request, None);
+    assert!(
+        textured_meshes(&frame.shapes).is_empty(),
+        "invalid RGBA thumbnail must fall back to the letter icon"
+    );
+    assert!(!format!("{state:?}").contains("thumbnails: 1"));
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn inspector_density_tokens_keep_compact_rows_and_widths() {
+    assert_eq!(DENSE_ROW_HEIGHT, 32.0);
+    assert_eq!(FIELD_HEIGHT, 32.0);
+    assert_eq!(BUTTON_HEIGHT, 32.0);
+    assert_eq!(LEDGER_HEIGHT, 32.0);
+    assert_eq!(InspectorDensity::WIDE.dense_row_height, 32.0);
+    assert_eq!(InspectorDensity::NARROW.dense_row_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.ledger_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.field_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.button_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.width, 316.0);
+    assert_eq!(InspectorDensity::NARROW.width, 294.0);
+    assert_eq!(InspectorDensity::WIDE.side_padding, 14.0);
+    assert_eq!(InspectorDensity::NARROW.side_padding, 12.0);
+    assert_eq!(
+        InspectorDensity::for_window_width(1440.0),
+        InspectorDensity::WIDE
+    );
+    assert_eq!(
+        InspectorDensity::for_window_width(1100.0),
+        InspectorDensity::NARROW
+    );
+}
+
+#[test]
+fn widget_helpers_format_titles_labels_and_truncate_long_text() {
+    assert_eq!(display_title(""), "Без названия");
+    assert_eq!(display_title("   \t\n"), "Без названия");
+    assert_eq!(display_title("  Старый перевал  "), "Старый перевал");
+    assert_eq!(display_title("Северная гавань"), "Северная гавань");
+    assert_eq!(
+        display_title("\u{2003}Обсерватория\u{2003}"),
+        "Обсерватория"
+    );
+
+    let ctx = headless_ctx();
+    let font = egui::FontId::new(12.0, FontRole::Sans.family());
+    let long_text = "Очень длинное описание пути. ".repeat(800);
+    let (results, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+        let painter = ui.painter().clone();
+        let empty = truncate_text(&painter, "", font.clone(), 100.0);
+        let short = truncate_text(&painter, "Старый перевал", font.clone(), 300.0);
+        let long = truncate_text(&painter, &long_text, font.clone(), 90.0);
+        let huge_source = "Д".repeat(MAX_TEXT_CHARS);
+        let started = Instant::now();
+        let huge = truncate_text(&painter, &huge_source, font.clone(), 120.0);
+        let elapsed = started.elapsed();
+        field_label(ui, "Название на табличке");
+        (empty, short, long, huge, elapsed)
+    });
+    let (empty, short, long, huge, elapsed) = results;
+    assert_eq!(empty, "");
+    assert_eq!(short, "Старый перевал");
+    assert_ne!(long, long_text);
+    assert!(long.contains('…'));
+    assert!(!long.contains('\n'));
+    assert!(long.chars().count() < long_text.chars().count());
+    assert!(huge.contains('…'));
+    assert!(huge.chars().count() < MAX_TEXT_CHARS);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "truncate_text must stay linear, took {elapsed:?}"
+    );
+    assert!(
+        text_shape_positions(&frame.shapes)
+            .iter()
+            .any(|shape| shape.text == "Название на табличке")
+    );
+}
+
+#[test]
+fn asset_id_helpers_match_inserted_assets_and_are_deterministic() {
+    let bytes = tiny_png(2, 2, [12, 34, 56, 255]);
+    let other = tiny_png(3, 2, [12, 34, 56, 255]);
+    assert_ne!(bytes, other);
+    let hash = content_hash(&bytes);
+    let from_hash = asset_id_from_hash(&hash);
+    let from_bytes = asset_id_for_bytes(&bytes);
+    assert_eq!(from_bytes, from_hash);
+    assert_eq!(from_bytes.as_str(), format!("asset-{hash}"));
+    assert_eq!(from_bytes, asset_id_for_bytes(&bytes));
+    assert_ne!(from_bytes, asset_id_for_bytes(&other));
+
+    let mut store = AssetStore::default();
+    let data_url = encode_data_url("image/png", &bytes);
+    let inserted = insert_image_from_bytes(&mut store, &data_url, &bytes)
+        .expect("valid PNG bytes must be inserted");
+    assert_eq!(inserted, from_bytes);
+    assert_eq!(store.len(), 1);
+    let asset = &store[&inserted];
+    assert_eq!(asset.id, from_bytes);
+    assert_eq!(asset.content_hash, hash);
+    assert_eq!(find_asset_by_hash(&store, &hash), Some(from_bytes.clone()));
+    let again = insert_image_from_bytes(&mut store, &data_url, &bytes)
+        .expect("deduplicated insert must reuse the ID");
+    assert_eq!(again, from_bytes);
+    assert_eq!(store.len(), 1);
+}
+
+#[test]
+fn route_calculator_matrix_wheel_scrolls_horizontally_with_shift_and_vertically_without() {
+    let ctx = headless_ctx();
+    let expected_project = large_project(24);
+    let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
+    let mut state = default_route_state();
+    state.tab = RouteTab::Matrix;
+    // Первый кадр Window — sizing pass, затем fade-in (animation_time = 0.2 c);
+    // продвигаем время, чтобы к третьему кадру непрозрачность стала 1.0.
+    let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
+    let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
+    let warm = route_frame_at(&ctx, 2.0, screen_input(), &mut state, &mut tab);
+    let hover = matrix_body_rect(&warm.shapes).center();
+    let _ = route_frame_at(
+        &ctx,
+        3.0,
+        input_with_events(vec![Event::PointerMoved(hover)]),
+        &mut state,
+        &mut tab,
+    );
+    let settled = route_frame_at(&ctx, 4.0, screen_input(), &mut state, &mut tab);
+    let (row0, col0) = matrix_header_positions(&settled.shapes);
+    let baseline = state.clone();
+
+    let shifted = route_frame_at(
+        &ctx,
+        5.0,
+        input_with_events(wheel_events(-6.0, Modifiers::SHIFT)),
+        &mut state,
+        &mut tab,
+    );
+    assert_ne!(state, baseline, "Shift+wheel must update matrix_scroll");
+    assert_same_public_route_state(&state, &baseline);
+    let (row1, col1) = matrix_header_positions(&shifted.shapes);
+    assert_close(col1.x, col0.x - 6.0);
+    assert_close(col1.y, col0.y);
+    assert_close(row1.x, row0.x);
+    assert_close(row1.y, row0.y);
+
+    let after_shift = state.clone();
+    let scrolled = route_frame_at(
+        &ctx,
+        6.0,
+        input_with_events(wheel_events(-6.0, Modifiers::NONE)),
+        &mut state,
+        &mut tab,
+    );
+    assert_ne!(state, after_shift, "wheel must update matrix_scroll");
+    assert_same_public_route_state(&state, &after_shift);
+    let (row2, col2) = matrix_header_positions(&scrolled.shapes);
+    assert_close(row2.y, row1.y - 6.0);
+    assert_close(row2.x, row1.x);
+    assert_close(col2.x, col1.x);
+    assert_close(col2.y, col1.y);
+    assert_eq!(tab.project, expected_project);
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+// ======================================================================
+// Task 11 (QA): окно сохранения, шапка окна, тулбар и статусы.
+// ======================================================================
+
+mod task11_ui_tests {
+    use std::path::{Path, PathBuf};
+
+    use egui::{Context, Event};
+
+    use crate::app::{AppUiState, AtlasTab, SaveState, TabId, TabSet, set_project_title};
+    use crate::assets::{AssetStatus, encode_avif_rgba, encode_data_url};
+    use crate::demo::{DEMO_TITLE, demo_tab};
+    use crate::model::MAX_TITLE_CHARS;
+    use crate::persistence::{ProjectFile, read_project_file};
+    use crate::theme::StatusKind;
+    use crate::ui::*;
+
+    use super::{
+        escape_event, headless_ctx, input_with_events, pointer_button_event, run_ui_cleared,
+        run_ui_frame, screen_input, screen_input_size, text_shape_positions,
+    };
+
+    // ------------------------------------------------------------------
+    // file_slug
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_file_slug_transliterates_cyrillic_and_normalizes_separators() {
+        assert_eq!(file_slug("Земли Семи Ветров"), "zemli-semi-vetrov");
+        assert_eq!(file_slug("Старый перевал"), "staryy-pereval");
+        assert_eq!(
+            file_slug("Подземелья и драконы: Том 2!"),
+            "podzemelya-i-drakony-tom-2"
+        );
+        assert_eq!(file_slug("  !!! Привет, мир!!!  "), "privet-mir");
+        assert_eq!(file_slug("Ёлки-палки"), "elki-palki");
+        assert_eq!(file_slug("Dragon's Lair 2026"), "dragon-s-lair-2026");
+        assert_eq!(file_slug("  DRAGON  2026  "), "dragon-2026");
+        assert_eq!(file_slug("---Hello---World---"), "hello-world");
+        assert_eq!(file_slug("Подъезд и семья"), "podezd-i-semya");
+        assert_eq!(file_slug("ъь"), DEFAULT_FILE_SLUG);
+        assert_eq!(file_slug("Café"), "caf");
+        for (input, expected) in [
+            ("а", "a"),
+            ("б", "b"),
+            ("в", "v"),
+            ("г", "g"),
+            ("ґ", "g"),
+            ("д", "d"),
+            ("е", "e"),
+            ("ё", "e"),
+            ("э", "e"),
+            ("ж", "zh"),
+            ("з", "z"),
+            ("и", "i"),
+            ("і", "i"),
+            ("й", "y"),
+            ("к", "k"),
+            ("л", "l"),
+            ("м", "m"),
+            ("н", "n"),
+            ("о", "o"),
+            ("п", "p"),
+            ("р", "r"),
+            ("с", "s"),
+            ("т", "t"),
+            ("у", "u"),
+            ("ў", "u"),
+            ("ф", "f"),
+            ("х", "h"),
+            ("ц", "c"),
+            ("ч", "ch"),
+            ("ш", "sh"),
+            ("щ", "sch"),
+            ("ы", "y"),
+            ("ю", "yu"),
+            ("я", "ya"),
+            ("є", "ye"),
+            ("ї", "yi"),
+            ("ЯБЛОКО", "yabloko"),
+            ("ЩУКА", "schuka"),
+            ("ЁЖ", "ezh"),
+        ] {
+            assert_eq!(file_slug(input), expected, "transliteration of {input:?}");
+        }
+    }
+
+    #[test]
+    fn task11_file_slug_truncates_to_48_chars_and_trims_trailing_dash() {
+        assert_eq!(SLUG_MAX_CHARS, 48);
+        let plain = file_slug(&"a".repeat(80));
+        assert_eq!(plain, "a".repeat(48));
+        assert_eq!(plain.chars().count(), SLUG_MAX_CHARS);
+
+        let dashed = file_slug(&"ab ".repeat(20));
+        assert_eq!(dashed, format!("ab{}", "-ab".repeat(15)));
+        assert_eq!(dashed.chars().count(), 47);
+        assert!(!dashed.ends_with('-'));
+
+        let cyrillic = file_slug(&"щ".repeat(30));
+        assert_eq!(cyrillic, "sch".repeat(16));
+        assert_eq!(cyrillic.chars().count(), 48);
+    }
+
+    #[test]
+    fn task11_file_slug_falls_back_to_default_for_empty_or_untranslatable() {
+        assert_eq!(DEFAULT_FILE_SLUG, "gridmap-atlas");
+        for input in ["", "   ", "!!!", "---", "日本語", "ъь", "  ...  "] {
+            assert_eq!(
+                file_slug(input),
+                DEFAULT_FILE_SLUG,
+                "fallback for {input:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // validate_save_name / validate_save_folder
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_validate_save_name_adds_extension_once_and_keeps_spaces_and_cyrillic() {
+        assert_eq!(GRIDMAP_EXTENSION, "gridmap");
+        assert_eq!(GRIDMAP_SUFFIX, ".gridmap");
+        assert_eq!(validate_save_name("foo"), Ok("foo.gridmap".to_owned()));
+        assert_eq!(
+            validate_save_name("  my map  "),
+            Ok("my map.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.gridmap"),
+            Ok("foo.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.GRIDMAP"),
+            Ok("foo.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.Gridmap"),
+            Ok("foo.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("foo.gridmap.gridmap"),
+            Ok("foo.gridmap.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("Атлас Мастера"),
+            Ok("Атлас Мастера.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("  Атлас — том 1  "),
+            Ok("Атлас — том 1.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("карта.gridmap"),
+            Ok("карта.gridmap".to_owned())
+        );
+        assert_eq!(
+            validate_save_name("gridmap"),
+            Ok("gridmap.gridmap".to_owned())
+        );
+    }
+
+    #[test]
+    fn task11_validate_save_name_rejects_empty_path_separators_and_invalid_chars() {
+        for input in ["", "   ", ".gridmap", " .gridmap ", "  .GRIDMAP  "] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::Empty),
+                "empty: {input:?}"
+            );
+        }
+        for input in [
+            "/",
+            "a/b",
+            "a\\b",
+            "dir/atlas.gridmap",
+            "dir\\atlas.gridmap",
+            "a / b",
+        ] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::PathSeparator),
+                "separator: {input:?}"
+            );
+        }
+        for bad in ['<', '>', ':', '"', '|', '?', '*'] {
+            let input = format!("bad{bad}name");
+            assert_eq!(
+                validate_save_name(&input),
+                Err(SaveNameError::InvalidCharacter),
+                "char {bad:?}"
+            );
+        }
+        for input in [
+            "bad\0name",
+            "bad\nname",
+            "bad\rname",
+            "bad\tname",
+            "bad\u{7f}name",
+        ] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::InvalidCharacter),
+                "control: {input:?}"
+            );
+        }
+        assert_eq!(
+            validate_save_name("bad/x.gridmap"),
+            Err(SaveNameError::PathSeparator)
+        );
+        assert_eq!(
+            validate_save_name("bad?x.gridmap"),
+            Err(SaveNameError::InvalidCharacter)
+        );
+    }
+
+    #[test]
+    fn task11_validate_save_name_rejects_trailing_dot_and_reserved_device_names() {
+        for input in ["foo.", "foo.gridmap.", "foo .", ".."] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::TrailingDot),
+                "trailing dot: {input:?}"
+            );
+        }
+        for name in [
+            "CON", "con", "Con", "PRN", "prn", "AUX", "aux", "NUL", "nul",
+        ] {
+            assert_eq!(
+                validate_save_name(name),
+                Err(SaveNameError::ReservedName),
+                "reserved: {name:?}"
+            );
+        }
+        for number in 1..=9 {
+            for prefix in ["COM", "LPT", "com", "lpt"] {
+                let name = format!("{prefix}{number}");
+                assert_eq!(
+                    validate_save_name(&name),
+                    Err(SaveNameError::ReservedName),
+                    "reserved: {name:?}"
+                );
+            }
+        }
+        for input in [
+            "CON.gridmap",
+            "nul.gridmap",
+            "COM1.gridmap",
+            "lpt9.gridmap",
+            "con.txt",
+            "PRN.foo",
+        ] {
+            assert_eq!(
+                validate_save_name(input),
+                Err(SaveNameError::ReservedName),
+                "reserved with suffix: {input:?}"
+            );
+        }
+        for input in ["COM0", "COM10", "LPT0", "CONSOLE", "NULl", "com0.gridmap"] {
+            assert!(
+                validate_save_name(input).is_ok(),
+                "{input:?} must be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn task11_validate_save_name_enforces_100_char_limit_and_messages_match_display() {
+        assert_eq!(MAX_SAVE_NAME_CHARS, 100);
+        let hundred = "a".repeat(100);
+        assert_eq!(
+            validate_save_name(&hundred),
+            Ok(format!("{hundred}.gridmap"))
+        );
+        assert_eq!(
+            validate_save_name(&format!("{hundred}.gridmap")),
+            Ok(format!("{hundred}.gridmap"))
+        );
+        let hundred_one = "a".repeat(101);
+        assert_eq!(
+            validate_save_name(&hundred_one),
+            Err(SaveNameError::TooLong)
+        );
+        assert_eq!(
+            validate_save_name(&format!("{hundred_one}.gridmap")),
+            Err(SaveNameError::TooLong)
+        );
+        let cyrillic_hundred = "я".repeat(100);
+        assert_eq!(
+            validate_save_name(&cyrillic_hundred),
+            Ok(format!("{cyrillic_hundred}.gridmap"))
+        );
+        let cyrillic_hundred_one = "я".repeat(101);
+        assert_eq!(
+            validate_save_name(&cyrillic_hundred_one),
+            Err(SaveNameError::TooLong)
+        );
+
+        for error in [
+            SaveNameError::Empty,
+            SaveNameError::PathSeparator,
+            SaveNameError::InvalidCharacter,
+            SaveNameError::ReservedName,
+            SaveNameError::TrailingDot,
+            SaveNameError::TooLong,
+        ] {
+            assert!(!error.message().is_empty());
+            assert_eq!(error.to_string(), error.message());
+        }
+    }
+
+    #[test]
+    fn task11_validate_save_folder_accepts_existing_directory_and_rejects_missing_or_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(validate_save_folder(dir.path()), Ok(()));
+
+        let missing = dir.path().join("missing-folder");
+        assert_eq!(
+            validate_save_folder(&missing),
+            Err(SavePathError::FolderUnavailable(missing.clone()))
+        );
+        assert!(
+            SavePathError::FolderUnavailable(missing.clone())
+                .message()
+                .contains(&missing.display().to_string())
+        );
+
+        let file = dir.path().join("not-a-folder.txt");
+        std::fs::write(&file, "content").expect("file must be written");
+        assert_eq!(
+            validate_save_folder(&file),
+            Err(SavePathError::NotADirectory(file.clone()))
+        );
+        assert!(
+            SavePathError::NotADirectory(file.clone())
+                .message()
+                .contains(&file.display().to_string())
+        );
+
+        let empty = Path::new("");
+        assert_eq!(
+            validate_save_folder(empty),
+            Err(SavePathError::FolderUnavailable(PathBuf::from("")))
+        );
+
+        let not_chosen = SavePathError::FolderNotChosen;
+        assert!(!not_chosen.message().is_empty());
+        for error in [
+            SavePathError::FolderNotChosen,
+            SavePathError::FolderUnavailable(missing.clone()),
+            SavePathError::NotADirectory(file.clone()),
+        ] {
+            assert_eq!(error.to_string(), error.message());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Режимы, состояние окна и plan_save
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_save_mode_defaults_availability_labels_and_open_for_prefill() {
+        assert_eq!(SaveMode::default(), SaveMode::NewFile);
+        assert_eq!(SaveMode::NewFile.label(), "Новый файл");
+        assert_eq!(SaveMode::Current.label(), "Сохранить в текущий");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let other_dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("gone");
+
+        let mut tab = AtlasTab::new(TabId::new(1));
+        assert_eq!(default_save_mode(&tab), SaveMode::NewFile);
+        assert!(mode_available(&tab, SaveMode::NewFile));
+        assert!(!mode_available(&tab, SaveMode::Current));
+        assert!(set_project_title(&mut tab, "  Земли Семи Ветров  "));
+
+        let mut state = SaveDialogState::default();
+        assert!(!state.open);
+        assert_eq!(state.tab_id, None);
+        assert_eq!(state.mode, SaveMode::NewFile);
+        assert_eq!(state.folder, None);
+        assert_eq!(state.file_name, "");
+        assert!(!state.name_edited);
+        assert!(state.recent_folders.is_empty());
+        assert!(!state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert_eq!((state.encoding_completed, state.encoding_total), (0, 0));
+
+        let recent = vec![
+            missing.clone(),
+            other_dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+        ];
+        state.open_for(&tab, &recent, Some((2, 5)));
+        assert!(state.open);
+        assert_eq!(state.tab_id, Some(tab.tab_id));
+        assert_eq!(state.title, "  Земли Семи Ветров  ");
+        assert_eq!(state.mode, SaveMode::NewFile);
+        assert_eq!(state.folder.as_deref(), Some(other_dir.path()));
+        assert_eq!(state.file_name, "zemli-semi-vetrov");
+        assert!(!state.name_edited);
+        assert_eq!(state.recent_folders, recent);
+        assert!(!state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert_eq!((state.encoding_completed, state.encoding_total), (2, 5));
+
+        // Reopening resets stale transient flags.
+        state.error = Some("old error".to_owned());
+        state.overwrite_pending = true;
+        state.name_edited = true;
+        state.open_for(&tab, &recent, None);
+        assert_eq!(state.error, None);
+        assert!(!state.overwrite_pending);
+        assert!(!state.name_edited);
+        assert_eq!((state.encoding_completed, state.encoding_total), (0, 0));
+
+        // A saved tab defaults to Current and pre-fills the current file's folder.
+        let saved_path = dir.path().join("existing.gridmap");
+        tab.mark_saved_to(saved_path.clone());
+        assert_eq!(default_save_mode(&tab), SaveMode::Current);
+        assert!(mode_available(&tab, SaveMode::Current));
+        state.open_for(&tab, &recent, None);
+        assert_eq!(state.mode, SaveMode::Current);
+        assert_eq!(state.folder.as_deref(), Some(dir.path()));
+        assert_eq!(state.file_name, "zemli-semi-vetrov");
+        assert_eq!(state.tab_id, Some(tab.tab_id));
+
+        // Long titles are clipped to MAX_TITLE_CHARS in the dialog state and slug.
+        let mut long_tab = AtlasTab::new(TabId::new(2));
+        long_tab.project.title = "a".repeat(MAX_TITLE_CHARS + 40);
+        state.open_for(&long_tab, &[], None);
+        assert_eq!(state.title.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(state.file_name, "a".repeat(SLUG_MAX_CHARS));
+        assert_eq!(state.folder, None);
+
+        // close() drops transient flags but keeps the prepared fields.
+        state.overwrite_pending = true;
+        state.error = Some("error".to_owned());
+        state.name_edited = true;
+        let folder_before = state.folder.clone();
+        state.close();
+        assert!(!state.open);
+        assert!(!state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert!(!state.name_edited);
+        assert_eq!(state.folder, folder_before);
+        assert_eq!(state.title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn task11_plan_save_validates_folder_name_mode_and_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").expect("file must be written");
+
+        let mut tab = AtlasTab::new(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Path(SavePathError::FolderNotChosen))
+        );
+
+        state.folder = Some(dir.path().to_path_buf());
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Name(SaveNameError::Empty))
+        );
+
+        state.file_name = "bad/name".to_owned();
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Name(SaveNameError::PathSeparator))
+        );
+
+        state.file_name = "atlas".to_owned();
+        state.mode = SaveMode::Current;
+        assert_eq!(plan_save(&state, &tab), Err(SaveDialogError::NoCurrentFile));
+
+        state.mode = SaveMode::NewFile;
+        state.folder = Some(missing.clone());
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Path(SavePathError::FolderUnavailable(
+                missing.clone()
+            )))
+        );
+
+        state.folder = Some(file.clone());
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::Path(SavePathError::NotADirectory(
+                file.clone()
+            )))
+        );
+
+        state.folder = Some(dir.path().to_path_buf());
+        state.file_name = "Мой атлас".to_owned();
+        let target = plan_save(&state, &tab).expect("valid new-file plan");
+        assert_eq!(target.path, dir.path().join("Мой атлас.gridmap"));
+        assert_eq!(target.name, "Мой атлас.gridmap");
+        assert_eq!(target.mode, SaveMode::NewFile);
+
+        state.file_name = "already.gridmap".to_owned();
+        let target = plan_save(&state, &tab).expect("name with suffix must not duplicate it");
+        assert_eq!(target.path, dir.path().join("already.gridmap"));
+        assert_eq!(target.name, "already.gridmap");
+
+        // Current mode ignores new-file fields and points at the tab's path.
+        let current_path = dir.path().join("existing.gridmap");
+        tab.current_path = Some(current_path.clone());
+        state.mode = SaveMode::Current;
+        state.folder = Some(missing.clone());
+        state.file_name = "bad/name".to_owned();
+        let target = plan_save(&state, &tab).expect("current mode must use the existing path");
+        assert_eq!(target.path, current_path);
+        assert_eq!(target.name, "existing.gridmap");
+        assert_eq!(target.mode, SaveMode::Current);
+
+        for error in [
+            SaveDialogError::Name(SaveNameError::Empty),
+            SaveDialogError::Path(SavePathError::FolderNotChosen),
+            SaveDialogError::Path(SavePathError::FolderUnavailable(missing.clone())),
+            SaveDialogError::Path(SavePathError::NotADirectory(file.clone())),
+            SaveDialogError::NoCurrentFile,
+            SaveDialogError::EncodingInProgress,
+        ] {
+            assert!(!error.message().is_empty());
+            assert_eq!(error.to_string(), error.message());
+        }
+        assert!(
+            SaveDialogError::EncodingInProgress
+                .message()
+                .contains("AVIF")
+        );
+        assert_eq!(
+            SaveDialogError::from(SaveNameError::Empty),
+            SaveDialogError::Name(SaveNameError::Empty)
+        );
+        assert_eq!(
+            SaveDialogError::from(SavePathError::FolderNotChosen),
+            SaveDialogError::Path(SavePathError::FolderNotChosen)
+        );
+    }
+
+    #[test]
+    fn task11_plan_save_blocks_while_any_asset_is_encoding() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert!(!encoding_in_progress(&tab));
+        let asset_id = tab.assets.keys().next().cloned().expect("demo asset");
+        for status in [
+            AssetStatus::Pending,
+            AssetStatus::Ready,
+            AssetStatus::Failed,
+        ] {
+            tab.assets.get_mut(&asset_id).expect("demo asset").status = status;
+            assert!(
+                !encoding_in_progress(&tab),
+                "status {status:?} must not block saving"
+            );
+            assert!(
+                plan_save(&state, &tab).is_ok(),
+                "status {status:?} must plan"
+            );
+        }
+        tab.assets.get_mut(&asset_id).expect("demo asset").status = AssetStatus::Encoding;
+        assert!(encoding_in_progress(&tab));
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::EncodingInProgress)
+        );
+        state.file_name = "bad/name".to_owned();
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::EncodingInProgress),
+            "encoding check comes before name validation"
+        );
+        tab.current_path = Some(dir.path().join("current.gridmap"));
+        state.mode = SaveMode::Current;
+        assert_eq!(
+            plan_save(&state, &tab),
+            Err(SaveDialogError::EncodingInProgress),
+            "encoding also blocks Current mode"
+        );
+    }
+
+    #[test]
+    fn task11_needs_overwrite_only_for_existing_new_file_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("exists.gridmap");
+        std::fs::write(&existing, "{}").expect("file must be written");
+        let target = |path: PathBuf, mode: SaveMode| SaveTarget {
+            path,
+            mode,
+            name: "atlas.gridmap".to_owned(),
+        };
+
+        assert!(needs_overwrite(&target(
+            existing.clone(),
+            SaveMode::NewFile
+        )));
+        assert!(!needs_overwrite(&target(
+            dir.path().join("fresh.gridmap"),
+            SaveMode::NewFile
+        )));
+        assert!(!needs_overwrite(&target(
+            existing.clone(),
+            SaveMode::Current
+        )));
+        assert!(!needs_overwrite(&target(
+            dir.path().join("fresh.gridmap"),
+            SaveMode::Current
+        )));
+    }
+
+    #[test]
+    fn task11_add_recent_folder_deduplicates_moves_to_front_and_caps_at_six() {
+        assert_eq!(MAX_RECENT_FOLDERS, 6);
+        let folder = |name: &str| PathBuf::from(format!("recent-{name}"));
+        let mut recent = Vec::new();
+        add_recent_folder(&mut recent, folder("a"));
+        add_recent_folder(&mut recent, folder("b"));
+        add_recent_folder(&mut recent, folder("c"));
+        assert_eq!(recent, vec![folder("c"), folder("b"), folder("a")]);
+        add_recent_folder(&mut recent, folder("a"));
+        assert_eq!(recent, vec![folder("a"), folder("c"), folder("b")]);
+        add_recent_folder(&mut recent, folder("a"));
+        assert_eq!(
+            recent,
+            vec![folder("a"), folder("c"), folder("b")],
+            "duplicate must not be stored twice"
+        );
+        for name in ["d", "e", "f", "g", "h"] {
+            add_recent_folder(&mut recent, folder(name));
+        }
+        assert_eq!(recent.len(), MAX_RECENT_FOLDERS);
+        assert_eq!(
+            recent,
+            vec![
+                folder("h"),
+                folder("g"),
+                folder("f"),
+                folder("e"),
+                folder("d"),
+                folder("a"),
+            ]
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Статусы, заголовок окна, вспомогательные строки
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_status_text_kind_and_labels_follow_draft_dirty_saved() {
+        assert_eq!(save_state_label(SaveState::Draft), "Черновик");
+        assert_eq!(
+            save_state_label(SaveState::Dirty),
+            "Есть несохранённые изменения"
+        );
+        assert_eq!(save_state_label(SaveState::Saved), "Сохранено");
+
+        let mut tab = AtlasTab::new(TabId::new(1));
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(status_text(&tab), "Черновик");
+        assert_eq!(status_kind(&tab), StatusKind::Neutral);
+        assert!(!tab.dirty());
+
+        assert!(set_project_title(&mut tab, "Черновик с правкой"));
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(status_text(&tab), "Черновик");
+        assert_eq!(status_kind(&tab), StatusKind::Neutral);
+        assert!(tab.dirty());
+
+        tab.mark_saved();
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(status_kind(&tab), StatusKind::Saved);
+        assert!(!tab.dirty());
+
+        assert!(set_project_title(&mut tab, "Изменено после сохранения"));
+        assert_eq!(tab.save_state(), SaveState::Dirty);
+        assert_eq!(status_text(&tab), "Есть несохранённые изменения");
+        assert_eq!(status_kind(&tab), StatusKind::Dirty);
+        assert!(tab.dirty());
+
+        assert!(tab.undo());
+        assert_eq!(tab.project.title, "Черновик с правкой");
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(status_kind(&tab), StatusKind::Saved);
+
+        let path = PathBuf::from("C:/atlases/saved.gridmap");
+        tab.mark_saved_to(path.clone());
+        assert_eq!(tab.current_path, Some(path));
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(status_kind(&tab), StatusKind::Saved);
+    }
+
+    #[test]
+    fn task11_window_title_tracks_active_tab_and_dirty_marker() {
+        let mut tabs = TabSet::new();
+        assert_eq!(window_title(&tabs), "GridMapHelper");
+
+        let first = tabs.new_tab();
+        assert_eq!(window_title(&tabs), "Новый атлас — GridMapHelper");
+        {
+            let tab = tabs.get_mut(first).expect("first tab");
+            assert!(set_project_title(tab, "Земли Семи Ветров"));
+        }
+        assert_eq!(window_title(&tabs), "Земли Семи Ветров • — GridMapHelper");
+        tabs.get_mut(first).expect("first tab").mark_saved();
+        assert_eq!(window_title(&tabs), "Земли Семи Ветров — GridMapHelper");
+
+        let second = tabs.new_tab();
+        {
+            let tab = tabs.get_mut(second).expect("second tab");
+            assert!(set_project_title(tab, "Второй атлас"));
+            tab.mark_saved();
+        }
+        {
+            let tab = tabs.get_mut(second).expect("second tab");
+            assert!(set_project_title(tab, "Изменённый второй"));
+        }
+        assert_eq!(window_title(&tabs), "Изменённый второй • — GridMapHelper");
+        tabs.get_mut(second).expect("second tab").mark_saved();
+        assert!(tabs.activate(first));
+        assert_eq!(window_title(&tabs), "Земли Семи Ветров — GridMapHelper");
+
+        let empty = tabs.new_tab();
+        {
+            let tab = tabs.get_mut(empty).expect("empty-title tab");
+            assert!(set_project_title(tab, "   "));
+            tab.mark_saved();
+        }
+        assert_eq!(window_title(&tabs), "Без названия — GridMapHelper");
+
+        let mut demo_tabs = TabSet::new();
+        let demo_id = demo_tabs.new_tab();
+        *demo_tabs.active_mut().expect("demo tab") = demo_tab(demo_id);
+        assert_eq!(
+            window_title(&demo_tabs),
+            format!("{DEMO_TITLE} — GridMapHelper")
+        );
+    }
+
+    #[test]
+    fn task11_shorten_path_and_save_path_preview_variants() {
+        assert_eq!(shorten_path("short", 10), "short");
+        assert_eq!(
+            shorten_path("abcdefghijklmnopqrstuvwxyz", 11),
+            "abcde…vwxyz"
+        );
+        assert_eq!(
+            shorten_path("abcdefghijklmnopqrstuvwxyz", 11)
+                .chars()
+                .count(),
+            11
+        );
+        assert_eq!(shorten_path("longer-than-limit", 5), "longer-than-limit");
+        assert_eq!(shorten_path("123456789", 9), "123456789");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().to_path_buf();
+        let mut state = SaveDialogState::default();
+        let mut tab = AtlasTab::new(TabId::new(1));
+        tab.current_path = Some(folder.join("current.gridmap"));
+        state.mode = SaveMode::Current;
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            folder.join("current.gridmap").display().to_string()
+        );
+        tab.current_path = None;
+        assert_eq!(save_path_preview(&state, &tab), "Текущий файл не выбран");
+
+        state.mode = SaveMode::NewFile;
+        state.folder = None;
+        state.file_name = String::new();
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            "Выберите папку и укажите имя файла"
+        );
+        state.file_name = "atlas".to_owned();
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            "Папка не выбрана · atlas.gridmap"
+        );
+        state.folder = Some(folder.clone());
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            folder.join("atlas.gridmap").display().to_string()
+        );
+        state.file_name = "bad/name".to_owned();
+        assert_eq!(
+            save_path_preview(&state, &tab),
+            format!("{} (проверьте имя файла)", folder.display())
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // save_tab_to
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_save_tab_to_writes_file_updates_state_history_and_roundtrips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(tab.history.undo_len(), 0);
+        let camera = tab.camera;
+        let target = SaveTarget {
+            path: dir.path().join("Мой атлас.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "Мой атлас.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &target, "Мой атлас").expect("save must succeed");
+
+        assert!(target.path.is_file());
+        assert_eq!(tab.project.title, "Мой атлас");
+        assert_eq!(tab.current_path.as_deref(), Some(target.path.as_path()));
+        assert_eq!(tab.saved_snapshot, Some(tab.project.clone()));
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert!(!tab.dirty());
+        assert_eq!(status_text(&tab), "Сохранено");
+        assert_eq!(
+            tab.history.undo_len(),
+            1,
+            "the title change is one history record"
+        );
+        assert_eq!(tab.history.redo_len(), 0);
+        assert_eq!(tab.camera, camera);
+
+        let loaded = read_project_file(&target.path).expect("saved atlas must load");
+        assert_eq!(loaded.project, tab.project);
+        assert_eq!(loaded.project.locations.len(), 3);
+        assert_eq!(loaded.project.paths.len(), 3);
+        assert_eq!(loaded.project.notes.len(), 2);
+        assert_eq!(loaded.viewport, Some(camera.to_viewport()));
+        assert_eq!(loaded.assets.len(), 3);
+        assert!(!loaded.saved_at.is_empty());
+
+        let text = std::fs::read_to_string(&target.path).expect("saved file must be readable");
+        let dto: ProjectFile =
+            serde_json::from_str(&text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(dto.project.title, "Мой атлас");
+        assert_eq!(dto.version, 1);
+        assert_eq!(dto.format, "gridmap-helper/project");
+        assert!(!dto.saved_at.is_empty());
+
+        // Undo reverts the title to the pre-save project and marks the tab dirty.
+        assert!(tab.undo());
+        assert_eq!(tab.project.title, DEMO_TITLE);
+        assert_eq!(tab.save_state(), SaveState::Dirty);
+        assert!(tab.dirty());
+        assert_eq!(status_text(&tab), "Есть несохранённые изменения");
+        assert_eq!(tab.current_path.as_deref(), Some(target.path.as_path()));
+        assert!(tab.redo());
+        assert_eq!(tab.project.title, "Мой атлас");
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        assert!(!tab.dirty());
+    }
+
+    #[test]
+    fn task11_save_tab_to_truncates_title_and_overwrites_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("atlas.gridmap");
+        let mut tab = demo_tab(TabId::new(1));
+
+        // Saving with the already-current title records no spurious history entry.
+        let target = SaveTarget {
+            path: path.clone(),
+            mode: SaveMode::NewFile,
+            name: "atlas.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &target, DEMO_TITLE).expect("first save must succeed");
+        assert_eq!(tab.history.undo_len(), 0);
+        let first_text = std::fs::read_to_string(&path).expect("saved file must be readable");
+        assert!(first_text.contains(DEMO_TITLE));
+
+        assert!(set_project_title(&mut tab, "Второй атлас"));
+        assert_eq!(tab.history.undo_len(), 1);
+        save_tab_to(&mut tab, &target, "Второй атлас").expect("overwrite must succeed");
+        assert_eq!(
+            tab.history.undo_len(),
+            1,
+            "saving an unchanged title adds no history record"
+        );
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        let second = read_project_file(&path).expect("overwritten file must load");
+        assert_eq!(second.project.title, "Второй атлас");
+        assert_eq!(second.project.locations.len(), 3);
+
+        // Titles longer than MAX_TITLE_CHARS are clipped for project, snapshot and file.
+        let long_title = "я".repeat(MAX_TITLE_CHARS + 25);
+        let clipped = "я".repeat(MAX_TITLE_CHARS);
+        save_tab_to(&mut tab, &target, &long_title).expect("long title save must succeed");
+        assert_eq!(tab.project.title, clipped);
+        assert_eq!(
+            tab.saved_snapshot.as_ref().map(|project| &project.title),
+            Some(&clipped)
+        );
+        assert_eq!(tab.save_state(), SaveState::Saved);
+        let third = read_project_file(&path).expect("clipped-title file must load");
+        assert_eq!(third.project.title, clipped);
+
+        let fourth_target = SaveTarget {
+            path: dir.path().join("fresh.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "fresh.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &fourth_target, &long_title)
+            .expect("long title save to a new file must succeed");
+        assert_eq!(
+            tab.current_path.as_deref(),
+            Some(fourth_target.path.as_path())
+        );
+        assert!(fourth_target.path.is_file());
+        assert_eq!(tab.save_state(), SaveState::Saved);
+    }
+
+    #[test]
+    fn task11_save_tab_to_keeps_project_and_snapshot_on_write_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+        let camera_before = tab.camera;
+
+        let missing_target = SaveTarget {
+            path: dir.path().join("no-such-folder").join("atlas.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "atlas.gridmap".to_owned(),
+        };
+        let error = save_tab_to(&mut tab, &missing_target, "Новое имя")
+            .expect_err("missing folder must fail");
+        assert!(matches!(&error, SaveError::Write(_)));
+        assert!(error.message().starts_with("Не удалось сохранить атлас:"));
+        assert_eq!(error.to_string(), error.message());
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.camera, camera_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.save_state(), SaveState::Draft);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.history.redo_len(), 0);
+        assert!(!missing_target.path.exists());
+
+        // A directory at the target path fails at the rename step; no temp file remains.
+        let occupied = dir.path().join("occupied.gridmap");
+        std::fs::create_dir(&occupied).expect("directory must be created");
+        let dir_target = SaveTarget {
+            path: occupied.clone(),
+            mode: SaveMode::NewFile,
+            name: "occupied.gridmap".to_owned(),
+        };
+        let error = save_tab_to(&mut tab, &dir_target, "Ещё одно имя")
+            .expect_err("directory target must fail");
+        assert!(matches!(&error, SaveError::Write(_)));
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(occupied.is_dir());
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("tempdir must be readable")
+            .map(|entry| entry.expect("dir entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("occupied.gridmap")]);
+    }
+
+    #[test]
+    fn task11_save_tab_to_uses_avif_only_when_ready_and_falls_back_to_original() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let first_image = tab.project.locations[0].image.clone();
+        let original_url = tab
+            .assets
+            .get(&first_image)
+            .expect("demo asset")
+            .original_data_url
+            .clone();
+        assert!(original_url.starts_with("data:image/svg+xml;base64,"));
+        assert_eq!(
+            tab.assets.get(&first_image).expect("demo asset").status,
+            AssetStatus::Pending
+        );
+
+        // Pending assets are written with their original data URL.
+        let pending_target = SaveTarget {
+            path: dir.path().join("pending.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "pending.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &pending_target, "Исходник").expect("pending save must succeed");
+        let pending_text =
+            std::fs::read_to_string(&pending_target.path).expect("saved file must be readable");
+        let pending_dto: ProjectFile =
+            serde_json::from_str(&pending_text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(pending_dto.project.nodes[0].src, original_url);
+
+        // Failed encoding keeps the original data URL as well.
+        {
+            let asset = tab.assets.get_mut(&first_image).expect("demo asset");
+            asset.status = AssetStatus::Failed;
+            asset.avif_data_url = None;
+        }
+        let failed_target = SaveTarget {
+            path: dir.path().join("failed.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "failed.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &failed_target, "После ошибки")
+            .expect("failed-status save must succeed");
+        let failed_text =
+            std::fs::read_to_string(&failed_target.path).expect("saved file must be readable");
+        let failed_dto: ProjectFile =
+            serde_json::from_str(&failed_text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(failed_dto.project.nodes[0].src, original_url);
+
+        // A Ready asset with an AVIF data URL writes the AVIF and loads back as AVIF.
+        let rgba = [220u8; 8 * 8 * 4];
+        let avif = encode_avif_rgba(&rgba, 8, 8).expect("AVIF encoding must succeed in tests");
+        let avif_url = encode_data_url("image/avif", &avif);
+        {
+            let asset = tab.assets.get_mut(&first_image).expect("demo asset");
+            asset.avif_data_url = Some(avif_url.clone());
+            asset.status = AssetStatus::Ready;
+        }
+        let ready_target = SaveTarget {
+            path: dir.path().join("ready.gridmap"),
+            mode: SaveMode::NewFile,
+            name: "ready.gridmap".to_owned(),
+        };
+        save_tab_to(&mut tab, &ready_target, "Готовый AVIF").expect("ready AVIF save must succeed");
+        let ready_text =
+            std::fs::read_to_string(&ready_target.path).expect("saved file must be readable");
+        let ready_dto: ProjectFile =
+            serde_json::from_str(&ready_text).expect("saved file must be a ProjectFile DTO");
+        assert_eq!(ready_dto.project.nodes[0].src, avif_url);
+        assert!(ready_text.contains("data:image/avif;base64,"));
+
+        let loaded = read_project_file(&ready_target.path).expect("saved AVIF atlas must load");
+        let loaded_location = &loaded.project.locations[0];
+        let loaded_asset = loaded
+            .assets
+            .get(&loaded_location.image)
+            .expect("loaded AVIF asset must exist");
+        assert_eq!(loaded_asset.original_data_url, avif_url);
+        assert_eq!(loaded_asset.status, AssetStatus::Ready);
+        assert_eq!((loaded_asset.width, loaded_asset.height), (8, 8));
+    }
+
+    // ------------------------------------------------------------------
+    // show_save_dialog (headless)
+    // ------------------------------------------------------------------
+
+    fn task11_dialog_frame(
+        ctx: &Context,
+        state: &mut SaveDialogState,
+        tab: &mut AtlasTab,
+    ) -> (SaveDialogAction, Vec<String>) {
+        // The first frame of a freshly opened egui Modal is a sizing pass: the
+        // layer is not interactive yet and paints no texts. Warm it up first.
+        let _ = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        let (action, output) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        let texts = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        (action, texts)
+    }
+
+    fn task11_click_dialog_label(
+        ctx: &Context,
+        state: &mut SaveDialogState,
+        tab: &mut AtlasTab,
+        label: &str,
+    ) -> SaveDialogAction {
+        // Warm up the modal sizing pass before reading label positions.
+        let _ = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        let (_, output) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+            show_save_dialog(ui.ctx(), state, tab)
+        });
+        let target = text_shape_positions(&output.shapes)
+            .into_iter()
+            .find(|info| info.text == label)
+            .map(|info| info.pos + info.size * 0.5)
+            .unwrap_or_else(|| panic!("save dialog must paint a «{label}» button"));
+        let now = ctx.input(|input| input.time);
+        let mut press = screen_input_size(1440.0, 1400.0);
+        press.time = Some(now + 1.0);
+        press.events = vec![
+            Event::PointerMoved(target),
+            pointer_button_event(target, true),
+        ];
+        let (press_action, _) =
+            run_ui_frame(ctx, press, |ui| show_save_dialog(ui.ctx(), state, tab));
+        assert_eq!(
+            press_action,
+            SaveDialogAction::None,
+            "press alone must not complete «{label}»"
+        );
+        let mut release = screen_input_size(1440.0, 1400.0);
+        release.time = Some(now + 1.05);
+        release.events = vec![pointer_button_event(target, false)];
+        let (action, _) = run_ui_frame(ctx, release, |ui| show_save_dialog(ui.ctx(), state, tab));
+        action
+    }
+
+    #[test]
+    fn task11_show_save_dialog_closed_returns_none_and_escape_cancels() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        let project_before = tab.project.clone();
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_save_dialog(ui.ctx(), &mut state, &mut tab)
+        });
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(!state.open);
+        assert_eq!(tab.project, project_before);
+
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert!(state.open);
+        // The first frame of a freshly opened Modal is a sizing pass; warm it up
+        // so the next frame is interactive and handles Escape.
+        let warmup = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_save_dialog(ui.ctx(), &mut state, &mut tab)
+        });
+        assert_eq!(warmup, SaveDialogAction::None);
+        let (action, _) = run_ui_frame(&ctx, input_with_events(vec![escape_event()]), |ui| {
+            show_save_dialog(ui.ctx(), &mut state, &mut tab)
+        });
+        assert_eq!(action, SaveDialogAction::Cancel);
+        assert!(
+            state.open,
+            "show_save_dialog only reports Cancel; closing is the caller's job"
+        );
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), 0);
+        state.close();
+        assert!(!state.open);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_renders_fields_and_current_mode() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], Some((1, 2)));
+
+        let mut action = SaveDialogAction::None;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let (frame_action, frame_texts) = task11_dialog_frame(&ctx, &mut state, &mut tab);
+            assert_eq!(frame_action, SaveDialogAction::None);
+            action = frame_action;
+            texts = frame_texts;
+        }
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(state.open);
+        assert_eq!(state.title, DEMO_TITLE);
+        let slug = file_slug(DEMO_TITLE);
+        assert_eq!(state.file_name, slug);
+        assert_eq!((state.encoding_completed, state.encoding_total), (1, 2));
+        for expected in [
+            "СОХРАНЕНИЕ",
+            "Сохранить атлас",
+            "Название проекта",
+            "ДЕЙСТВИЕ",
+            "Новый файл",
+            "Сохранить в текущий",
+            "КУДА СОХРАНИТЬ",
+            "Выбрать папку…",
+            "Имя файла",
+            "Создать и сохранить",
+            "Отмена",
+            DEMO_TITLE,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "dialog must paint «{expected}», painted: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text == &slug),
+            "dialog must paint the slug field «{slug}»"
+        );
+        assert!(
+            texts.iter().any(|text| text == ".gridmap"),
+            "dialog must paint the extension suffix"
+        );
+        let preview = dir
+            .path()
+            .join(format!("{slug}.gridmap"))
+            .display()
+            .to_string();
+        assert!(
+            texts.iter().any(|text| text == &preview),
+            "dialog must paint the path preview «{preview}»"
+        );
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Mode "Current" shows the existing path and the «Сохранить» primary label.
+        let current_path = dir.path().join("current.gridmap");
+        tab.current_path = Some(current_path.clone());
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.mode, SaveMode::Current);
+        let (frame_action, current_texts) = task11_dialog_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(frame_action, SaveDialogAction::None);
+        let current_line = format!("Текущий файл: {}", current_path.display());
+        assert!(
+            current_texts.iter().any(|text| text == &current_line),
+            "missing current path line: {current_texts:?}"
+        );
+        assert!(current_texts.iter().any(|text| text == "Сохранить"));
+        assert!(
+            !current_texts
+                .iter()
+                .any(|text| text == "Создать и сохранить")
+        );
+        assert_eq!(state.mode, SaveMode::Current);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_renders_encoding_progress_error_and_overwrite_warning() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], Some((1, 2)));
+        state.error = Some("Тестовая ошибка записи".to_owned());
+        tab.assets.values_mut().next().expect("demo asset").status = AssetStatus::Encoding;
+        let (action, texts) = task11_dialog_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Кодирование AVIF: 1 из 2.")),
+            "progress notice must be painted: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "Тестовая ошибка записи"));
+
+        let existing = dir.path().join("atlas.gridmap");
+        std::fs::write(&existing, "keep").expect("existing file must be written");
+        let mut overwrite_tab = demo_tab(TabId::new(2));
+        let mut overwrite_state = SaveDialogState::default();
+        overwrite_state.open_for(&overwrite_tab, &[dir.path().to_path_buf()], None);
+        overwrite_state.file_name = "atlas".to_owned();
+        overwrite_state.overwrite_pending = true;
+        let (action, texts) = task11_dialog_frame(&ctx, &mut overwrite_state, &mut overwrite_tab);
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("уже существует") && text.contains("atlas.gridmap")),
+            "overwrite warning must name the file: {texts:?}"
+        );
+        for expected in ["Перезаписать", "Отменить", "Создать и сохранить", "Отмена"]
+        {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "overwrite dialog must paint «{expected}», painted: {texts:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep"
+        );
+        assert!(overwrite_state.open);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_primary_click_returns_save_without_writing() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        assert!(set_project_title(&mut tab, "Атлас Мастера"));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.title, "Атлас Мастера");
+        assert_eq!(state.file_name, "atlas-mastera");
+        let project_before = tab.project.clone();
+        let history_before = tab.history.undo_len();
+
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        let SaveDialogAction::Save {
+            tab_id,
+            target,
+            title,
+        } = action
+        else {
+            panic!("expected Save dialog action, got {action:?}");
+        };
+        assert_eq!(tab_id, tab.tab_id);
+        assert_eq!(title, "Атлас Мастера");
+        assert_eq!(target.path, dir.path().join("atlas-mastera.gridmap"));
+        assert_eq!(target.name, "atlas-mastera.gridmap");
+        assert_eq!(target.mode, SaveMode::NewFile);
+        assert!(
+            !target.path.exists(),
+            "show_save_dialog must not write the file itself"
+        );
+        assert!(state.open);
+        assert_eq!(state.error, None);
+        assert!(!state.overwrite_pending);
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), history_before);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_validates_name_folder_encoding_and_switches_modes() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+
+        // Empty name is rejected inline; no Save action and no file on disk.
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.folder.as_deref(), Some(dir.path()));
+        state.file_name.clear();
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(state.error.as_deref(), Some(SaveNameError::Empty.message()));
+        assert!(!state.overwrite_pending);
+        assert_eq!(tab.project, project_before);
+
+        // Invalid name keeps the dialog open with the specific validation message.
+        state.file_name = "bad/name".to_owned();
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(
+            state.error.as_deref(),
+            Some(SaveNameError::PathSeparator.message())
+        );
+        assert!(state.open);
+
+        // No folder chosen.
+        let mut no_folder = SaveDialogState::default();
+        no_folder.open_for(&tab, &[], None);
+        assert_eq!(no_folder.folder, None);
+        let action =
+            task11_click_dialog_label(&ctx, &mut no_folder, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        let expected = SavePathError::FolderNotChosen.message();
+        assert_eq!(no_folder.error.as_deref(), Some(expected.as_str()));
+        assert!(!no_folder.overwrite_pending);
+
+        // Folder disappeared after it was chosen.
+        state.file_name = "atlas".to_owned();
+        let vanished = dir.path().join("vanished");
+        state.folder = Some(vanished.clone());
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        let expected = SavePathError::FolderUnavailable(vanished).message();
+        assert_eq!(state.error.as_deref(), Some(expected.as_str()));
+        assert!(!state.overwrite_pending);
+        assert!(!dir.path().join("atlas.gridmap").exists());
+
+        // Mode chips switch the saving mode.
+        let current_path = dir.path().join("current.gridmap");
+        tab.current_path = Some(current_path);
+        let mut switch_state = SaveDialogState::default();
+        switch_state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(switch_state.mode, SaveMode::Current);
+        let action = task11_click_dialog_label(&ctx, &mut switch_state, &mut tab, "Новый файл");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(switch_state.mode, SaveMode::NewFile);
+        assert!(switch_state.open);
+        let action =
+            task11_click_dialog_label(&ctx, &mut switch_state, &mut tab, "Сохранить в текущий");
+        assert_eq!(action, SaveDialogAction::None);
+        assert_eq!(switch_state.mode, SaveMode::Current);
+        assert!(switch_state.open);
+
+        // Encoding in progress blocks saving with a progress-aware inline message.
+        let mut encoding_tab = demo_tab(TabId::new(2));
+        let encoding_asset = encoding_tab
+            .assets
+            .keys()
+            .next()
+            .cloned()
+            .expect("demo asset");
+        encoding_tab
+            .assets
+            .get_mut(&encoding_asset)
+            .expect("demo asset")
+            .status = AssetStatus::Encoding;
+        let mut encoding_state = SaveDialogState::default();
+        encoding_state.open_for(&encoding_tab, &[dir.path().to_path_buf()], Some((1, 2)));
+        let action = task11_click_dialog_label(
+            &ctx,
+            &mut encoding_state,
+            &mut encoding_tab,
+            "Создать и сохранить",
+        );
+        assert_eq!(action, SaveDialogAction::None);
+        let expected = format!(
+            "{} ({} из {})",
+            SaveDialogError::EncodingInProgress.message(),
+            1,
+            2
+        );
+        assert_eq!(encoding_state.error.as_deref(), Some(expected.as_str()));
+        assert!(!encoding_state.overwrite_pending);
+        assert!(encoding_state.open);
+        assert_eq!(
+            encoding_tab
+                .assets
+                .get(&encoding_asset)
+                .expect("demo asset")
+                .status,
+            AssetStatus::Encoding,
+            "a blocked save must not change asset status"
+        );
+    }
+
+    #[test]
+    fn task11_show_save_dialog_overwrite_requires_confirmation_and_cancel_dismisses() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("atlas.gridmap");
+        std::fs::write(&existing, "keep-me").expect("existing file must be written");
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        state.file_name = "atlas".to_owned();
+
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(state.overwrite_pending);
+        assert_eq!(state.error, None);
+        assert!(state.open);
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep-me"
+        );
+
+        // Dismissing the overwrite warning leaves the dialog open without writing.
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Отменить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(!state.overwrite_pending);
+        assert!(state.open);
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep-me"
+        );
+
+        // Confirming the overwrite returns Save; the file is still untouched until App writes it.
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+        assert_eq!(action, SaveDialogAction::None);
+        assert!(state.overwrite_pending);
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Перезаписать");
+        let SaveDialogAction::Save {
+            tab_id,
+            target,
+            title,
+        } = action
+        else {
+            panic!("expected Save after overwrite confirmation, got {action:?}");
+        };
+        assert_eq!(tab_id, tab.tab_id);
+        assert_eq!(title, DEMO_TITLE);
+        assert_eq!(target.path, existing);
+        assert_eq!(target.mode, SaveMode::NewFile);
+        assert_eq!(target.name, "atlas.gridmap");
+        assert_eq!(
+            std::fs::read_to_string(&existing).expect("existing file must be readable"),
+            "keep-me",
+            "writing is App's job, not show_save_dialog's"
+        );
+
+        // "Current" never asks for overwrite confirmation.
+        tab.mark_saved_to(existing.clone());
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        assert_eq!(state.mode, SaveMode::Current);
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Сохранить");
+        let SaveDialogAction::Save { target, .. } = action else {
+            panic!("expected Save in Current mode, got {action:?}");
+        };
+        assert_eq!(target.mode, SaveMode::Current);
+        assert_eq!(target.path, existing);
+        assert_eq!(target.name, "atlas.gridmap");
+        assert!(!state.overwrite_pending);
+    }
+
+    #[test]
+    fn task11_show_save_dialog_cancel_button_returns_cancel() {
+        let ctx = headless_ctx();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut tab = demo_tab(TabId::new(1));
+        let project_before = tab.project.clone();
+        let mut state = SaveDialogState::default();
+        state.open_for(&tab, &[dir.path().to_path_buf()], None);
+        let action = task11_click_dialog_label(&ctx, &mut state, &mut tab, "Отмена");
+        assert_eq!(action, SaveDialogAction::Cancel);
+        assert!(
+            state.open,
+            "show_save_dialog only reports Cancel; App closes the dialog"
+        );
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.current_path, None);
+        assert_eq!(tab.saved_snapshot, None);
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // Шапка, тулбар и константы
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn task11_top_bar_and_window_chrome_render_headless_without_actions() {
+        let ctx = headless_ctx();
+        let mut tabs = TabSet::new();
+        let tab_id = tabs.new_tab();
+        *tabs.active_mut().expect("new tab must be active") = demo_tab(tab_id);
+        let state = AppUiState::default();
+
+        let (action, output) =
+            run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+        assert_eq!(action, ChromeAction::None);
+        let texts: Vec<String> = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        for label in ["Файл", "Вид", "Репозиторий", "Справка"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "chrome must paint «{label}», painted: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.starts_with("Земли Семи")),
+            "chrome must paint the active tab title, painted: {texts:?}"
+        );
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+        assert_eq!(action, ChromeAction::None);
+
+        let (action, output) =
+            run_ui_frame(&ctx, screen_input(), |ui| show_top_bar(ui, &tabs, &state));
+        assert_eq!(action, ChromeAction::None);
+        let texts: Vec<String> = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        for label in [
+            "Сохранить",
+            "Загрузить",
+            "Инспектор",
+            "Калькулятор",
+            "Черновик",
+            DEMO_TITLE,
+        ] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "top bar must paint «{label}», painted: {texts:?}"
+            );
+        }
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| show_top_bar(ui, &tabs, &state));
+        assert_eq!(action, ChromeAction::None);
+
+        // Compact toolbar and narrow chrome with a dirty tab, flags and encoding progress.
+        assert!(set_project_title(
+            tabs.active_mut().expect("demo tab"),
+            "Грязный атлас"
+        ));
+        let compact_state = AppUiState {
+            inspector_open: false,
+            route_calculator_open: true,
+            shortcuts_open: false,
+            about_open: false,
+            maximized: true,
+            encoding: Some((1, 2)),
+        };
+        let action = run_ui_cleared(&ctx, screen_input_size(900.0, 400.0), |ui| {
+            window_chrome(ui, &tabs, &compact_state)
+        });
+        assert_eq!(action, ChromeAction::None);
+        let action = run_ui_cleared(&ctx, screen_input_size(1000.0, 400.0), |ui| {
+            show_top_bar(ui, &tabs, &compact_state)
+        });
+        assert_eq!(action, ChromeAction::None);
+
+        // Empty tab set renders empty-state labels without panicking.
+        let empty = TabSet::new();
+        let (action, output) =
+            run_ui_frame(&ctx, screen_input(), |ui| show_top_bar(ui, &empty, &state));
+        assert_eq!(action, ChromeAction::None);
+        let texts: Vec<String> = text_shape_positions(&output.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        for label in ["Нет открытых атласов", "Нет вкладок"] {
+            assert!(
+                texts.iter().any(|text| text == label),
+                "empty top bar must paint «{label}», painted: {texts:?}"
+            );
+        }
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &empty, &state));
+        assert_eq!(action, ChromeAction::None);
+
+        // Resize border areas render headlessly without panicking.
+        for _ in 0..2 {
+            run_ui_cleared(&ctx, screen_input(), |ui| show_resize_borders(ui.ctx()));
+        }
+    }
+
+    #[test]
+    fn task11_constants_and_projects_dir_match_shell_contract() {
+        assert_eq!(CHROME_HEIGHT, 38.0);
+        assert_eq!(TOP_BAR_HEIGHT, 64.0);
+        assert_eq!(SLUG_MAX_CHARS, 48);
+        assert_eq!(DEFAULT_FILE_SLUG, "gridmap-atlas");
+        assert_eq!(MAX_SAVE_NAME_CHARS, 100);
+        assert_eq!(MAX_RECENT_FOLDERS, 6);
+        assert_eq!(GRIDMAP_EXTENSION, "gridmap");
+        assert_eq!(GRIDMAP_SUFFIX, ".gridmap");
+
+        let dir = projects_dir();
+        assert_eq!(
+            dir.file_name().and_then(|name| name.to_str()),
+            Some("GridMapHelper")
+        );
+        assert_eq!(
+            github_available(),
+            GITHUB_URL.is_some_and(|url| !url.trim().is_empty())
+        );
+
+        let default_action = ChromeAction::default();
+        assert_eq!(default_action, ChromeAction::None);
+        assert!(!default_action.is_some());
+        assert!(!ChromeAction::None.is_some());
+        assert!(ChromeAction::NewProject.is_some());
+        assert!(ChromeAction::CloseTab(TabId::new(1)).is_some());
+    }
+}
+
+#[test]
+fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically() {
+    let ctx = headless_ctx();
+    let expected_project = large_project(24);
+    let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
+    let mut state = default_route_state();
+    state.tab = RouteTab::Matrix;
+    let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
+    let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
+    let warm = route_frame_at(&ctx, 2.0, screen_input(), &mut state, &mut tab);
+    let (horizontal0, vertical0) = matrix_scrollbar_thumbs(&warm.shapes);
+    let baseline = state.clone();
+
+    // Horizontal scrollbar: the hit area is 10 px high around the 4 px thumb.
+    let start_h = pos2(horizontal0.center().x, horizontal0.top() - 3.0);
+    let end_h = pos2(start_h.x + 50.0, start_h.y);
+    let press_h = input_with_events(vec![
+        Event::PointerMoved(start_h),
+        pointer_button_event(start_h, true),
+    ]);
+    let _ = route_frame_at(&ctx, 3.0, press_h, &mut state, &mut tab);
+    let _ = route_frame_at(
+        &ctx,
+        4.0,
+        input_with_events(vec![Event::PointerMoved(end_h)]),
+        &mut state,
+        &mut tab,
+    );
+    let release_h = input_with_events(vec![
+        Event::PointerMoved(end_h),
+        pointer_button_event(end_h, false),
+    ]);
+    let _ = route_frame_at(&ctx, 5.0, release_h, &mut state, &mut tab);
+    let settled_h = route_frame_at(
+        &ctx,
+        6.0,
+        input_with_events(vec![Event::PointerMoved(pos2(10.0, 10.0))]),
+        &mut state,
+        &mut tab,
+    );
+    let after_horizontal = state.clone();
+    assert_ne!(
+        after_horizontal, baseline,
+        "horizontal scrollbar drag must update matrix_scroll"
+    );
+    assert_same_public_route_state(&after_horizontal, &baseline);
+    let (horizontal1, vertical1) = matrix_scrollbar_thumbs(&settled_h.shapes);
+    assert!(
+        horizontal1.center().x > horizontal0.center().x + 1.0,
+        "horizontal thumb must move right after dragging right"
+    );
+    assert_close(horizontal1.center().y, horizontal0.center().y);
+    assert_close(vertical1.center().y, vertical0.center().y);
+
+    // Vertical scrollbar: the hit area is 10 px wide around the 4 px thumb.
+    let start_v = pos2(vertical1.left() - 3.0, vertical1.center().y);
+    let end_v = pos2(start_v.x, start_v.y + 60.0);
+    let press_v = input_with_events(vec![
+        Event::PointerMoved(start_v),
+        pointer_button_event(start_v, true),
+    ]);
+    let _ = route_frame_at(&ctx, 7.0, press_v, &mut state, &mut tab);
+    let _ = route_frame_at(
+        &ctx,
+        8.0,
+        input_with_events(vec![Event::PointerMoved(end_v)]),
+        &mut state,
+        &mut tab,
+    );
+    let release_v = input_with_events(vec![
+        Event::PointerMoved(end_v),
+        pointer_button_event(end_v, false),
+    ]);
+    let _ = route_frame_at(&ctx, 9.0, release_v, &mut state, &mut tab);
+    let settled_v = route_frame_at(
+        &ctx,
+        10.0,
+        input_with_events(vec![Event::PointerMoved(pos2(10.0, 10.0))]),
+        &mut state,
+        &mut tab,
+    );
+    assert_ne!(
+        state, after_horizontal,
+        "vertical scrollbar drag must update matrix_scroll"
+    );
+    assert_same_public_route_state(&state, &after_horizontal);
+    let (horizontal2, vertical2) = matrix_scrollbar_thumbs(&settled_v.shapes);
+    assert!(
+        vertical2.center().y > vertical1.center().y + 1.0,
+        "vertical thumb must move down after dragging down"
+    );
+    assert_close(horizontal2.center().x, horizontal1.center().x);
+    assert_close(vertical2.center().x, vertical1.center().x);
+    assert_eq!(tab.project, expected_project);
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+#[test]
+fn inspector_reverse_click_from_description_to_title_preserves_text_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let desc_rect = fields[1];
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Перевал Ветров", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, desc_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "Новое описание перевала.", &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Горный тракт и застава на границе королевства."
+    );
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Новое описание перевала."
+    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(
+        tab.history.undo_len(),
+        2,
+        "description commit must add one entry without a rollback"
+    );
+
+    let _ = type_into_focused(&ctx, "Перевал Северный", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Северный");
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Новое описание перевала."
+    );
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_shift_tab_from_description_to_title_preserves_text_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let desc_rect = fields[1];
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Перевал Ветров", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, desc_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "Описание после Shift+Tab.", &mut tab, &mut state);
+    let _ = inspector_frame(
+        &ctx,
+        raw_events_tall(vec![key_event(Key::Tab, Modifiers::SHIFT)]),
+        &mut tab,
+        &mut state,
+    );
+    let _ = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Описание после Shift+Tab."
+    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert_eq!(tab.history.undo_len(), 2);
+
+    let _ = type_into_focused(&ctx, "Перевал Северный", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Ветров");
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Перевал Северный");
+    assert_eq!(
+        demo_location(&tab, DEMO_PASS_ID).description,
+        "Описание после Shift+Tab."
+    );
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_reverse_click_from_width_to_x_commits_width_once() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(
+        fields.len() >= 5,
+        "location frame fields must render: {}",
+        fields.len()
+    );
+    let x_rect = fields[2];
+    let width_rect = fields[4];
+    assert!(width_rect.top() > x_rect.top());
+
+    let _ = click_inspector(&ctx, width_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "420", &mut tab, &mut state);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).width, 372.0);
+    let _ = click_inspector(&ctx, x_rect.center(), &mut tab, &mut state);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).width, 420.0);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).x, -600.0);
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "-650", &mut tab, &mut state);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).x, -600.0);
+    assert!(state.commit_pending(&mut tab));
+    assert_close(demo_location(&tab, DEMO_PASS_ID).x, -650.0);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).width, 420.0);
+    assert_close(demo_location(&tab, DEMO_PASS_ID).y, -250.0);
+    assert_eq!(tab.history.undo_len(), 2);
+}
+
+#[test]
+fn inspector_reverse_click_from_note_text_to_title_preserves_text_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Note(NoteId::from(DEMO_SECRET_NOTE_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(fields.len() >= 2);
+    let title_rect = fields[0];
+    let text_rect = fields[1];
+    assert!(text_rect.height() > title_rect.height());
+
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Тайна гавани", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, text_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_note(&tab, DEMO_SECRET_NOTE_ID).title, "Тайна гавани");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "Новый текст заметки.", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, title_rect.center(), &mut tab, &mut state);
+    assert_eq!(
+        demo_note(&tab, DEMO_SECRET_NOTE_ID).text,
+        "Новый текст заметки."
+    );
+    assert_eq!(demo_note(&tab, DEMO_SECRET_NOTE_ID).title, "Тайна гавани");
+    assert_eq!(tab.history.undo_len(), 2);
+
+    let _ = type_into_focused(&ctx, "Тайна обсерватории", &mut tab, &mut state);
+    assert_eq!(demo_note(&tab, DEMO_SECRET_NOTE_ID).title, "Тайна гавани");
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(
+        demo_note(&tab, DEMO_SECRET_NOTE_ID).title,
+        "Тайна обсерватории"
+    );
+    assert_eq!(
+        demo_note(&tab, DEMO_SECRET_NOTE_ID).text,
+        "Новый текст заметки."
+    );
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_reverse_click_from_hours_to_path_name_preserves_hours_and_history() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Path(PathId::from(DEMO_SALT_ROAD_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(
+        fields.len() >= 4,
+        "path fields must render: {}",
+        fields.len()
+    );
+    let name_rect = fields[0];
+    let hours_rect = fields[3];
+    assert!(hours_rect.top() > name_rect.top());
+
+    let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Новый тракт", &mut tab, &mut state);
+    let _ = click_inspector(&ctx, hours_rect.center(), &mut tab, &mut state);
+    assert_eq!(demo_path(&tab, DEMO_SALT_ROAD_ID).name, "Новый тракт");
+    assert_eq!(tab.history.undo_len(), 1);
+
+    let _ = type_into_focused(&ctx, "60", &mut tab, &mut state);
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 72.0);
+    let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 60.0);
+    assert_eq!(demo_path(&tab, DEMO_SALT_ROAD_ID).name, "Новый тракт");
+    assert_eq!(tab.history.undo_len(), 2);
+
+    let _ = type_into_focused(&ctx, "Соляной тракт Севера", &mut tab, &mut state);
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(
+        demo_path(&tab, DEMO_SALT_ROAD_ID).name,
+        "Соляной тракт Севера"
+    );
+    assert_close(demo_path(&tab, DEMO_SALT_ROAD_ID).travel_hours, 60.0);
+    assert_eq!(tab.history.undo_len(), 3);
+}
+
+#[test]
+fn inspector_group_name_is_limited_to_sixty_chars_before_commit() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Group(GroupId::from(DEMO_GROUP_ID));
+    let mut state = InspectorState::default();
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(!fields.is_empty());
+    let name_rect = fields[0];
+
+    let _ = click_inspector(&ctx, name_rect.center(), &mut tab, &mut state);
+    let too_long = "Г".repeat(MAX_GROUP_NAME_CHARS + 40);
+    let expected: String = too_long.chars().take(MAX_GROUP_NAME_CHARS).collect();
+    let typed = type_into_focused(&ctx, &too_long, &mut tab, &mut state);
+    assert_eq!(demo_group(&tab, DEMO_GROUP_ID).name, "Северный путь");
+    let name_shape = text_shape_positions(&typed.shapes)
+        .into_iter()
+        .map(|shape| shape.text)
+        .find(|text| text.chars().all(|ch| ch == 'Г') && text.chars().count() >= 10)
+        .expect("typed group name must be painted");
+    assert_eq!(name_shape.chars().count(), MAX_GROUP_NAME_CHARS);
+    assert_eq!(name_shape, expected);
+    assert!(state.commit_pending(&mut tab));
+    assert_eq!(demo_group(&tab, DEMO_GROUP_ID).name, expected);
+    assert_eq!(
+        demo_group(&tab, DEMO_GROUP_ID).name.chars().count(),
+        MAX_GROUP_NAME_CHARS
+    );
+    assert_eq!(tab.history.undo_len(), 1);
+}
+
+#[test]
+fn inspector_remove_tab_drops_state_textures_and_pending_drafts() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let Some(asset) = tab.assets.get_mut(&pass_image) else {
+        panic!("demo asset must exist");
+    };
+    asset.thumbnail = Some(Arc::new(DecodedImage::new(2, 2, thumbnail_rgba(2, 2))));
+    let mut state = InspectorState::default();
+    let (_, overview) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let loaded = textured_meshes(&overview.shapes);
+    assert_eq!(loaded.len(), 1);
+    let first_texture = loaded[0].0;
+    assert!(overview.texture_ids_set.contains(&first_texture));
+    assert!(format!("{state:?}").contains("thumbnails: 1"));
+
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let (_, location_frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let fields = input_field_rects(&location_frame.shapes);
+    assert!(!fields.is_empty());
+    let _ = click_inspector(&ctx, fields[0].center(), &mut tab, &mut state);
+    let _ = type_into_focused(&ctx, "Черновик удалённой вкладки", &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+
+    state.remove_tab(tab.tab_id);
+    let debug = format!("{state:?}");
+    assert!(
+        !debug.contains("thumbnails"),
+        "remove_tab must drop the tab entry with its textures: {debug}"
+    );
+    assert!(
+        !state.commit_pending(&mut tab),
+        "remove_tab must drop pending drafts"
+    );
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+    state.cancel_pending(tab.tab_id);
+    state.remove_tab(TabId::new(999));
+
+    tab.selection = Selection::None;
+    let (_, reopened) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let reloaded = textured_meshes(&reopened.shapes);
+    assert_eq!(reloaded.len(), 1);
+    assert!(reopened.texture_ids_set.contains(&reloaded[0].0));
+    assert!(format!("{state:?}").contains("thumbnails: 1"));
+}
+
+#[test]
+fn inspector_overview_loads_thumbnails_lazily_when_locations_section_expands() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let mut state = InspectorState::default();
+    let (_, initial) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let header = text_shape_positions(&initial.shapes)
+        .into_iter()
+        .find(|shape| shape.text == "ЛОКАЦИИ")
+        .expect("overview.locations header must render");
+    let header_click = pos2(header.pos.x + 24.0, header.pos.y + header.size.y * 0.5);
+
+    let _ = click_inspector(&ctx, header_click, &mut tab, &mut state);
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let Some(asset) = tab.assets.get_mut(&pass_image) else {
+        panic!("demo asset must exist");
+    };
+    asset.thumbnail = Some(Arc::new(DecodedImage::new(2, 2, thumbnail_rgba(2, 2))));
+
+    let (_, collapsed) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert!(
+        textured_meshes(&collapsed.shapes).is_empty(),
+        "collapsed locations section must not load or paint thumbnails"
+    );
+    assert!(!format!("{state:?}").contains("thumbnails: 1"));
+
+    let expanded = click_inspector(&ctx, header_click, &mut tab, &mut state);
+    let meshes = textured_meshes(&expanded.shapes);
+    assert_eq!(meshes.len(), 1);
+    assert!(expanded.texture_ids_set.contains(&meshes[0].0));
+    assert!(format!("{state:?}").contains("thumbnails: 1"));
+}
+
+#[test]
+fn inspector_thumbnail_uv_cover_crops_portrait_square_and_landscape() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::None;
+    let pass_image = demo_location(&tab, DEMO_PASS_ID).image.clone();
+    let harbor_image = demo_location(&tab, DEMO_HARBOR_ID).image.clone();
+    let observatory_image = demo_location(&tab, DEMO_OBSERVATORY_ID).image.clone();
+    let thumbnails = [
+        (pass_image, 2, 4),
+        (harbor_image, 2, 2),
+        (observatory_image, 4, 2),
+    ];
+    for (image, width, height) in thumbnails {
+        let Some(asset) = tab.assets.get_mut(&image) else {
+            panic!("demo asset must exist");
+        };
+        asset.thumbnail = Some(Arc::new(DecodedImage::new(
+            width,
+            height,
+            thumbnail_rgba(width, height),
+        )));
+    }
+    let mut state = InspectorState::default();
+    let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    assert_eq!(response.delete_request, None);
+    let meshes = textured_meshes(&frame.shapes);
+    assert_eq!(meshes.len(), 3);
+    for &(texture, _, _) in &meshes {
+        assert!(frame.texture_ids_set.contains(&texture));
+    }
+
+    // 2×4 portrait: full width, vertically centered crop (v 0.25..0.75).
+    let portrait = meshes[0].2;
+    assert_close(portrait.left(), 0.0);
+    assert_close(portrait.right(), 1.0);
+    assert_close(portrait.top(), 0.25);
+    assert_close(portrait.bottom(), 0.75);
+    assert_close(portrait.width(), 1.0);
+    assert_close(portrait.height(), 0.5);
+
+    // 2×2 square: full UV rectangle.
+    let square = meshes[1].2;
+    assert_eq!(square, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+
+    // 4×2 landscape: full height, horizontally centered crop (u 0.25..0.75).
+    let landscape = meshes[2].2;
+    assert_close(landscape.left(), 0.25);
+    assert_close(landscape.right(), 0.75);
+    assert_close(landscape.top(), 0.0);
+    assert_close(landscape.bottom(), 1.0);
+    assert_close(landscape.width(), 0.5);
+    assert_close(landscape.height(), 1.0);
+    assert_eq!(tab.history.undo_len(), 0);
+}

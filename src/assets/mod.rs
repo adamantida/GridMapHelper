@@ -214,6 +214,16 @@ pub fn content_hash(bytes: &[u8]) -> String {
     hex
 }
 
+/// Идентификатор ассета по уже вычисленному SHA-256 содержимого: `asset-<hash>`.
+pub fn asset_id_from_hash(content_hash: &str) -> AssetId {
+    AssetId::new(format!("asset-{content_hash}"))
+}
+
+/// Идентификатор ассета по байтам содержимого без декодирования изображения.
+pub fn asset_id_for_bytes(bytes: &[u8]) -> AssetId {
+    asset_id_from_hash(&content_hash(bytes))
+}
+
 /// Находит ассет с указанным хешем содержимого.
 pub fn find_asset_by_hash(store: &AssetStore, content_hash: &str) -> Option<AssetId> {
     store
@@ -236,7 +246,7 @@ pub fn insert_image_from_bytes(
 
     let decoded = decode_image(bytes)?;
     let is_avif = decode::is_avif_bytes(bytes);
-    let id = AssetId::new(format!("asset-{hash}"));
+    let id = asset_id_from_hash(&hash);
     let asset = ImageAsset {
         id: id.clone(),
         content_hash: hash,
