@@ -32,12 +32,7 @@ pub(crate) fn field_label(ui: &mut Ui, text: &str) {
 ///
 /// Работает за O(n) по длине текста (egui сам подставляет `…` при `max_rows = 1`),
 /// поэтому безопасна для длинных описаний до `MAX_TEXT_CHARS` символов.
-pub(crate) fn truncate_text(
-    painter: &Painter,
-    text: &str,
-    font: FontId,
-    max_width: f32,
-) -> String {
+pub(crate) fn truncate_text(painter: &Painter, text: &str, font: FontId, max_width: f32) -> String {
     if text.is_empty() {
         return String::new();
     }

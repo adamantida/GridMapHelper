@@ -12,9 +12,9 @@ use crate::app::{AtlasTab, TabId};
 use crate::assets::{AssetStore, asset_id_for_bytes, encode_data_url, insert_image_from_bytes};
 use crate::geometry::Camera;
 use crate::model::{
-    Anchor, AnchorId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, Group, GroupColor, GroupId,
-    Location, LocationId, Note, NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind,
-    PathRouting, PathShape, Project, Viewport,
+    Anchor, AnchorId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, Group, GroupColor, GroupId, Location,
+    LocationId, Note, NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind, PathRouting,
+    PathShape, Project, Viewport,
 };
 
 /// Заголовок демо-атласа.

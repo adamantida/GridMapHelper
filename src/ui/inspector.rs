@@ -390,9 +390,8 @@ fn render_overview(
             .assets
             .get(&location.image)
             .and_then(|asset| asset.thumbnail.clone());
-        let texture = thumbnail.and_then(|thumb| {
-            thumbnail_texture(ui.ctx(), state, &location.image, thumb.as_ref())
-        });
+        let texture = thumbnail
+            .and_then(|thumb| thumbnail_texture(ui.ctx(), state, &location.image, thumb.as_ref()));
         location_rows.push((
             location.id.clone(),
             first_letter(&location.title),
@@ -2211,9 +2210,9 @@ fn field_section(key: &FieldKey) -> &'static str {
 
 fn field_char_limit(key: &FieldKey) -> usize {
     match key {
-        FieldKey::LocationDescription(_)
-        | FieldKey::PathDescription(_)
-        | FieldKey::NoteText(_) => MAX_TEXT_CHARS,
+        FieldKey::LocationDescription(_) | FieldKey::PathDescription(_) | FieldKey::NoteText(_) => {
+            MAX_TEXT_CHARS
+        }
         _ => MAX_TITLE_CHARS,
     }
 }

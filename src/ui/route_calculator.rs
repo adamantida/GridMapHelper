@@ -1002,8 +1002,7 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
         let thumb_h = (track_h * body_h / body_content_h).clamp(18.0_f32.min(track_h), track_h);
         let scroll_range = track_h - thumb_h;
         let mut thumb_y = track_top + scroll_range * (scroll.y / max_y);
-        let hit_rect =
-            Rect::from_min_size(pos2(rect.right() - 10.0, thumb_y), vec2(10.0, thumb_h));
+        let hit_rect = Rect::from_min_size(pos2(rect.right() - 10.0, thumb_y), vec2(10.0, thumb_h));
         let bar_response = ui
             .interact(
                 hit_rect,
@@ -1012,8 +1011,8 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
             )
             .on_hover_cursor(CursorIcon::ResizeVertical);
         if bar_response.dragged() && scroll_range > 0.0 {
-            scroll.y = (scroll.y + bar_response.drag_delta().y * max_y / scroll_range)
-                .clamp(0.0, max_y);
+            scroll.y =
+                (scroll.y + bar_response.drag_delta().y * max_y / scroll_range).clamp(0.0, max_y);
             thumb_y = track_top + scroll_range * (scroll.y / max_y);
         }
         let active = bar_response.dragged() || bar_response.hovered();
@@ -1030,10 +1029,7 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
         let thumb_w = (track_w * avail / table_w).clamp(18.0_f32.min(track_w), track_w);
         let scroll_range = track_w - thumb_w;
         let mut thumb_x = track_left + scroll_range * (scroll.x / max_x);
-        let hit_rect = Rect::from_min_size(
-            pos2(thumb_x, body_bottom - 10.0),
-            vec2(thumb_w, 10.0),
-        );
+        let hit_rect = Rect::from_min_size(pos2(thumb_x, body_bottom - 10.0), vec2(thumb_w, 10.0));
         let bar_response = ui
             .interact(
                 hit_rect,
@@ -1042,8 +1038,8 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
             )
             .on_hover_cursor(CursorIcon::ResizeHorizontal);
         if bar_response.dragged() && scroll_range > 0.0 {
-            scroll.x = (scroll.x + bar_response.drag_delta().x * max_x / scroll_range)
-                .clamp(0.0, max_x);
+            scroll.x =
+                (scroll.x + bar_response.drag_delta().x * max_x / scroll_range).clamp(0.0, max_x);
             thumb_x = track_left + scroll_range * (scroll.x / max_x);
         }
         let active = bar_response.dragged() || bar_response.hovered();
