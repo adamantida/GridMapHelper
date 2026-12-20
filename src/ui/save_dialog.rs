@@ -610,9 +610,9 @@ pub fn save_tab_to(tab: &mut AtlasTab, target: &SaveTarget, title: &str) -> Resu
         Some(tab.camera.to_viewport()),
     )
     .map_err(|error| SaveError::Write(error.to_string()))?;
-    let before = tab.project.clone();
-    tab.project.title = new_title;
-    tab.history.record(before, &tab.project);
+    // Название применяется только после успешной записи файла и оформляется общей
+    // командой `app::actions::set_project_title` (одна запись истории при изменении).
+    let _ = crate::app::actions::set_project_title(tab, new_title);
     tab.mark_saved_to(target.path.clone());
     Ok(())
 }
@@ -653,7 +653,7 @@ pub fn show_save_dialog(
         state.overwrite_pending = false;
     }
     let p = palette();
-    let has_current = tab.current_path.is_some();
+    let has_current = mode_available(tab, SaveMode::Current);
     let modal = egui::Modal::new(Id::unique("gridmap_save_dialog"))
         .backdrop_color(with_alpha(p.bg, 172))
         .frame(

@@ -7,8 +7,6 @@
 //! `ViewportCommand::StartDrag` / `Maximized`; изменение размера за края и углы —
 //! [`show_resize_borders`] через `ViewportCommand::BeginResize`.
 
-use std::path::PathBuf;
-
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, FontId, Layout, PointerButton, Rect,
     ResizeDirection, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, pos2, vec2,
@@ -18,6 +16,8 @@ use crate::app::{AppUiState, AtlasTab, TabSet};
 use crate::theme::{FontRole, palette, with_alpha};
 
 use super::top_bar::{UiIcon, paint_ui_icon};
+
+pub use crate::app::files::projects_dir;
 
 /// Высота собственной шапки окна.
 pub const CHROME_HEIGHT: f32 = 38.0;
@@ -64,8 +64,6 @@ pub enum ChromeAction {
     ZoomOut,
     /// «Вписать всё».
     Fit,
-    /// Сбросить масштаб к 100%.
-    ResetZoom,
     /// Показать или скрыть инспектор.
     ToggleInspector,
     /// Открыть или закрыть калькулятор маршрутов.
@@ -108,22 +106,6 @@ pub fn window_title(tabs: &TabSet) -> String {
         }
         None => "GridMapHelper".to_owned(),
     }
-}
-
-/// Папка проектов по умолчанию: `Документы/GridMapHelper` (или домашняя папка).
-#[must_use]
-pub fn projects_dir() -> PathBuf {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
-    let base = match home {
-        Some(home) => {
-            let documents = home.join("Documents");
-            if documents.is_dir() { documents } else { home }
-        }
-        None => PathBuf::from("."),
-    };
-    base.join("GridMapHelper")
 }
 
 // ----------------------------------------------------------------------
@@ -403,57 +385,82 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
         },
     );
 
-    // Полоса вкладок между меню и кнопками окна.
+    // Полоса вкладок между меню и кнопками окна. Кнопка «+» зарезервирована
+    // справа вне прокручиваемой области и всегда доступна; сами вкладки при
+    // переполнении прокручиваются горизонтально.
     let tabs_left = menus_left + menus_w + 16.0;
     let tabs_right = right_rect.left() - 4.0;
     if tabs_right > tabs_left + 30.0 {
-        let tabs_rect =
-            Rect::from_min_max(pos2(tabs_left, rect.top()), pos2(tabs_right, rect.bottom()));
+        let plus_size = 26.0;
+        let plus_rect = Rect::from_min_size(
+            pos2(tabs_right - plus_size, rect.center().y - plus_size * 0.5),
+            vec2(plus_size, plus_size),
+        );
+        let scroll_rect = Rect::from_min_max(
+            pos2(tabs_left, rect.top()),
+            pos2(plus_rect.left() - 6.0, rect.bottom()),
+        );
+        if scroll_rect.width() > 8.0 {
+            let last_active_key = egui::Id::unique("gridmap_tabs_last_active");
+            let active_id = tabs.active_id();
+            let last_active = ui
+                .ctx()
+                .data(|data| data.get_temp::<Option<crate::app::TabId>>(last_active_key))
+                .flatten();
+            let active_changed = last_active != active_id;
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(scroll_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(scroll_rect);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("gridmap_tabs_scroll")
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| {
+                            let title_font = FontId::new(11.5, FontRole::SansBold.family());
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                for tab in tabs.tabs() {
+                                    let text_w = ui
+                                        .painter()
+                                        .layout_no_wrap(
+                                            tab.display_title().to_owned(),
+                                            title_font.clone(),
+                                            p.text,
+                                        )
+                                        .size()
+                                        .x;
+                                    let width =
+                                        (text_w + 12.0 + 12.0 + 8.0 + 22.0).clamp(96.0, 196.0);
+                                    let active = active_id == Some(tab.tab_id);
+                                    let (body_clicked, close_clicked, tab_rect) =
+                                        tab_widget(ui, tab, width, active, tab.dirty());
+                                    if active && active_changed {
+                                        ui.scroll_to_rect(tab_rect, Some(Align::Center));
+                                    }
+                                    if close_clicked {
+                                        action = ChromeAction::CloseTab(tab.tab_id);
+                                    } else if body_clicked && !active {
+                                        action = ChromeAction::ActivateTab(tab.tab_id);
+                                    }
+                                }
+                            });
+                        });
+                },
+            );
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(last_active_key, active_id));
+        }
         ui.scope_builder(
             UiBuilder::new()
-                .max_rect(tabs_rect)
+                .max_rect(plus_rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.set_clip_rect(tabs_rect);
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let title_font = FontId::new(11.5, FontRole::SansBold.family());
-                let available = (tabs_rect.width() - 32.0).max(0.0);
-                let mut widths: Vec<f32> = tabs
-                    .tabs()
-                    .iter()
-                    .map(|tab| {
-                        let text_w = ui
-                            .painter()
-                            .layout_no_wrap(
-                                tab.display_title().to_owned(),
-                                title_font.clone(),
-                                p.text,
-                            )
-                            .size()
-                            .x;
-                        (text_w + 12.0 + 12.0 + 8.0 + 22.0).clamp(96.0, 196.0)
-                    })
-                    .collect();
-                let gaps = 3.0 * widths.len().saturating_sub(1) as f32;
-                let total: f32 = widths.iter().sum::<f32>() + gaps;
-                if total > available && !widths.is_empty() {
-                    let wanted = (available - gaps).max(68.0 * widths.len() as f32);
-                    let sum: f32 = widths.iter().sum::<f32>().max(1.0);
-                    let factor = wanted / sum;
-                    for width in &mut widths {
-                        *width = (*width * factor).max(68.0);
-                    }
-                }
-                for (tab, width) in tabs.tabs().iter().zip(widths.iter().copied()) {
-                    let active = tabs.active_id() == Some(tab.tab_id);
-                    let (body_clicked, close_clicked) =
-                        tab_widget(ui, tab, width, active, tab.dirty());
-                    if close_clicked {
-                        action = ChromeAction::CloseTab(tab.tab_id);
-                    } else if body_clicked && !active {
-                        action = ChromeAction::ActivateTab(tab.tab_id);
-                    }
-                }
+                ui.set_clip_rect(plus_rect);
                 if plus_button(ui) {
                     action = ChromeAction::NewProject;
                 }
@@ -463,7 +470,13 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
     action
 }
 
-fn tab_widget(ui: &mut Ui, tab: &AtlasTab, width: f32, active: bool, dirty: bool) -> (bool, bool) {
+fn tab_widget(
+    ui: &mut Ui,
+    tab: &AtlasTab,
+    width: f32,
+    active: bool,
+    dirty: bool,
+) -> (bool, bool, Rect) {
     let p = palette();
     let title_font = FontId::new(11.5, FontRole::SansBold.family());
     let close_w = 22.0;
@@ -566,7 +579,7 @@ fn tab_widget(ui: &mut Ui, tab: &AtlasTab, width: f32, active: bool, dirty: bool
         close_stroke,
     );
     let _ = close_resp.on_hover_text("Закрыть вкладку");
-    (body_clicked, close_clicked)
+    (body_clicked, close_clicked, body_rect.union(close_rect))
 }
 
 fn plus_button(ui: &mut Ui) -> bool {

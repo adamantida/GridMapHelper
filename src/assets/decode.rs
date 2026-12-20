@@ -116,6 +116,41 @@ pub(crate) fn is_avif_bytes(bytes: &[u8]) -> bool {
     false
 }
 
+/// Определяет медиатип поддерживаемого изображения по сигнатуре содержимого.
+///
+/// Канонический помощник для импорта и регистрации ассетов: SVG (с учётом BOM и
+/// ведущих пробелов), AVIF (`ftyp`/бренды `avif`/`avis`), PNG, JPEG, GIF (первый
+/// кадр), WebP и BMP. Возвращает `None` для пустых данных и неподдерживаемых
+/// форматов.
+#[must_use]
+pub fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if looks_like_svg(bytes) {
+        return Some("image/svg+xml");
+    }
+    if is_avif_bytes(bytes) {
+        return Some("image/avif");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
 fn decoded_from_dynamic(image: image::DynamicImage) -> DecodedImage {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
