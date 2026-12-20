@@ -1411,12 +1411,7 @@ fn run_ui_frame<R>(
     let mut output = ctx.run_ui(input, |ui| {
         result = Some(run(ui));
     });
-    let texture_ids_set: Vec<egui::TextureId> = output
-        .textures_delta
-        .set
-        .keys()
-        .copied()
-        .collect();
+    let texture_ids_set: Vec<egui::TextureId> = output.textures_delta.set.keys().copied().collect();
     let shapes = std::mem::take(&mut output.shapes);
     output.textures_delta.clear();
     (
@@ -1453,16 +1448,32 @@ fn text_shape_positions(shapes: &[egui::epaint::ClippedShape]) -> Vec<TextShapeI
     out
 }
 
-fn textured_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::TextureId, Rect)> {
-    let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+fn textured_meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::TextureId, Rect, Rect)> {
     let mut out = Vec::new();
     for clipped in shapes {
         visit_shape(&clipped.shape, &mut |shape| {
-            if let egui::Shape::Rect(rect_shape) = shape
-                && let Some(brush) = &rect_shape.brush
-                && brush.uv == full_uv
+            if let egui::Shape::Mesh(mesh) = shape
+                && let Some(first) = mesh.vertices.first()
             {
-                out.push((brush.fill_texture_id, brush.uv));
+                let mut min = first.pos;
+                let mut max = first.pos;
+                let mut uv_min = first.uv;
+                let mut uv_max = first.uv;
+                for vertex in &mesh.vertices {
+                    min.x = min.x.min(vertex.pos.x);
+                    min.y = min.y.min(vertex.pos.y);
+                    max.x = max.x.max(vertex.pos.x);
+                    max.y = max.y.max(vertex.pos.y);
+                    uv_min.x = uv_min.x.min(vertex.uv.x);
+                    uv_min.y = uv_min.y.min(vertex.uv.y);
+                    uv_max.x = uv_max.x.max(vertex.uv.x);
+                    uv_max.y = uv_max.y.max(vertex.uv.y);
+                }
+                out.push((
+                    mesh.texture_id,
+                    Rect::from_min_max(min, max),
+                    Rect::from_min_max(uv_min, uv_max),
+                ));
             }
         });
     }
@@ -2050,13 +2061,19 @@ fn inspector_overview_creates_and_paints_thumbnail_texture_headless() {
 
     let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     assert_eq!(response.delete_request, None);
-    let textured = textured_rects(&frame.shapes);
+    let textured = textured_meshes(&frame.shapes);
     assert_eq!(
         textured.len(),
         1,
-        "only the location with a thumbnail must paint a textured icon"
+        "only the location with a thumbnail must paint a textured mesh"
     );
-    let thumb_id = textured[0].0;
+    let (thumb_id, thumb_rect, uv) = textured[0];
+    assert_eq!(uv, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)));
+    assert!((10.0..40.0).contains(&thumb_rect.width()));
+    assert!((10.0..40.0).contains(&thumb_rect.height()));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1400.0));
+    assert!(screen.contains(thumb_rect.min()));
+    assert!(screen.contains(thumb_rect.max()));
     assert!(
         frame.texture_ids_set.contains(&thumb_id),
         "thumbnail texture must be uploaded on first paint"
@@ -2064,7 +2081,7 @@ fn inspector_overview_creates_and_paints_thumbnail_texture_headless() {
     assert!(format!("{state:?}").contains("thumbnails: 1"));
 
     let (_, second) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
-    let textured_again = textured_rects(&second.shapes);
+    let textured_again = textured_meshes(&second.shapes);
     assert_eq!(textured_again.len(), 1);
     assert_eq!(textured_again[0].0, thumb_id);
     assert!(
@@ -2089,7 +2106,7 @@ fn inspector_overview_ignores_invalid_thumbnail_without_panicking() {
     let (response, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     assert_eq!(response.delete_request, None);
     assert!(
-        textured_rects(&frame.shapes).is_empty(),
+        textured_meshes(&frame.shapes).is_empty(),
         "invalid RGBA thumbnail must fall back to the letter icon"
     );
     assert!(!format!("{state:?}").contains("thumbnails: 1"));
@@ -2203,6 +2220,7 @@ fn route_calculator_matrix_wheel_scrolls_horizontally_with_shift_and_vertically_
     let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
     let mut state = default_route_state();
     state.tab = RouteTab::Matrix;
+    let _ = route_frame(&ctx, screen_input(), &mut state, &mut tab);
     let warm = route_frame(&ctx, screen_input(), &mut state, &mut tab);
     let hover = matrix_body_rect(&warm.shapes).center();
     let _ = route_frame(
@@ -2254,6 +2272,7 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
     let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
     let mut state = default_route_state();
     state.tab = RouteTab::Matrix;
+    let _ = route_frame(&ctx, screen_input(), &mut state, &mut tab);
     let warm = route_frame(&ctx, screen_input(), &mut state, &mut tab);
     let (horizontal0, vertical0) = matrix_scrollbar_thumbs(&warm.shapes);
     let baseline = state.clone();
