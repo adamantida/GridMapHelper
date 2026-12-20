@@ -5389,6 +5389,16 @@ fn key_event(key: Key, modifiers: Modifiers) -> Event {
     }
 }
 
+fn key_release_event(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
 #[test]
 fn inline_key_action_rules_for_every_target() {
     let targets = [
@@ -6160,6 +6170,12 @@ fn show_inline_editor_headless_renders_every_target_at_extreme_zoom() {
             });
             assert!(outcome.committed, "{target:?} at {zoom}: {outcome:?}");
             assert!(tab.inline_edit.is_none(), "{target:?} at {zoom}");
+            // Release Enter so the next target/zoom gets repeat = false again.
+            let enter_release = RawInput {
+                events: vec![key_release_event(Key::Enter)],
+                ..input()
+            };
+            run_ui_cleared(&ctx, enter_release, |_ui| {});
         }
     }
 }
@@ -6603,6 +6619,14 @@ fn regression_t10_qa01_menu_delete_enter_and_space_do_not_confirm_in_same_frame(
     );
     assert_eq!(tab.history.undo_len(), 0);
 
+    // egui reports a repeated press without a release as `repeat = true`;
+    // release Enter before the separate confirmation press.
+    let enter_release = RawInput {
+        events: vec![key_release_event(Key::Enter)],
+        ..input()
+    };
+    run_ui_cleared(&ctx, enter_release, |_ui| {});
+
     // A separate Enter press confirms the pending deletion.
     let enter = RawInput {
         events: vec![key_event(Key::Enter, Modifiers::NONE)],
@@ -6654,6 +6678,13 @@ fn regression_t10_qa01_menu_delete_enter_and_space_do_not_confirm_in_same_frame(
     ));
     assert_eq!(tab.project.paths.len(), 4);
     assert_eq!(tab.history.undo_len(), 0);
+
+    // Release Space before the separate Enter confirmation press.
+    let space_release = RawInput {
+        events: vec![key_release_event(Key::Space)],
+        ..input()
+    };
+    run_ui_cleared(&ctx, space_release, |_ui| {});
 
     let enter = RawInput {
         events: vec![key_event(Key::Enter, Modifiers::NONE)],
@@ -7126,7 +7157,9 @@ fn qa03_long_cyrillic_label_project() -> Project {
 fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
     let ctx = headless_ctx();
     let viewport = input_viewport();
-    let camera = Camera::default();
+    // The fixture label sits above the origin; pan the camera so the drawn label
+    // (and the double-click points) are inside the viewport.
+    let camera = Camera::new(0.0, 100.0, 1.0);
     let way = PathId::from("way-long");
     let project = qa03_long_cyrillic_label_project();
     let path = project.paths[0].clone();
@@ -7155,7 +7188,8 @@ fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
         duration_rect.center().y,
     );
     assert!(duration_rect.contains(duration_screen));
-    let duration_world = [duration_screen.x, duration_screen.y];
+    assert!(viewport.contains(duration_screen));
+    let duration_world = camera.screen_to_world([duration_screen.x, duration_screen.y]);
     assert!(
         label.rect.contains(duration_world),
         "duration point must lie inside the drawn measured label"
@@ -7168,7 +7202,8 @@ fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
     // Left part of the drawn name field.
     let name_screen = pos2(name_rect.left() + inset + 5.0, name_rect.center().y);
     assert!(name_rect.contains(name_screen));
-    let name_world = [name_screen.x, name_screen.y];
+    assert!(viewport.contains(name_screen));
+    let name_world = camera.screen_to_world([name_screen.x, name_screen.y]);
     assert!(label.rect.contains(name_world));
     assert_eq!(
         inline_target_at_world_measured(&ctx, &project, name_world, &labels),
@@ -7188,6 +7223,7 @@ fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
 
     // Double click through the measured egui input path opens PathDuration...
     let mut tab = menu_tab(project.clone());
+    tab.camera = camera;
     let mut state = CanvasState::new();
     let outcome = handle_canvas_input_with_measured_labels(
         &ctx,
@@ -7204,6 +7240,7 @@ fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
 
     // ...and the name part opens PathName.
     let mut tab = menu_tab(project);
+    tab.camera = camera;
     let mut state = CanvasState::new();
     let outcome = handle_canvas_input_with_measured_labels(
         &ctx,
