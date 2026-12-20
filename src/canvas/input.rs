@@ -628,7 +628,17 @@ pub fn handle_canvas_input_with_measured_labels(
 ) -> InputOutcome {
     let labels = super::render::layout_canvas_labels(ctx, &tab.project);
     let part_widths = measured_part_widths(ctx, &tab.project);
-    handle_canvas_input_internal(tab, state, viewport, input, &labels, Some(&part_widths))
+    let outcome =
+        handle_canvas_input_internal(tab, state, viewport, input, &labels, Some(&part_widths));
+    eprintln!(
+        "[dbg measured] labels={:?} widths={:?} pointer={:?} outcome={:?} inline={:?}",
+        labels,
+        part_widths,
+        input.pointer,
+        outcome,
+        tab.inline_edit.as_ref().map(|edit| edit.target.clone())
+    );
+    outcome
 }
 
 fn handle_canvas_input_internal(
