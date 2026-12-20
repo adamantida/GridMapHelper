@@ -1,6 +1,7 @@
 //! Декодирование растровых изображений, SVG и AVIF в RGBA8.
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, ImageFormat};
@@ -15,6 +16,12 @@ const SVG_MIN_RASTER_WIDTH: f32 = 1024.0;
 
 /// Максимальная ширина растра при импорте SVG.
 const SVG_MAX_RASTER_WIDTH: f32 = 2048.0;
+
+/// Системный резолвер шрифтов, общий для всех декодирований SVG в процессе.
+///
+/// `FontdbResolver::system()` лениво загружает системные шрифты при первом
+/// обращении к тексту; кэш не даёт повторным декодированиям сканировать их заново.
+static SYSTEM_FONT_RESOLVER: OnceLock<resvg::usvg::FontdbResolver> = OnceLock::new();
 
 /// Ошибки декодирования изображений.
 #[derive(Debug, Error)]
@@ -144,9 +151,9 @@ fn decode_gif_first_frame(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
 }
 
 fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, DecodeError> {
-    let font_resolver = resvg::usvg::FontdbResolver::system();
+    let font_resolver = SYSTEM_FONT_RESOLVER.get_or_init(resvg::usvg::FontdbResolver::system);
     let resolvers = resvg::usvg::Resolvers {
-        font: &font_resolver,
+        font: font_resolver,
         ..resvg::usvg::Resolvers::default()
     };
     let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default(), &resolvers)?;
