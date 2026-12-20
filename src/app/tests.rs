@@ -8957,7 +8957,10 @@ mod task11_app_tests {
             [60, 180, 90, 255],
             [40, 90, 220, 255],
         ];
-        let bytes: Vec<Vec<u8>> = colors.into_iter().map(task11_png_bytes_with_color).collect();
+        let bytes: Vec<Vec<u8>> = colors
+            .into_iter()
+            .map(task11_png_bytes_with_color)
+            .collect();
         let asset_ids: Vec<AssetId> = bytes.iter().map(|data| asset_id_for_bytes(data)).collect();
         let mut tokens = Vec::new();
         for (index, data) in bytes.iter().enumerate() {
@@ -9143,18 +9146,10 @@ mod task11_app_tests {
                 save_dialog, tabs, ..
             } = &mut app;
             let tab = tabs.active_mut().expect("demo tab");
-            let _ = task11_dialog_shapes_frame(
-                &ctx,
-                save_dialog,
-                tab,
-                task11_screen_input(Vec::new()),
-            );
-            let (_, shapes) = task11_dialog_shapes_frame(
-                &ctx,
-                save_dialog,
-                tab,
-                task11_screen_input(Vec::new()),
-            );
+            let _ =
+                task11_dialog_shapes_frame(&ctx, save_dialog, tab, task11_screen_input(Vec::new()));
+            let (_, shapes) =
+                task11_dialog_shapes_frame(&ctx, save_dialog, tab, task11_screen_input(Vec::new()));
             let texts: Vec<String> = task11_text_positions(&shapes)
                 .into_iter()
                 .map(|(text, _, _)| text)
@@ -9217,7 +9212,10 @@ mod task11_app_tests {
             assert_eq!(action, SaveDialogAction::None);
             let error = save_dialog.error.clone().expect("encoding inline error");
             assert!(error.contains("Идёт кодирование изображений в AVIF"));
-            assert!(error.contains("(0 из 1)"), "progress suffix expected: {error}");
+            assert!(
+                error.contains("(0 из 1)"),
+                "progress suffix expected: {error}"
+            );
             assert!(save_dialog.open);
         }
         assert!(!target_path.exists());
