@@ -637,8 +637,8 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
     let editor_id = inline_editor_id(&target);
     let marker_id = focus_marker_id(&target);
     let fresh_key = Id::unique(("gridmap_inline_edit_fresh", &target));
-    let opened_this_pass = ctx.data(|data| data.get_temp::<bool>(fresh_key).unwrap_or(false));
-    if opened_this_pass {
+    let opened_fresh = ctx.data(|data| data.get_temp::<bool>(fresh_key).unwrap_or(false));
+    if opened_fresh {
         ctx.data_mut(|data| {
             data.remove_temp::<bool>(fresh_key);
         });
@@ -653,7 +653,7 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
             outcome.repaint = true;
             return outcome;
         }
-        InlineKeyAction::Commit if !opened_this_pass => {
+        InlineKeyAction::Commit if !opened_fresh => {
             let _ = commit_inline_edit(tab);
             ctx.data_mut(|data| {
                 data.remove_temp::<bool>(marker_id);
@@ -689,10 +689,6 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
         MAX_TITLE_CHARS
     };
     let initialized = ctx.data(|data| data.get_temp::<bool>(marker_id).unwrap_or(false));
-    eprintln!(
-        "[dbg inline] target={target:?} marker={marker_id:?} initialized={initialized} opened_fresh={opened_this_pass} pass={}",
-        ctx.cumulative_pass_nr()
-    );
     let mut text = edit.text.clone();
     let mut edited_text: Option<String> = None;
     let mut lost_focus = false;
@@ -763,10 +759,6 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
             });
     });
     outcome.shown = true;
-    eprintln!(
-        "[dbg inline] after show target={target:?} first_frame={first_frame} lost_focus={lost_focus} edited={} initialized={initialized}",
-        edited_text.is_some()
-    );
     if first_frame {
         ctx.data_mut(|data| {
             data.insert_temp(marker_id, true);
