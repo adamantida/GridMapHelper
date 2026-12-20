@@ -3609,19 +3609,11 @@ fn canvas_input_waypoint_drag_updates_waypoints_and_undo_redo() {
     assert_eq!(stored.len(), 2);
     tab.history.clear();
 
-    // Clicking the path label selects the path and exposes its waypoint markers.
-    let labels = layout_path_labels(&tab.project);
-    let label = labels
-        .iter()
-        .find(|label| label.path_id == way)
-        .expect("label for way-1");
-    let center = label.rect.center();
-    canvas_click(
-        &mut tab,
-        &mut state,
-        pos2(center[0], center[1]),
-        SelectModifiers::NONE,
-    );
+    // Clicking the visible path line selects the path and exposes its waypoint markers.
+    let mid = path_geometry(&tab.project, &tab.project.paths[0])
+        .expect("geometry")
+        .midpoint();
+    canvas_click(&mut tab, &mut state, pos2(mid[0], mid[1]), SelectModifiers::NONE);
     assert_eq!(tab.selection, Selection::Path(way.clone()));
     assert!(tab.drag.is_none());
 
@@ -4009,19 +4001,16 @@ fn canvas_input_context_menu_keyboard_executes_shape_and_tone_commands() {
     let mut tab = tab();
     let mut state = CanvasState::new();
     let way = path_id("way-1");
-    let labels = layout_path_labels(&tab.project);
-    let label = labels
-        .iter()
-        .find(|label| label.path_id == way)
-        .expect("label for way-1");
-    let center = label.rect.center();
+    let mid = path_geometry(&tab.project, &tab.project.paths[0])
+        .expect("geometry")
+        .midpoint();
 
-    // Right-click on the path label selects the path and opens its menu.
+    // Right-click on the visible path line selects the path and opens its menu.
     let outcome = handle_canvas_input(
         &mut tab,
         &mut state,
         canvas_viewport(),
-        &CanvasInput::secondary_click(pos2(center[0], center[1]), SelectModifiers::NONE),
+        &CanvasInput::secondary_click(pos2(mid[0], mid[1]), SelectModifiers::NONE),
     );
     assert!(outcome.repaint);
     assert_eq!(tab.selection, Selection::Path(way.clone()));

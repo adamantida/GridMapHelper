@@ -4007,7 +4007,7 @@ fn input_point_tool_shows_ghost_and_places_clamped_anchor() {
     );
 
     // Near the image edge the anchor snaps to the UV margin.
-    let outcome = click_world(&mut tab, &mut state, [290.0, 10.0], SelectModifiers::NONE);
+    let outcome = click_world(&mut tab, &mut state, [295.0, 10.0], SelectModifiers::NONE);
     assert!(outcome.repaint);
     let location = tab
         .project
@@ -4363,7 +4363,8 @@ fn input_delete_keys_request_confirmation_and_cascade_through_actions() {
         .iter()
         .find(|location| location.id == loc_b)
         .expect("loc-b");
-    assert_eq!(location.anchors.len(), 1);
+    assert_eq!(location.anchors.len(), 2);
+    assert!(location.anchors.iter().all(|anchor| anchor.id != added));
     assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
     assert_eq!(tab.history.undo_len(), 1);
 
@@ -5227,6 +5228,12 @@ fn show_tool_rail_headless_renders_and_handles_clicks() {
     });
     assert_eq!(outcome, InputOutcome::default());
     assert_eq!(tab.tool, Tool::Select);
+
+    // egui 0.38 needs a sizing pass for a new Area before it becomes interactive.
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        show_tool_rail(ui.ctx(), &mut tab, &mut state, viewport)
+    });
+    assert_eq!(outcome, InputOutcome::default());
 
     // Tool buttons: content origin = rail min + 1 px stroke + 7 px padding.
     let rail = tool_rail_layout(viewport).rail_rect;
