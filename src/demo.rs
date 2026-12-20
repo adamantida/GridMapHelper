@@ -6,6 +6,8 @@
 //! прикреплена к локации) и группа «Северный путь». SVG встраиваются в бинарник
 //! через `include_str!` и не требуют внешних файлов или сети.
 
+use std::sync::OnceLock;
+
 use crate::app::{AtlasTab, TabId};
 use crate::assets::{AssetStore, content_hash, encode_data_url, insert_image_from_bytes};
 use crate::geometry::Camera;
@@ -51,6 +53,9 @@ pub const OBSERVATORY_SVG: &str = include_str!("../assets/demo/observatory.svg")
 
 /// Медиатип встроенных SVG в data URL.
 const SVG_MEDIA_TYPE: &str = "image/svg+xml";
+
+/// Кэш декодированных демо-ассетов: три SVG декодируются один раз на процесс.
+static DEMO_ASSETS: OnceLock<AssetStore> = OnceLock::new();
 
 /// Идентификатор ассета для встроенного SVG.
 ///
@@ -229,14 +234,20 @@ pub fn demo_project() -> Project {
 ///
 /// Ключи совпадают с `Location.image` из [`demo_project`]. Ассеты имеют статус
 /// `Pending` (AVIF ещё не кодировался), поэтому сохраняются как исходные SVG data URL.
+/// Декодирование выполняется один раз на процесс (кэш в `OnceLock`), каждый вызов
+/// возвращает клон хранилища; `Arc` превью внутри разделяются между клонами.
 pub fn demo_assets() -> AssetStore {
-    let mut store = AssetStore::default();
-    for svg in [OLD_PASS_SVG, NORTHERN_HARBOR_SVG, OBSERVATORY_SVG] {
-        let data_url = encode_data_url(SVG_MEDIA_TYPE, svg.as_bytes());
-        insert_image_from_bytes(&mut store, &data_url, svg.as_bytes())
-            .expect("встроенный демо-SVG должен декодироваться");
-    }
-    store
+    DEMO_ASSETS
+        .get_or_init(|| {
+            let mut store = AssetStore::default();
+            for svg in [OLD_PASS_SVG, NORTHERN_HARBOR_SVG, OBSERVATORY_SVG] {
+                let data_url = encode_data_url(SVG_MEDIA_TYPE, svg.as_bytes());
+                insert_image_from_bytes(&mut store, &data_url, svg.as_bytes())
+                    .expect("встроенный демо-SVG должен декодироваться");
+            }
+            store
+        })
+        .clone()
 }
 
 /// Сохранённый viewport демо-атласа из макета/примера `.gridmap`.
