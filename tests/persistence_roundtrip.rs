@@ -53,7 +53,8 @@ fn full_project() -> (Project, AssetStore, Viewport) {
 
     let mut assets = AssetStore::default();
     let png_id = insert_image_from_data_url(&mut assets, &png_url).expect("PNG asset must insert");
-    let avif_id = insert_image_from_data_url(&mut assets, &avif_url).expect("AVIF asset must insert");
+    let avif_id =
+        insert_image_from_data_url(&mut assets, &avif_url).expect("AVIF asset must insert");
     assert_eq!(assets.len(), 2);
     assert_eq!(
         assets.get(&png_id).map(|asset| asset.status),
@@ -224,7 +225,10 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     let pass = &loaded.project.locations[0];
     assert_eq!(pass.id, LocationId::from("loc-pass"));
     assert_eq!(pass.title, "Старый перевал");
-    assert_eq!(pass.description, "Горный тракт и застава на границе королевства.");
+    assert_eq!(
+        pass.description,
+        "Горный тракт и застава на границе королевства."
+    );
     assert_eq!(pass.x, -600.0);
     assert_eq!(pass.y, -250.0);
     assert_eq!(pass.width, 372.0);
@@ -239,7 +243,10 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert_eq!(pass.anchors[0].v, 0.3);
     assert_eq!(pass.anchors[1].id, AnchorId::from("pin-pass-view"));
 
-    let pass_asset = loaded.assets.get(&pass.image).expect("pass asset must exist");
+    let pass_asset = loaded
+        .assets
+        .get(&pass.image)
+        .expect("pass asset must exist");
     assert_eq!((pass_asset.width, pass_asset.height), (1024, 768));
     assert_eq!(pass_asset.status, AssetStatus::Pending);
     assert_eq!(pass_asset.avif_data_url, None);
@@ -249,8 +256,8 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
             .original_data_url
             .starts_with("data:image/svg+xml;base64,")
     );
-    let payload = decode_data_url(&pass_asset.original_data_url)
-        .expect("fixture SVG data URL must decode");
+    let payload =
+        decode_data_url(&pass_asset.original_data_url).expect("fixture SVG data URL must decode");
     assert_eq!(payload.media_type, "image/svg+xml");
     assert_eq!(pass_asset.content_hash, content_hash(&payload.bytes));
     assert_eq!(
@@ -318,8 +325,8 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
 
 #[test]
 fn legacy_fixture_roundtrips_through_write_and_read() {
-    let loaded = read_project_file(fixture_path("legacy_layout.gridmap"))
-        .expect("legacy fixture must load");
+    let loaded =
+        read_project_file(fixture_path("legacy_layout.gridmap")).expect("legacy fixture must load");
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("legacy-roundtrip.gridmap");
 
@@ -370,7 +377,8 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
     let path = dir.path().join("full.gridmap");
 
     let before = Utc::now();
-    write_project_file(&path, &project, &assets, Some(viewport)).expect("full project must be written");
+    write_project_file(&path, &project, &assets, Some(viewport))
+        .expect("full project must be written");
     let after = Utc::now();
 
     let text = fs::read_to_string(&path).expect("written file must be readable");
@@ -380,7 +388,10 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
     assert_eq!(value["version"], json!(FORMAT_VERSION));
     assert_eq!(value["project"]["title"], json!("Земли Семи Ветров"));
     assert_eq!(value["project"]["groups"][0]["id"], json!("grp-north"));
-    assert_eq!(value["project"]["groups"][0]["name"], json!("Северный путь"));
+    assert_eq!(
+        value["project"]["groups"][0]["name"],
+        json!("Северный путь")
+    );
     assert_eq!(value["project"]["groups"][0]["color"], json!("rose"));
 
     let pass_node = &value["project"]["nodes"][0];
@@ -426,7 +437,10 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
         road["waypoints"][0],
         json!({"along": 0.25, "across": -0.125})
     );
-    assert_eq!(road["waypoints"][1], json!({"along": 0.75, "across": 0.375}));
+    assert_eq!(
+        road["waypoints"][1],
+        json!({"along": 0.75, "across": 0.375})
+    );
     assert_eq!(road["zIndex"], json!(9));
     assert!(road.get("travel_hours").is_none());
     assert!(road.get("z_index").is_none());
@@ -481,8 +495,7 @@ fn write_uses_avif_only_when_ready_and_keeps_original_fallback() {
     let avif_url = encode_data_url("image/avif", &avif);
 
     let mut assets = AssetStore::default();
-    let png_id =
-        insert_image_from_data_url(&mut assets, &png_url).expect("PNG asset must insert");
+    let png_id = insert_image_from_data_url(&mut assets, &png_url).expect("PNG asset must insert");
     let project = Project {
         title: "Атлас с одним ассетом".to_owned(),
         locations: vec![Location {
@@ -505,7 +518,8 @@ fn write_uses_avif_only_when_ready_and_keeps_original_fallback() {
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("fallback.gridmap");
 
-    write_project_file(&path, &project, &assets, None).expect("pending PNG project must be written");
+    write_project_file(&path, &project, &assets, None)
+        .expect("pending PNG project must be written");
     let text = fs::read_to_string(&path).expect("written file must be readable");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
     assert_eq!(value["project"]["nodes"][0]["src"], json!(png_url));
@@ -652,7 +666,13 @@ fn read_project_file_reports_typed_errors() {
     fs::write(&path, wrong_version).expect("test file must be writable");
     let error = read_project_file(&path).expect_err("wrong version must fail");
     assert!(
-        matches!(&error, LoadError::UnsupportedVersion { found: 2, supported: 1 }),
+        matches!(
+            &error,
+            LoadError::UnsupportedVersion {
+                found: 2,
+                supported: 1
+            }
+        ),
         "{error:?}"
     );
 
@@ -684,7 +704,10 @@ fn read_project_file_reports_typed_errors() {
     );
 
     let dir_error = read_project_file(dir.path()).expect_err("directory path must fail");
-    assert!(matches!(&dir_error, LoadError::IoRead { .. }), "{dir_error:?}");
+    assert!(
+        matches!(&dir_error, LoadError::IoRead { .. }),
+        "{dir_error:?}"
+    );
 }
 
 #[test]

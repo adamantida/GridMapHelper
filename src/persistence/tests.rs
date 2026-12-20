@@ -488,7 +488,13 @@ fn validation_rejects_format_version_and_saved_at() {
     file.version = 2;
     let error = expect_error(&file);
     assert!(
-        matches!(&error, LoadError::UnsupportedVersion { found: 2, supported: 1 }),
+        matches!(
+            &error,
+            LoadError::UnsupportedVersion {
+                found: 2,
+                supported: 1
+            }
+        ),
         "{error:?}"
     );
     assert!(error.to_string().contains("версия") || error.to_string().contains("версии"));
@@ -519,7 +525,8 @@ fn validation_rejects_duplicate_and_invalid_ids() {
     );
 
     let mut file = valid_file();
-    file.project.groups
+    file.project
+        .groups
         .push(group("grp-north", "Дубль", GroupColor::Mint));
     let error = expect_error(&file);
     assert!(
@@ -894,7 +901,7 @@ fn validation_enforces_text_length_limits() {
         }
         let error = expect_error(&file);
         assert!(
-            matches!(&error, LoadError::TextTooLong { field: f, found, max } if f.as_str() == field && *found == MAX_TITLE_CHARS + 1 && *max == MAX_TITLE_CHARS),
+            matches!(&error, LoadError::TextTooLong { field: f, found, max } if *f == field && *found == MAX_TITLE_CHARS + 1 && *max == MAX_TITLE_CHARS),
             "{field}: {error:?}"
         );
     }
@@ -910,7 +917,7 @@ fn validation_enforces_text_length_limits() {
         }
         let error = expect_error(&file);
         assert!(
-            matches!(&error, LoadError::TextTooLong { field: f, found, max } if f.as_str() == field && *found == MAX_TEXT_CHARS + 1 && *max == MAX_TEXT_CHARS),
+            matches!(&error, LoadError::TextTooLong { field: f, found, max } if *f == field && *found == MAX_TEXT_CHARS + 1 && *max == MAX_TEXT_CHARS),
             "{field}: {error:?}"
         );
     }
@@ -919,7 +926,7 @@ fn validation_enforces_text_length_limits() {
     file.project.groups[0].name = "я".repeat(MAX_GROUP_NAME_CHARS + 1);
     let error = expect_error(&file);
     assert!(
-        matches!(&error, LoadError::TextTooLong { field, found, max } if field == "groups.name" && *found == MAX_GROUP_NAME_CHARS + 1 && *max == MAX_GROUP_NAME_CHARS),
+        matches!(&error, LoadError::TextTooLong { field, found, max } if *field == "groups.name" && *found == MAX_GROUP_NAME_CHARS + 1 && *max == MAX_GROUP_NAME_CHARS),
         "{error:?}"
     );
 }
@@ -976,9 +983,11 @@ fn collection_limits_accept_exact_maximums() {
     // MAX_GROUPS.
     let mut file = valid_file();
     for index in 0..MAX_GROUPS - 1 {
-        file.project
-            .groups
-            .push(group(&format!("grp-extra-{index}"), "Группа", GroupColor::Mint));
+        file.project.groups.push(group(
+            &format!("grp-extra-{index}"),
+            "Группа",
+            GroupColor::Mint,
+        ));
     }
     assert_eq!(file.project.groups.len(), MAX_GROUPS);
     validate_project_file(&file).expect("MAX_GROUPS groups must be accepted");
@@ -991,7 +1000,10 @@ fn collection_limits_accept_exact_maximums() {
             .anchors
             .push(anchor(&format!("pin-extra-{index}"), 0.5, 0.5));
     }
-    assert_eq!(file.project.nodes[0].anchors.len(), MAX_ANCHORS_PER_LOCATION);
+    assert_eq!(
+        file.project.nodes[0].anchors.len(),
+        MAX_ANCHORS_PER_LOCATION
+    );
     validate_project_file(&file).expect("MAX_ANCHORS_PER_LOCATION anchors must be accepted");
 
     // MAX_LOCATIONS.
@@ -1008,7 +1020,9 @@ fn collection_limits_accept_exact_maximums() {
     // MAX_NOTES.
     let mut file = valid_file();
     for index in 0..MAX_NOTES - file.project.notes.len() {
-        file.project.notes.push(free_note(&format!("note-extra-{index}")));
+        file.project
+            .notes
+            .push(free_note(&format!("note-extra-{index}")));
     }
     assert_eq!(file.project.notes.len(), MAX_NOTES);
     validate_project_file(&file).expect("MAX_NOTES notes must be accepted");
@@ -1124,7 +1138,10 @@ fn from_domain_maps_all_fields_uses_avif_and_requires_assets() {
     );
     assert_eq!(dto.project.nodes[0].w, 372.0);
     assert_eq!(dto.project.nodes[0].z_index, 0);
-    assert_eq!(dto.project.nodes[0].group_id, Some(GroupId::from("grp-north")));
+    assert_eq!(
+        dto.project.nodes[0].group_id,
+        Some(GroupId::from("grp-north"))
+    );
     assert_eq!(dto.project.nodes[1].anchors.len(), 1);
 
     let road = &dto.project.roads[0];
