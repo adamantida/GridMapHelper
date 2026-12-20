@@ -56,6 +56,22 @@ fn project_with_image(image: AssetId, aspect: f32) -> Project {
     }
 }
 
+fn location_with_image(id: &str, image: AssetId, aspect: f32) -> Location {
+    Location {
+        id: LocationId::from(id),
+        title: id.to_owned(),
+        description: "Тестовое изображение.".to_owned(),
+        image,
+        x: 12.0,
+        y: -8.0,
+        width: 240.0,
+        aspect,
+        anchors: Vec::new(),
+        z_index: 0,
+        group_id: None,
+    }
+}
+
 fn encode_image(image: &DynamicImage, format: ImageFormat) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     image
@@ -413,15 +429,22 @@ fn worker_pool_defaults_counts_and_idle_state() {
     assert_eq!(single.worker_count(), 1, "zero workers must clamp to one");
     assert_eq!(WorkerPool::with_worker_count(1).worker_count(), 1);
     assert_eq!(WorkerPool::with_worker_count(3).worker_count(), 3);
+    let expected_default_workers = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get().min(WORKER_THREAD_LIMIT))
+        .unwrap_or(1);
     let default_pool = WorkerPool::new();
-    let default_workers = default_pool.worker_count();
-    assert!((1..=WORKER_THREAD_LIMIT).contains(&default_workers));
+    assert_eq!(default_pool.worker_count(), expected_default_workers);
     let trait_default = WorkerPool::default();
-    assert!(trait_default.worker_count() <= WORKER_THREAD_LIMIT);
+    assert_eq!(trait_default.worker_count(), expected_default_workers);
 
-    assert_eq!(single.current_generation(42), 1);
-    assert!(single.is_current(42, 1));
-    assert!(!single.is_current(42, 0));
+    let tab = TabId::new(42);
+    let other = TabId::new(7);
+    assert_eq!(tab.get(), 42);
+    assert_eq!(TabId::from(42), tab);
+    assert_eq!(tab.to_string(), "42");
+    assert_eq!(single.current_generation(tab), 1);
+    assert!(single.is_current(tab, 1));
+    assert!(!single.is_current(tab, 0));
     assert_eq!(single.active_jobs(), 0);
     assert!(single.is_idle());
     assert!(single.wait_idle(Duration::ZERO));
@@ -432,17 +455,17 @@ fn worker_pool_defaults_counts_and_idle_state() {
         Err(RecvTimeoutError::Timeout)
     );
 
-    assert_eq!(single.cancel_tab(42), 2);
-    assert_eq!(single.current_generation(42), 2);
-    assert!(!single.is_current(42, 1));
-    assert!(single.is_current(42, 2));
-    assert_eq!(single.cancel_tab(42), 3);
+    assert_eq!(single.cancel_tab(tab), 2);
+    assert_eq!(single.current_generation(tab), 2);
+    assert!(!single.is_current(tab, 1));
+    assert!(single.is_current(tab, 2));
+    assert_eq!(single.cancel_tab(tab), 3);
     assert_eq!(
-        single.current_generation(7),
+        single.current_generation(other),
         1,
         "other tabs keep generation 1"
     );
-    assert!(single.is_current(7, 1));
+    assert!(single.is_current(other, 1));
 }
 
 #[test]
@@ -450,12 +473,13 @@ fn enqueue_decode_emits_decoded_then_progress_and_applies_thumbnail() {
     let source_url = png_data_url(40, 30, [200, 60, 40, 255]);
     let asset_id = AssetId::from("asset-decode");
     let pool = WorkerPool::with_worker_count(1);
-    let token = pool.enqueue_decode(1, Some(asset_id.clone()), source_url);
+    let tab = TabId::new(1);
+    let token = pool.enqueue_decode(tab, Some(asset_id.clone()), source_url);
     assert_eq!(
         token,
         JobToken {
             job_id: 1,
-            tab_id: 1,
+            tab_id: tab,
             generation: 1
         }
     );
@@ -492,7 +516,7 @@ fn enqueue_decode_emits_decoded_then_progress_and_applies_thumbnail() {
             completed,
             total,
         } => {
-            assert_eq!((*tab_id, *generation, *completed, *total), (1, 1, 1, 1));
+            assert_eq!((*tab_id, *generation, *completed, *total), (tab, 1, 1, 1));
             assert_eq!(events[1].job(), None);
             assert_eq!(events[1].warning(), None);
         }
@@ -522,7 +546,7 @@ fn enqueue_decode_emits_decoded_then_progress_and_applies_thumbnail() {
         ApplyOutcome::Ignored
     );
 
-    let none_token = pool.enqueue_decode(1, None, png_data_url(16, 16, [10, 20, 30, 255]));
+    let none_token = pool.enqueue_decode(tab, None, png_data_url(16, 16, [10, 20, 30, 255]));
     let events = collect_events(&pool);
     let decoded = events
         .iter()
@@ -538,18 +562,19 @@ fn enqueue_decode_emits_decoded_then_progress_and_applies_thumbnail() {
 #[test]
 fn enqueue_decode_builds_thumbnails_for_landscape_portrait_and_small_images() {
     let pool = WorkerPool::with_worker_count(1);
+    let tab = TabId::new(2);
     let landscape = png_data_url(400, 200, [200, 80, 40, 180]);
     let portrait = png_data_url(120, 300, [20, 220, 100, 255]);
     let small = png_data_url(100, 50, [10, 20, 30, 255]);
     let exact = png_data_url(160, 160, [90, 80, 70, 255]);
-    let token_landscape = pool.enqueue_decode(2, None, landscape);
-    let token_portrait = pool.enqueue_decode(2, None, portrait);
-    let token_small = pool.enqueue_decode(2, None, small);
-    let token_exact = pool.enqueue_decode(2, None, exact);
+    let token_landscape = pool.enqueue_decode(tab, None, landscape);
+    let token_portrait = pool.enqueue_decode(tab, None, portrait);
+    let token_small = pool.enqueue_decode(tab, None, small);
+    let token_exact = pool.enqueue_decode(tab, None, exact);
     let events = collect_events(&pool);
     assert_eq!(result_count(&events), 4);
     assert_eq!(
-        progress_for(&events, 2, 1),
+        progress_for(&events, tab, 1),
         vec![(1, 4), (2, 4), (3, 4), (4, 4)]
     );
 
@@ -611,7 +636,8 @@ fn enqueue_decode_rasterizes_svg_and_emits_thumbnail() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48" viewBox="0 0 64 48"><rect width="64" height="48" fill="#3366cc"/></svg>"##;
     let svg_url = encode_data_url("image/svg+xml", svg.as_bytes());
     let pool = WorkerPool::with_worker_count(1);
-    let token = pool.enqueue_decode(3, None, svg_url);
+    let tab = TabId::new(3);
+    let token = pool.enqueue_decode(tab, None, svg_url);
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2);
     let decoded = events
@@ -628,7 +654,7 @@ fn enqueue_decode_rasterizes_svg_and_emits_thumbnail() {
         }
         other => panic!("expected Decoded, got {other:?}"),
     }
-    assert_eq!(progress_for(&events, 3, 1), vec![(1, 1)]);
+    assert_eq!(progress_for(&events, tab, 1), vec![(1, 1)]);
 }
 
 #[test]
@@ -636,7 +662,8 @@ fn enqueue_decode_failure_emits_decode_failed_and_apply_ignores_it() {
     let pool = WorkerPool::with_worker_count(1);
     let bad_url = "data:image/png;base64,bm90IGEgcG5n";
     let asset_id = AssetId::from("asset-bad");
-    let token = pool.enqueue_decode(4, Some(asset_id.clone()), bad_url);
+    let tab = TabId::new(4);
+    let token = pool.enqueue_decode(tab, Some(asset_id.clone()), bad_url);
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2);
     let failure = &events[0];
@@ -660,7 +687,7 @@ fn enqueue_decode_failure_emits_decode_failed_and_apply_ignores_it() {
         other => panic!("expected DecodeFailed, got {other:?}"),
     }
     assert_eq!(
-        progress_for(&events, 4, 1),
+        progress_for(&events, tab, 1),
         vec![(1, 1)],
         "failed decode still completes its reserved progress slot"
     );
@@ -681,8 +708,9 @@ fn enqueue_encode_emits_avif_encoded_and_updates_store() {
     assert_eq!(store[&id].status, AssetStatus::Pending);
 
     let pool = WorkerPool::with_worker_count(1);
-    let token = pool.enqueue_encode(5, id.clone(), original.clone());
-    assert_eq!((token.tab_id, token.generation), (5, 1));
+    let tab = TabId::new(5);
+    let token = pool.enqueue_encode(tab, id.clone(), original.clone());
+    assert_eq!((token.tab_id, token.generation), (tab, 1));
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2);
     let encoded_event = &events[0];
@@ -704,7 +732,7 @@ fn enqueue_encode_emits_avif_encoded_and_updates_store() {
         }
         other => panic!("expected AvifEncoded, got {other:?}"),
     };
-    assert_eq!(progress_for(&events, 5, 1), vec![(1, 1)]);
+    assert_eq!(progress_for(&events, tab, 1), vec![(1, 1)]);
 
     let payload = decode_data_url(&avif_url).expect("AVIF data URL must parse");
     assert_eq!(payload.media_type, "image/avif");
@@ -736,6 +764,165 @@ fn enqueue_encode_emits_avif_encoded_and_updates_store() {
         pool.apply_event(&mut empty, encoded_event),
         ApplyOutcome::Ignored
     );
+}
+
+#[test]
+fn enqueue_encode_asset_marks_encoding_then_ready_or_failed() {
+    let png_url = png_data_url(32, 24, [40, 120, 200, 255]);
+    let broken_url = "data:image/png;base64,bm90IGEgcG5n";
+    let mut store = AssetStore::new();
+    let pending_id = insert_image_from_data_url(&mut store, &png_url).expect("PNG must insert");
+    let failed_id = AssetId::from("asset-failed-encode");
+    store.insert(
+        failed_id.clone(),
+        manual_asset("asset-failed-encode", AssetStatus::Failed, None, broken_url),
+    );
+    let pool = WorkerPool::with_worker_count(1);
+    let tab = TabId::new(15);
+    let pending_token = pool
+        .enqueue_encode_asset(tab, &pending_id, &mut store)
+        .expect("Pending asset without AVIF must be scheduled");
+    assert_eq!(
+        store[&pending_id].status,
+        AssetStatus::Encoding,
+        "status must become Encoding before the job finishes"
+    );
+    let snapshot = store.clone();
+    assert_eq!(
+        pool.enqueue_encode_asset(tab, &pending_id, &mut store),
+        None,
+        "an Encoding asset must not be scheduled twice"
+    );
+    assert_eq!(
+        store, snapshot,
+        "skipped Encoding asset must not be mutated"
+    );
+    let failed_token = pool
+        .enqueue_encode_asset(tab, &failed_id, &mut store)
+        .expect("Failed asset without AVIF must be scheduled");
+    assert_eq!(store[&failed_id].status, AssetStatus::Encoding);
+    let missing = AssetId::from("asset-missing");
+    let snapshot = store.clone();
+    assert_eq!(
+        pool.enqueue_encode_asset(tab, &missing, &mut store),
+        None,
+        "missing asset must not be scheduled"
+    );
+    assert_eq!(store, snapshot, "missing asset must not mutate the store");
+    assert_eq!((pending_token.tab_id, pending_token.generation), (tab, 1));
+    assert_eq!((failed_token.tab_id, failed_token.generation), (tab, 1));
+    assert_ne!(pending_token.job_id, failed_token.job_id);
+    assert!(pool.active_jobs() <= 2);
+
+    let events = collect_events(&pool);
+    assert_eq!(result_count(&events), 2);
+    let progress = progress_for(&events, tab, 1);
+    assert_eq!(progress.len(), 2);
+    assert_eq!(progress.last(), Some(&(2, 2)));
+    assert!(
+        progress
+            .iter()
+            .all(|&(completed, total)| (1..=total).contains(&completed) && total <= 2)
+    );
+    let mut encoded = 0;
+    let mut failed = 0;
+    for event in &events {
+        match event {
+            PipelineEvent::AvifEncoded {
+                job,
+                asset_id,
+                avif_data_url,
+                thumbnail,
+            } => {
+                assert_eq!(*job, pending_token);
+                assert_eq!(asset_id, &pending_id);
+                assert!(avif_data_url.starts_with("data:image/avif;base64,"));
+                assert_eq!((thumbnail.width, thumbnail.height), (32, 24));
+                assert_eq!(pool.apply_event(&mut store, event), ApplyOutcome::Applied);
+                encoded += 1;
+            }
+            PipelineEvent::AvifFailed {
+                job,
+                asset_id,
+                error,
+            } => {
+                assert_eq!(*job, failed_token);
+                assert_eq!(asset_id, &failed_id);
+                assert_russian_warning(error);
+                assert_eq!(pool.apply_event(&mut store, event), ApplyOutcome::Applied);
+                failed += 1;
+            }
+            PipelineEvent::Progress {
+                tab_id, generation, ..
+            } => {
+                assert_eq!((*tab_id, *generation), (tab, 1));
+                assert_eq!(pool.apply_event(&mut store, event), ApplyOutcome::Ignored);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!((encoded, failed), (1, 1));
+
+    let pending = &store[&pending_id];
+    assert_eq!(pending.status, AssetStatus::Ready);
+    assert_eq!(pending.original_data_url, png_url);
+    assert!(
+        pending
+            .avif_data_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("data:image/avif;base64,"))
+    );
+    let thumbnail = pending.thumbnail.as_ref().expect("thumbnail must be ready");
+    assert_eq!((thumbnail.width, thumbnail.height), (32, 24));
+    let failed_asset = &store[&failed_id];
+    assert_eq!(failed_asset.status, AssetStatus::Failed);
+    assert!(failed_asset.avif_data_url.is_none());
+    assert_eq!(failed_asset.original_data_url, broken_url);
+    assert!(failed_asset.thumbnail.is_none());
+    assert!(pool.is_idle());
+    assert_eq!(pool.active_jobs(), 0);
+}
+
+#[test]
+fn enqueue_encode_asset_skips_missing_ready_encoding_and_avif_assets() {
+    let png_url = png_data_url(16, 16, [10, 20, 30, 255]);
+    let fake_avif = "data:image/avif;base64,AAAA";
+    let mut store = AssetStore::new();
+    let cases = [
+        ("asset-ready-avif", AssetStatus::Ready, Some(fake_avif)),
+        ("asset-ready-original", AssetStatus::Ready, None),
+        ("asset-encoding-original", AssetStatus::Encoding, None),
+        ("asset-pending-avif", AssetStatus::Pending, Some(fake_avif)),
+        ("asset-failed-avif", AssetStatus::Failed, Some(fake_avif)),
+    ];
+    let mut ids = Vec::new();
+    for (id, status, avif) in cases {
+        let asset_id = AssetId::from(id);
+        store.insert(asset_id.clone(), manual_asset(id, status, avif, &png_url));
+        ids.push(asset_id);
+    }
+    let pool = WorkerPool::with_worker_count(1);
+    let tab = TabId::new(16);
+    let before = store.clone();
+    for id in &ids {
+        assert_eq!(
+            pool.enqueue_encode_asset(tab, id, &mut store),
+            None,
+            "asset {id:?} must be skipped"
+        );
+    }
+    let missing = AssetId::from("asset-missing");
+    assert_eq!(
+        pool.enqueue_encode_asset(tab, &missing, &mut store),
+        None,
+        "missing asset must be skipped"
+    );
+    assert_eq!(store, before, "skipped assets must not be mutated");
+    assert_eq!(pool.current_generation(tab), 1);
+    assert_eq!(pool.active_jobs(), 0);
+    assert!(pool.is_idle());
+    assert!(pool.try_recv().is_none());
+    assert!(pool.drain_events().is_empty());
 }
 
 #[test]
@@ -784,7 +971,8 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
     assert_eq!(store.len(), 6);
 
     let pool = WorkerPool::with_worker_count(2);
-    let tokens = pool.enqueue_pending(6, &mut store);
+    let tab = TabId::new(6);
+    let tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(
         tokens.len(),
         2,
@@ -793,7 +981,7 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
     assert!(
         tokens
             .iter()
-            .all(|token| token.tab_id == 6 && token.generation == 1)
+            .all(|token| token.tab_id == tab && token.generation == 1)
     );
     assert_eq!(store[&pending_id].status, AssetStatus::Encoding);
     assert_eq!(store[&failed_id].status, AssetStatus::Encoding);
@@ -804,7 +992,7 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
 
     let events = collect_events(&pool);
     assert_eq!(result_count(&events), 2);
-    assert_eq!(progress_for(&events, 6, 1), vec![(1, 2), (2, 2)]);
+    assert_eq!(progress_for(&events, tab, 1), vec![(1, 2), (2, 2)]);
     for event in &events {
         let _ = pool.apply_event(&mut store, event);
     }
@@ -840,12 +1028,36 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
         Some(avif_url.as_str())
     );
 
+    // F-04: only a Ready asset with an AVIF is persisted as AVIF; Pending+Some(avif)
+    // must fall back to the original data URL even if the store carries a stale AVIF.
+    let project = Project {
+        title: "Ручные статусы".to_owned(),
+        locations: vec![
+            location_with_image("loc-ready", ready_id.clone(), 32.0 / 24.0),
+            location_with_image(
+                "loc-pending-avif",
+                pending_with_avif_id.clone(),
+                32.0 / 24.0,
+            ),
+        ],
+        paths: Vec::new(),
+        notes: Vec::new(),
+        groups: Vec::new(),
+    };
+    let dto = ProjectFile::from_domain(&project, &store, None)
+        .expect("manual-status store must produce a DTO");
+    assert_eq!(
+        dto.project.nodes[0].src.as_str(),
+        "data:image/avif;base64,AAAA"
+    );
+    assert_eq!(dto.project.nodes[1].src.as_str(), png_url.as_str());
+
     assert!(
-        pool.enqueue_pending(6, &mut store).is_empty(),
+        pool.enqueue_pending(tab, &mut store).is_empty(),
         "nothing is left to schedule after the batch"
     );
     let mut empty = AssetStore::new();
-    assert!(pool.enqueue_pending(6, &mut empty).is_empty());
+    assert!(pool.enqueue_pending(tab, &mut empty).is_empty());
 }
 
 #[test]
@@ -870,13 +1082,14 @@ fn enqueue_pending_failure_falls_back_to_original_and_marks_failed() {
     store.insert(thumb_id.clone(), with_thumbnail);
 
     let pool = WorkerPool::with_worker_count(2);
-    let tokens = pool.enqueue_pending(8, &mut store);
+    let tab = TabId::new(8);
+    let tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(tokens.len(), 2);
     assert_eq!(store[&broken_id].status, AssetStatus::Encoding);
     assert_eq!(store[&thumb_id].status, AssetStatus::Encoding);
     let events = collect_events(&pool);
     assert_eq!(result_count(&events), 2);
-    assert_eq!(progress_for(&events, 8, 1), vec![(1, 2), (2, 2)]);
+    assert_eq!(progress_for(&events, tab, 1), vec![(1, 2), (2, 2)]);
     let mut failed_events = 0;
     for event in &events {
         if matches!(event, PipelineEvent::AvifFailed { .. }) {
@@ -924,18 +1137,18 @@ fn enqueue_pending_failure_falls_back_to_original_and_marks_failed() {
         .get_mut(&broken_id)
         .expect("broken asset must exist")
         .original_data_url = png_url.clone();
-    let retry_tokens = pool.enqueue_pending(8, &mut store);
+    let retry_tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(retry_tokens.len(), 2, "Failed assets must be retried");
     assert!(
         retry_tokens
             .iter()
-            .all(|token| token.tab_id == 8 && token.generation == 1 && token.job_id > 2)
+            .all(|token| token.tab_id == tab && token.generation == 1 && token.job_id > 2)
     );
     assert_eq!(store[&broken_id].status, AssetStatus::Encoding);
     assert_eq!(store[&thumb_id].status, AssetStatus::Encoding);
     let retry_events = collect_events(&pool);
     assert_eq!(result_count(&retry_events), 2);
-    assert_eq!(progress_for(&retry_events, 8, 1), vec![(3, 4), (4, 4)]);
+    assert_eq!(progress_for(&retry_events, tab, 1), vec![(3, 4), (4, 4)]);
     let mut retry_encoded = 0;
     let mut retry_failed = 0;
     for event in &retry_events {
@@ -992,7 +1205,8 @@ fn avif_encode_error_on_valid_source_keeps_original_for_project_save() {
     assert_eq!(store[&id].status, AssetStatus::Pending);
 
     let pool = WorkerPool::with_worker_count(1);
-    let tokens = pool.enqueue_pending(13, &mut store);
+    let tab = TabId::new(13);
+    let tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(tokens.len(), 1);
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2, "one result + one progress event expected");
@@ -1049,7 +1263,8 @@ fn pipeline_avif_output_roundtrips_through_project_file() {
     let mut store = AssetStore::new();
     let id = insert_image_from_data_url(&mut store, &original_url).expect("PNG must insert");
     let pool = WorkerPool::with_worker_count(1);
-    let tokens = pool.enqueue_pending(14, &mut store);
+    let tab = TabId::new(14);
+    let tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(tokens.len(), 1);
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2);
@@ -1117,6 +1332,94 @@ fn pipeline_avif_output_roundtrips_through_project_file() {
 }
 
 #[test]
+fn project_file_uses_avif_only_for_ready_assets() {
+    let png_url = png_data_url(32, 24, [120, 80, 40, 255]);
+    let rgba = [120, 80, 40, 255].repeat(16 * 16);
+    let avif_bytes =
+        encode_avif(&DecodedImage::new(16, 16, rgba)).expect("valid AVIF payload must encode");
+    let avif_url = encode_data_url("image/avif", &avif_bytes);
+    let mut store = AssetStore::new();
+    let ready_id = AssetId::from("asset-ready-avif");
+    let pending_id = AssetId::from("asset-pending-avif");
+    let failed_id = AssetId::from("asset-failed-avif");
+    let encoding_id = AssetId::from("asset-encoding-avif");
+    let ready_original_id = AssetId::from("asset-ready-original");
+    for (id, status, avif) in [
+        (&ready_id, AssetStatus::Ready, Some(avif_url.as_str())),
+        (&pending_id, AssetStatus::Pending, Some(avif_url.as_str())),
+        (&failed_id, AssetStatus::Failed, Some(avif_url.as_str())),
+        (&encoding_id, AssetStatus::Encoding, Some(avif_url.as_str())),
+        (&ready_original_id, AssetStatus::Ready, None),
+    ] {
+        store.insert(
+            (*id).clone(),
+            manual_asset(id.as_str(), status, avif, &png_url),
+        );
+    }
+    let aspect = 32.0 / 24.0;
+    let project = Project {
+        title: "Статусы AVIF".to_owned(),
+        locations: vec![
+            location_with_image("loc-ready-avif", ready_id.clone(), aspect),
+            location_with_image("loc-pending-avif", pending_id.clone(), aspect),
+            location_with_image("loc-failed-avif", failed_id.clone(), aspect),
+            location_with_image("loc-encoding-avif", encoding_id.clone(), aspect),
+            location_with_image("loc-ready-original", ready_original_id.clone(), aspect),
+        ],
+        paths: Vec::new(),
+        notes: Vec::new(),
+        groups: Vec::new(),
+    };
+    let expected = [
+        avif_url.as_str(),
+        png_url.as_str(),
+        png_url.as_str(),
+        png_url.as_str(),
+        png_url.as_str(),
+    ];
+    let dto = ProjectFile::from_domain(&project, &store, None)
+        .expect("mixed-status store must produce a DTO");
+    assert_eq!(dto.project.nodes.len(), expected.len());
+    for (index, expected_src) in expected.iter().enumerate() {
+        assert_eq!(
+            dto.project.nodes[index].src.as_str(),
+            *expected_src,
+            "DTO node {index}"
+        );
+    }
+
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("mixed-statuses.gridmap");
+    write_project_file(&path, &project, &store, None)
+        .expect("mixed-status project must save with original fallbacks");
+    let raw = fs::read_to_string(&path).expect("saved mixed-status file must be readable");
+    let saved: ProjectFile = serde_json::from_str(&raw).expect("saved mixed JSON must parse");
+    assert_eq!(saved.project.nodes.len(), expected.len());
+    for (index, expected_src) in expected.iter().enumerate() {
+        assert_eq!(
+            saved.project.nodes[index].src.as_str(),
+            *expected_src,
+            "saved node {index}"
+        );
+    }
+
+    let loaded = read_project_file(&path).expect("mixed-status project must reload");
+    assert_eq!(loaded.assets.len(), 2);
+    let loaded_ready = &loaded.assets[&loaded.project.locations[0].image];
+    assert_eq!(loaded_ready.status, AssetStatus::Ready);
+    assert_eq!(
+        loaded_ready.avif_data_url.as_deref(),
+        Some(avif_url.as_str())
+    );
+    for location in &loaded.project.locations[1..] {
+        let asset = &loaded.assets[&location.image];
+        assert_eq!(asset.status, AssetStatus::Pending);
+        assert!(asset.avif_data_url.is_none());
+        assert_eq!(asset.original_data_url, png_url);
+    }
+}
+
+#[test]
 fn avif_data_url_can_be_reloaded_as_a_ready_asset() {
     let source = avif_sample_image();
     let avif_bytes = encode_avif(&source).expect("sample must encode");
@@ -1160,14 +1463,15 @@ fn dedup_by_content_hash_keeps_one_pending_asset_through_the_pipeline() {
     assert_eq!(find_asset_by_hash(&store, &hash), Some(first.clone()));
 
     let pool = WorkerPool::with_worker_count(1);
-    let tokens = pool.enqueue_pending(9, &mut store);
+    let tab = TabId::new(9);
+    let tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(
         tokens.len(),
         1,
         "one deduplicated asset means one encode job"
     );
     assert!(
-        pool.enqueue_pending(9, &mut store).is_empty(),
+        pool.enqueue_pending(tab, &mut store).is_empty(),
         "an Encoding asset must not be scheduled twice"
     );
     let events = collect_events(&pool);
@@ -1246,18 +1550,19 @@ fn batch_pipeline_encodes_png_jpeg_webp_bmp_gif_and_keeps_avif_ready() {
 
     let pool = WorkerPool::with_worker_count(2);
     assert_eq!(pool.worker_count(), 2);
-    let tokens = pool.enqueue_pending(10, &mut store);
+    let tab = TabId::new(10);
+    let tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(tokens.len(), 6);
     assert!(pool.active_jobs() <= tokens.len());
     assert!(
-        pool.enqueue_pending(10, &mut store).is_empty(),
+        pool.enqueue_pending(tab, &mut store).is_empty(),
         "Encoding assets must not be scheduled a second time"
     );
     let token_set: HashSet<JobToken> = tokens.iter().copied().collect();
     let events = collect_events(&pool);
     assert_eq!(result_count(&events), 6);
     assert_eq!(
-        progress_for(&events, 10, 1),
+        progress_for(&events, tab, 1),
         vec![(1, 6), (2, 6), (3, 6), (4, 6), (5, 6), (6, 6)]
     );
     let (pairs, rest) = events.as_chunks::<2>();
@@ -1277,7 +1582,7 @@ fn batch_pipeline_encodes_png_jpeg_webp_bmp_gif_and_keeps_avif_ready() {
                 generation,
                 total,
                 ..
-            } => assert_eq!((*tab_id, *generation, *total), (10, 1, 6)),
+            } => assert_eq!((*tab_id, *generation, *total), (tab, 1, 6)),
             other => panic!("expected Progress after a result, got {other:?}"),
         }
     }
@@ -1340,13 +1645,14 @@ fn progress_total_accumulates_across_enqueue_calls_in_one_generation() {
     let mut store = AssetStore::new();
     let id = insert_image_from_data_url(&mut store, &url).expect("PNG must insert");
     let pool = WorkerPool::with_worker_count(1);
-    let decode_token = pool.enqueue_decode(11, None, png_data_url(16, 16, [1, 2, 3, 255]));
-    let encode_token = pool.enqueue_encode(11, id.clone(), url);
+    let tab = TabId::new(11);
+    let decode_token = pool.enqueue_decode(tab, None, png_data_url(16, 16, [1, 2, 3, 255]));
+    let encode_token = pool.enqueue_encode(tab, id.clone(), url);
     assert_eq!((decode_token.job_id, encode_token.job_id), (1, 2));
     assert_eq!((decode_token.generation, encode_token.generation), (1, 1));
     let events = collect_events(&pool);
     assert_eq!(result_count(&events), 2);
-    assert_eq!(progress_for(&events, 11, 1), vec![(1, 2), (2, 2)]);
+    assert_eq!(progress_for(&events, tab, 1), vec![(1, 2), (2, 2)]);
     let jobs: Vec<JobToken> = events.iter().filter_map(|event| event.job()).collect();
     assert_eq!(jobs, vec![decode_token, encode_token]);
     assert!(matches!(&events[0], PipelineEvent::Decoded { .. }));
@@ -1366,20 +1672,21 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
         ids.push(insert_image_from_data_url(&mut store, &url).expect("PNG must insert"));
     }
     let pool = WorkerPool::with_worker_count(1);
-    let old_tokens = pool.enqueue_pending(7, &mut store);
+    let tab = TabId::new(7);
+    let old_tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(old_tokens.len(), 3);
     assert!(
         old_tokens
             .iter()
-            .all(|token| token.tab_id == 7 && token.generation == 1)
+            .all(|token| token.tab_id == tab && token.generation == 1)
     );
     for id in &ids {
         assert_eq!(store[id].status, AssetStatus::Encoding);
     }
 
-    assert_eq!(pool.cancel_tab(7), 2);
-    assert_eq!(pool.current_generation(7), 2);
-    assert!(!pool.is_current(7, 1));
+    assert_eq!(pool.cancel_tab(tab), 2);
+    assert_eq!(pool.current_generation(tab), 2);
+    assert!(!pool.is_current(tab, 1));
     assert!(
         pool.wait_idle(WAIT),
         "cancelled pool must still become idle"
@@ -1411,28 +1718,28 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
         .map(|token| token.job_id)
         .max()
         .unwrap_or(0);
-    let new_tokens = pool.enqueue_pending(7, &mut store);
+    let new_tokens = pool.enqueue_pending(tab, &mut store);
     assert_eq!(new_tokens.len(), 3);
     assert!(
-        new_tokens
-            .iter()
-            .all(|token| token.tab_id == 7 && token.generation == 2 && token.job_id > old_max_job)
+        new_tokens.iter().all(|token| token.tab_id == tab
+            && token.generation == 2
+            && token.job_id > old_max_job)
     );
     let new_events = collect_events(&pool);
     assert_eq!(result_count(&new_events), 3);
     assert_eq!(
-        progress_for(&new_events, 7, 2),
+        progress_for(&new_events, tab, 2),
         vec![(1, 3), (2, 3), (3, 3)]
     );
-    assert!(progress_for(&new_events, 7, 1).is_empty());
+    assert!(progress_for(&new_events, tab, 1).is_empty());
     for event in &new_events {
         match event {
             PipelineEvent::Progress {
                 tab_id, generation, ..
-            } => assert_eq!((*tab_id, *generation), (7, 2)),
+            } => assert_eq!((*tab_id, *generation), (tab, 2)),
             _ => {
                 let job = event.job().expect("result event must carry a job token");
-                assert_eq!((job.tab_id, job.generation), (7, 2));
+                assert_eq!((job.tab_id, job.generation), (tab, 2));
                 assert!(new_tokens.contains(&job));
             }
         }
@@ -1447,8 +1754,8 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
 
 #[test]
 fn cancel_tab_rejects_late_events_only_for_the_closed_tab() {
-    const TAB_A: TabId = 21;
-    const TAB_B: TabId = 22;
+    const TAB_A: TabId = TabId::new(21);
+    const TAB_B: TabId = TabId::new(22);
     let mut store_a = AssetStore::new();
     for color in [[200u8, 40, 40, 255], [240, 200, 40, 255]] {
         let url = png_data_url(28, 20, color);
@@ -1592,12 +1899,13 @@ fn apply_event_enforces_store_and_generation_rules() {
     let mut store = AssetStore::new();
     let id = insert_image_from_data_url(&mut store, &url).expect("PNG must insert");
     let original = store[&id].original_data_url.clone();
+    let tab = TabId::new(55);
     let token = JobToken {
         job_id: 100,
-        tab_id: 55,
+        tab_id: tab,
         generation: 1,
     };
-    assert_eq!(pool.current_generation(55), 1);
+    assert_eq!(pool.current_generation(tab), 1);
 
     let image = Arc::new(DecodedImage::new(4, 2, vec![0; 32]));
     let thumb_a = Arc::new(DecodedImage::new(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]));
@@ -1669,7 +1977,7 @@ fn apply_event_enforces_store_and_generation_rules() {
     assert_eq!(store[&id].status, AssetStatus::Pending);
 
     let progress = PipelineEvent::Progress {
-        tab_id: 55,
+        tab_id: tab,
         generation: 1,
         completed: 1,
         total: 1,
@@ -1741,7 +2049,7 @@ fn apply_event_enforces_store_and_generation_rules() {
     );
 
     // Cancel tab 55: every old-generation event becomes Stale without touching the store.
-    assert_eq!(pool.cancel_tab(55), 2);
+    assert_eq!(pool.cancel_tab(tab), 2);
     let before = store[&id].clone();
     let stale_events = [
         decoded,
@@ -1764,7 +2072,7 @@ fn apply_event_enforces_store_and_generation_rules() {
 
     let new_token = JobToken {
         job_id: 101,
-        tab_id: 55,
+        tab_id: tab,
         generation: 2,
     };
     let new_decoded = PipelineEvent::Decoded {
@@ -1810,7 +2118,7 @@ fn dropping_pool_with_queued_jobs_joins_workers_within_timeout() {
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let handle = std::thread::spawn(move || {
         let pool = WorkerPool::with_worker_count(1);
-        let tokens = pool.enqueue_pending(9, &mut store);
+        let tokens = pool.enqueue_pending(TabId::new(9), &mut store);
         assert_eq!(tokens.len(), 3);
         assert!(pool.active_jobs() <= tokens.len());
         drop(pool);
