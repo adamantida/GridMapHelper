@@ -13,12 +13,16 @@
 |------|---------|-------|
 | Check | `cargo check` | <1s |
 | Build | `cargo build` | <1s |
-| Test | `cargo test` | <1s |
+| Test | `cargo nextest run` | <1s |
 | Lint | `cargo clippy --all-targets -- -D warnings` | <1s |
 | Format check | `cargo fmt -- --check` | <1s |
 | Prototype | open `design/prototype.html` in a browser | no build |
 
 **Toolchain:** Task 0 passed on 2026-12-20 — Visual Studio Community 2022 with the MSVC C++ workload is installed, and `cargo build` / `cargo test` succeed on the skeleton (`cargo 1.100.0`, `rustc 1.100.0`).
+
+**Test runner:** use `cargo nextest run` instead of `cargo test` for all test runs (`cargo-nextest 0.9.152` is installed). `cargo nextest run --timings` saves Cargo build timings under `target/cargo-timings/` and nextest prints per-test durations; use them to spot heavy tests. `cargo test` is only a fallback if nextest is unavailable; nextest does not run doctests.
+
+**Compiler cache:** `.cargo/config.toml` sets `rustc-wrapper = "sccache"` (`sccache 0.22.0` is installed and its local disk cache is shared across worktrees). If the MSVC linker runs out of memory on the large combined test binary, build/run tests with `CARGO_PROFILE_TEST_DEBUG=0` (reduces link memory; no source change).
 
 ## Response Style
 - Reply to the user in Russian; answer first, then give only the evidence or detail needed.
