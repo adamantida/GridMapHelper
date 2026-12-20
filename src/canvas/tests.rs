@@ -481,7 +481,9 @@ fn texture_cache_evicts_least_recently_used_and_stays_within_budget() {
     let d = AssetId::from("asset-d");
     let e = AssetId::from("asset-e");
     let mut cache = TextureCache::with_budget(800);
-    let image = |rgb: (u8, u8, u8)| ColorImage::filled([10, 10], Color32::from_rgb(rgb.0, rgb.1, rgb.2));
+    let image = |rgb: (u8, u8, u8)| {
+        ColorImage::filled([10, 10], Color32::from_rgb(rgb.0, rgb.1, rgb.2))
+    };
 
     assert!(cache.insert(&ctx, tab, a.clone(), image((255, 0, 0))).is_some());
     assert!(cache.insert(&ctx, tab, b.clone(), image((0, 255, 0))).is_some());
@@ -612,7 +614,12 @@ fn texture_cache_rejects_oversized_and_invalid_images_with_failures() {
             .is_some_and(|message| message.contains("размер"))
     );
     assert!(!cache.contains(tab, &bad));
-    assert!(!cache.insert_decoded(&ctx, tab, AssetId::from("asset-zero"), DecodedImage::new(0, 0, Vec::new())));
+    assert!(!cache.insert_decoded(
+        &ctx,
+        tab,
+        AssetId::from("asset-zero"),
+        DecodedImage::new(0, 0, Vec::new())
+    ));
 
     // A successful insertion for the same key clears the stored failure.
     assert!(cache.insert_decoded(&ctx, tab, bad.clone(), DecodedImage::new(2, 2, vec![0; 16])));
@@ -802,7 +809,7 @@ fn render_canvas_draws_all_object_kinds_headless_and_reports_frame_info() {
     assert!(textures.insert_decoded(
         &ctx,
         tab_id,
-        &asset_a,
+        asset_a.clone(),
         DecodedImage::new(2, 2, vec![200, 80, 40, 255].repeat(4)),
     ));
 
@@ -883,8 +890,8 @@ fn layout_canvas_labels_places_free_non_overlapping_labels() {
         );
         assert_eq!(label.overlap_area, 0.0);
         assert!(label.size[0] > 0.0 && label.size[1] > 0.0);
-        assert!((label.rect.width() - label.size[0]).abs() <= 1e-3);
-        assert!((label.rect.height() - label.size[1]).abs() <= 1e-3);
+        assert!((label.rect.width - label.size[0]).abs() <= 1e-3);
+        assert!((label.rect.height - label.size[1]).abs() <= 1e-3);
         for obstacle in &obstacles {
             assert_eq!(
                 label.rect.overlap_area(obstacle, 0.0),

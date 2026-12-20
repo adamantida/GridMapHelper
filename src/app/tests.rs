@@ -321,7 +321,10 @@ fn tab_new_with_project_titles_and_save_state() {
     tab.mark_saved();
     assert_eq!(tab.save_state(), SaveState::Saved);
     assert!(!tab.dirty());
-    assert_eq!(tab.saved_snapshot.as_ref().map(|p| p.title.clone()), Some(tab.project.title.clone()));
+    assert_eq!(
+        tab.saved_snapshot.as_ref().map(|p| p.title.clone()),
+        Some(tab.project.title.clone())
+    );
     tab.project.title = "Изменено".to_owned();
     assert_eq!(tab.save_state(), SaveState::Dirty);
     assert!(tab.dirty());
@@ -729,7 +732,8 @@ fn delete_location_cascades_and_preserves_assets_for_undo() {
 #[test]
 fn add_delete_anchor_clamps_coordinates_and_cascades_paths() {
     let mut tab = tab();
-    let anchor_id = add_anchor(&mut tab, &loc_id("loc-a"), -0.5, 1.5).expect("anchor must be added");
+    let anchor_id =
+        add_anchor(&mut tab, &loc_id("loc-a"), -0.5, 1.5).expect("anchor must be added");
     let added = find_location(&tab, "loc-a")
         .anchors
         .iter()
@@ -819,7 +823,12 @@ fn swap_path_direction_mirrors_bend_and_waypoints() {
     let mut tab = tab();
     let a = world(&tab, "pin-a");
     let b = world(&tab, "pin-c");
-    let path = tab.project.paths.iter_mut().find(|p| p.id == path_id("way-1")).expect("path must exist");
+    let path = tab
+        .project
+        .paths
+        .iter_mut()
+        .find(|p| p.id == path_id("way-1"))
+        .expect("path must exist");
     path.bend = 0.2;
     path.waypoints = vec![
         PathWaypoint {
@@ -1089,7 +1098,13 @@ fn group_actions_create_move_rename_recolor_and_remove_members() {
     assert_eq!(tab.selection, Selection::Group(g1.clone()));
 
     assert_eq!(
-        group_blocks(&mut tab, &[BlockRef::Location(loc_id("loc-a")), BlockRef::Location(loc_id("loc-a"))]),
+        group_blocks(
+            &mut tab,
+            &[
+                BlockRef::Location(loc_id("loc-a")),
+                BlockRef::Location(loc_id("loc-a")),
+            ],
+        ),
         Err(GroupError::TooFewBlocks)
     );
     assert_eq!(group_blocks(&mut tab, &[]), Err(GroupError::TooFewBlocks));
@@ -1788,7 +1803,11 @@ fn tabs_clean_draft_and_saved_tabs_close_without_confirmation() {
     assert!(tabs.request_close_window().is_none());
     assert_eq!(tabs.close_tab(draft), CloseTabOutcome::Closed);
 
-    let saved = tabs.open_project(sample_project(), AssetStore::default(), PathBuf::from("a.gridmap"));
+    let saved = tabs.open_project(
+        sample_project(),
+        AssetStore::default(),
+        PathBuf::from("a.gridmap"),
+    );
     assert!(!tabs.get(saved).expect("saved").dirty());
     assert!(set_location_title(
         tabs.get_mut(saved).expect("saved"),
