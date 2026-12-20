@@ -73,4 +73,7 @@ pub const LOCATION_WIDTH_MAX: f32 = 100_000.0;
 pub const LOCATION_ASPECT_MIN: f32 = 0.01;
 
 /// Максимальное соотношение сторон локации `width / height` (формат `.gridmap`).
-pub const LOCATION_ASPECT_MAX: f32 = 100.0;
+///
+/// При `width >= LOCATION_WIDTH_MIN` высота `width / aspect >= 1e-6` остаётся
+/// конечной; ограничение отсекает только вырожденные/переполняющие значения.
+pub const LOCATION_ASPECT_MAX: f32 = 1_000_000.0;
