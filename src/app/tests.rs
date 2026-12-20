@@ -140,19 +140,19 @@ fn group_opt<'a>(tab: &'a AtlasTab, id: &str) -> Option<&'a Group> {
     tab.project.groups.iter().find(|g| g.id == group_id(id))
 }
 
-fn find_location(tab: &AtlasTab, id: &str) -> &Location {
+fn find_location<'a>(tab: &'a AtlasTab, id: &str) -> &'a Location {
     location_opt(tab, id).expect("location must exist")
 }
 
-fn find_path(tab: &AtlasTab, id: &str) -> &Path {
+fn find_path<'a>(tab: &'a AtlasTab, id: &str) -> &'a Path {
     path_opt(tab, id).expect("path must exist")
 }
 
-fn find_note(tab: &AtlasTab, id: &str) -> &Note {
+fn find_note<'a>(tab: &'a AtlasTab, id: &str) -> &'a Note {
     note_opt(tab, id).expect("note must exist")
 }
 
-fn find_group(tab: &AtlasTab, id: &str) -> &Group {
+fn find_group<'a>(tab: &'a AtlasTab, id: &str) -> &'a Group {
     group_opt(tab, id).expect("group must exist")
 }
 
@@ -301,7 +301,7 @@ fn tab_new_with_project_titles_and_save_state() {
     empty.project.title = "   ".to_owned();
     assert_eq!(empty.display_title(), UNTITLED_PROJECT);
 
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert_eq!(tab.display_title(), "Земли Семи Ветров");
     assert_eq!(tab.save_state(), SaveState::Draft);
     assert!(!tab.dirty());
@@ -337,7 +337,7 @@ fn tab_new_with_project_titles_and_save_state() {
 
 #[test]
 fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let way_2 = add_path(&mut tab, &pin("pin-b"), &pin("pin-c")).expect("second path");
     tab.history.clear();
     tab.tool = Tool::Road;
@@ -391,7 +391,7 @@ fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
 
 #[test]
 fn tab_selection_normalization_collapses_multi_and_prunes_missing() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.selection = Selection::Location(loc_id("missing"));
     tab.normalize_selection();
     assert_eq!(tab.selection, Selection::None);
@@ -448,7 +448,7 @@ fn tab_selection_normalization_collapses_multi_and_prunes_missing() {
 
 #[test]
 fn tab_clicks_respect_groups_modifiers_and_single_selection_rules() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.click_block(BlockRef::Location(loc_id("loc-a")), SelectModifiers::NONE);
     assert_eq!(tab.selection, Selection::Location(loc_id("loc-a")));
     tab.click_block(BlockRef::Note(note_id("note-2")), SelectModifiers::NONE);
@@ -534,7 +534,7 @@ fn tab_clicks_respect_groups_modifiers_and_single_selection_rules() {
 
 #[test]
 fn tab_route_highlight_sets_prunes_and_clears() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.set_route_highlight([path_id("way-1")]);
     assert_eq!(tab.route_highlight, Some(HashSet::from([path_id("way-1")])));
     tab.set_route_highlight([path_id("way-1"), path_id("way-missing")]);
@@ -552,7 +552,7 @@ fn tab_route_highlight_sets_prunes_and_clears() {
 
 #[test]
 fn add_location_sanitizes_inputs_and_selects_the_new_location() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let count = tab.project.locations.len();
     let undo_before = tab.history.undo_len();
     let id = add_location(
@@ -600,7 +600,7 @@ fn add_location_sanitizes_inputs_and_selects_the_new_location() {
 
 #[test]
 fn move_resize_and_position_keep_attached_notes_in_sync() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
     let attachment = find_note(&tab, "note-1")
         .attachment
@@ -658,7 +658,7 @@ fn move_resize_and_position_keep_attached_notes_in_sync() {
 
 #[test]
 fn location_title_and_description_setters_are_noops_for_same_values() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let undo_before = tab.history.undo_len();
     assert!(set_location_title(&mut tab, &loc_id("loc-a"), "Новое имя"));
     assert_eq!(find_location(&tab, "loc-a").title, "Новое имя");
@@ -673,7 +673,7 @@ fn location_title_and_description_setters_are_noops_for_same_values() {
 
 #[test]
 fn delete_location_cascades_and_preserves_assets_for_undo() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
     let note_pos = (find_note(&tab, "note-1").x, find_note(&tab, "note-1").y);
     let extra_path = add_path(&mut tab, &pin("pin-b"), &pin("pin-c")).expect("second path");
@@ -731,7 +731,7 @@ fn delete_location_cascades_and_preserves_assets_for_undo() {
 
 #[test]
 fn add_delete_anchor_clamps_coordinates_and_cascades_paths() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let anchor_id =
         add_anchor(&mut tab, &loc_id("loc-a"), -0.5, 1.5).expect("anchor must be added");
     let added = find_location(&tab, "loc-a")
@@ -772,7 +772,7 @@ fn add_delete_anchor_clamps_coordinates_and_cascades_paths() {
 
 #[test]
 fn add_path_validates_anchors_duplicates_and_defaults() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.tool = Tool::Road;
     let undo_before = tab.history.undo_len();
     let new_id = add_path(&mut tab, &pin("pin-b"), &pin("pin-c")).expect("path must be added");
@@ -820,7 +820,7 @@ fn add_path_validates_anchors_duplicates_and_defaults() {
 
 #[test]
 fn swap_path_direction_mirrors_bend_and_waypoints() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let a = world(&tab, "pin-a");
     let b = world(&tab, "pin-c");
     let path = tab
@@ -860,7 +860,7 @@ fn swap_path_direction_mirrors_bend_and_waypoints() {
 
 #[test]
 fn path_setters_update_fields_and_reject_invalid_values() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let id = path_id("way-1");
     let undo_before = tab.history.undo_len();
     assert!(set_path_name(&mut tab, &id, "Новое имя"));
@@ -902,7 +902,7 @@ fn path_setters_update_fields_and_reject_invalid_values() {
 
 #[test]
 fn path_shape_and_routing_manage_default_waypoints_and_keep_stored_data() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let id = path_id("way-1");
     let a = world(&tab, "pin-a");
     let b = world(&tab, "pin-c");
@@ -942,7 +942,7 @@ fn path_shape_and_routing_manage_default_waypoints_and_keep_stored_data() {
 
 #[test]
 fn waypoint_actions_add_remove_reset_clamp_and_limit() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let id = path_id("way-1");
     assert!(add_waypoint(&mut tab, &id));
     assert_eq!(
@@ -993,7 +993,7 @@ fn waypoint_actions_add_remove_reset_clamp_and_limit() {
 
 #[test]
 fn note_actions_cover_crud_attachment_and_group_cleanup() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.tool = Tool::Road;
     let id = add_note(&mut tab, f32::NAN, 15.0);
     let note = find_note(&tab, id.as_str());
@@ -1082,7 +1082,7 @@ fn note_actions_cover_crud_attachment_and_group_cleanup() {
 
 #[test]
 fn group_actions_create_move_rename_recolor_and_remove_members() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let g1 = group_blocks(
         &mut tab,
         &[
@@ -1374,7 +1374,7 @@ fn z_order_commands_move_group_and_multi_as_single_units() {
 
 #[test]
 fn note_above_path_and_path_below_block_by_z_order_commands() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert_eq!(find_note(&tab, "note-1").z_index, 0);
     assert_eq!(find_path(&tab, "way-1").z_index, 5);
     let order = layer_order(&tab.project);
@@ -1401,7 +1401,7 @@ fn note_above_path_and_path_below_block_by_z_order_commands() {
 
 #[test]
 fn drag_move_is_one_transaction_without_drift_and_moves_attached_notes_once() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
     tab.history.clear();
     tab.selection = Selection::Location(loc_id("loc-a"));
@@ -1435,7 +1435,7 @@ fn drag_move_is_one_transaction_without_drift_and_moves_attached_notes_once() {
     assert_close(find_note(&tab, "note-1").y, 20.0);
 
     // Selected attached note and its location move together without a double shift.
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
     tab.history.clear();
     tab.select_blocks(
@@ -1456,7 +1456,7 @@ fn drag_move_is_one_transaction_without_drift_and_moves_attached_notes_once() {
     assert_eq!(tab.history.undo_len(), 1);
 
     // A selected attached note moves alone and updates its relative attachment.
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
     tab.history.clear();
     tab.selection = Selection::Note(note_id("note-1"));
@@ -1471,7 +1471,7 @@ fn drag_move_is_one_transaction_without_drift_and_moves_attached_notes_once() {
     assert!(end_drag(&mut tab));
     assert_eq!(tab.history.undo_len(), 1);
 
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.selection = Selection::None;
     assert!(!begin_drag(&mut tab, DragKind::Move));
     assert!(!begin_drag(&mut tab, DragKind::Resize(loc_id("loc-missing"))));
@@ -1488,7 +1488,7 @@ fn drag_move_is_one_transaction_without_drift_and_moves_attached_notes_once() {
 
 #[test]
 fn drag_cancel_restores_snapshot_without_history_entry() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.selection = Selection::Location(loc_id("loc-a"));
     assert!(begin_drag(&mut tab, DragKind::Move));
     assert!(update_drag(&mut tab, 30.0, 10.0));
@@ -1503,7 +1503,7 @@ fn drag_cancel_restores_snapshot_without_history_entry() {
 
 #[test]
 fn drag_resize_clamps_width_and_updates_attached_notes() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     assert!(attach_note(&mut tab, &note_id("note-1"), &loc_id("loc-a")));
     tab.history.clear();
     assert!(begin_drag(&mut tab, DragKind::Resize(loc_id("loc-a"))));
@@ -1530,7 +1530,7 @@ fn drag_resize_clamps_width_and_updates_attached_notes() {
 
 #[test]
 fn drag_waypoint_uses_total_delta_materializes_defaults_and_clamps() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     let a = world(&tab, "pin-a");
     let b = world(&tab, "pin-c");
     let initial = PathWaypoint {
@@ -1571,7 +1571,7 @@ fn drag_waypoint_uses_total_delta_materializes_defaults_and_clamps() {
     assert!(tab.undo());
     assert_eq!(find_path(&tab, "way-1").waypoints[0], initial);
 
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.project.paths[0].shape = PathShape::Flex;
     tab.project.paths[0].waypoints.clear();
     tab.history.clear();
@@ -1603,7 +1603,7 @@ fn drag_waypoint_uses_total_delta_materializes_defaults_and_clamps() {
 
 #[test]
 fn inline_edit_commits_cancel_and_switch_targets_as_transactions() {
-    let mut tab = tab();
+    let mut tab = self::tab();
     tab.history.clear();
     let target = InlineTarget::LocationTitle(loc_id("loc-a"));
     assert!(begin_inline_edit(&mut tab, target.clone()));
@@ -1665,7 +1665,7 @@ fn tabs_create_open_activate_and_deduplicate_paths() {
     assert!(tabs.is_empty());
     assert_eq!(tabs.len(), 0);
     assert_eq!(tabs.active_index(), None);
-    assert_eq!(tabs.active(), None);
+    assert!(tabs.active().is_none());
     assert_eq!(tabs.active_id(), None);
     assert!(!tabs.activate(TabId::new(1)));
     assert!(!tabs.activate_index(0));
