@@ -9,10 +9,10 @@
 use std::sync::OnceLock;
 
 use crate::app::{AtlasTab, TabId};
-use crate::assets::{AssetStore, content_hash, encode_data_url, insert_image_from_bytes};
+use crate::assets::{AssetStore, asset_id_for_bytes, encode_data_url, insert_image_from_bytes};
 use crate::geometry::Camera;
 use crate::model::{
-    Anchor, AnchorId, AssetId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, Group, GroupColor, GroupId,
+    Anchor, AnchorId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, Group, GroupColor, GroupId,
     Location, LocationId, Note, NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind,
     PathRouting, PathShape, Project, Viewport,
 };
@@ -57,15 +57,6 @@ const SVG_MEDIA_TYPE: &str = "image/svg+xml";
 /// Кэш декодированных демо-ассетов: три SVG декодируются один раз на процесс.
 static DEMO_ASSETS: OnceLock<AssetStore> = OnceLock::new();
 
-/// Идентификатор ассета для встроенного SVG.
-///
-/// Повторяет схему `assets::insert_image_from_bytes`: `asset-<sha256 содержимого>`,
-/// поэтому `demo_project()` не декодирует SVG, а ссылки локаций совпадают с
-/// ключами `demo_assets()`.
-fn asset_id_for_svg(svg: &str) -> AssetId {
-    AssetId::new(format!("asset-{}", content_hash(svg.as_bytes())))
-}
-
 fn anchor(id: &str, name: &str, u: f32, v: f32) -> Anchor {
     Anchor {
         id: AnchorId::from(id),
@@ -82,9 +73,9 @@ fn anchor(id: &str, name: &str, u: f32, v: f32) -> Anchor {
 /// (пергамент прикреплён к «Старому перевалу», ночная — свободна) и группа
 /// «Северный путь» (золотая: локация `loc-pass` и заметка `note-rumor`).
 pub fn demo_project() -> Project {
-    let pass_image = asset_id_for_svg(OLD_PASS_SVG);
-    let harbor_image = asset_id_for_svg(NORTHERN_HARBOR_SVG);
-    let observatory_image = asset_id_for_svg(OBSERVATORY_SVG);
+    let pass_image = asset_id_for_bytes(OLD_PASS_SVG.as_bytes());
+    let harbor_image = asset_id_for_bytes(NORTHERN_HARBOR_SVG.as_bytes());
+    let observatory_image = asset_id_for_bytes(OBSERVATORY_SVG.as_bytes());
     let group_id = GroupId::from(DEMO_GROUP_ID);
 
     let pass_aspect = 760.0 / 540.0;

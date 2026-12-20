@@ -10,6 +10,11 @@
 //! Текстовые поля инспектора используют локальный черновик: пока поле в фокусе,
 //! проект не меняется; по `Enter`/потере фокуса вызывается одна команда `app`
 //! (одна запись истории на сессию редактирования), по `Esc` черновик отбрасывается.
+//! При переходе на другое поле (клик/Tab) предыдущий черновик коммитится до начала
+//! нового редактирования; при сворачивании секции — тоже коммитится. При смене
+//! активной вкладки без явного [`InspectorState::commit_pending`] черновик прежней
+//! вкладки отменяется; перед скрытием инспектора `App` вызывает
+//! [`InspectorState::commit_pending`], чтобы сохранить введённый текст.
 //! `AtlasTab::inline_edit` не используется, чтобы не конфликтовать с inline-
 //! редактором полотна.
 
@@ -29,17 +34,21 @@ use crate::app::{
     set_path_description, set_path_duration, set_path_kind, set_path_name, set_path_routing,
     set_path_shape, set_path_travel_hours, swap_path_direction, ungroup,
 };
-use crate::geometry::anchor_world_pos_by_id;
+use crate::assets::DecodedImage;
+use crate::geometry::{MAX_BEND, MIN_BEND, anchor_world_pos_by_id};
 use crate::model::{
-    Anchor, AnchorId, GroupColor, GroupId, Location, LocationId, MAX_WAYPOINTS, NoteId, NoteTone,
-    Path, PathId, PathKind, PathRouting, PathShape, Project,
+    Anchor, AnchorId, AssetId, GroupColor, GroupId, Location, LocationId, MAX_TEXT_CHARS,
+    MAX_TITLE_CHARS, MAX_WAYPOINTS, NoteId, NoteTone, Path, PathId, PathKind, PathRouting,
+    PathShape, Project,
 };
 use crate::theme::{
-    BUTTON_HEIGHT, FIELD_HEIGHT, FontRole, GROUP_COLORS, InspectorDensity, LEDGER_HEIGHT,
-    group_base, group_bright, note_colors, note_meta, palette, path_colors, with_alpha,
+    BUTTON_HEIGHT, DENSE_ROW_HEIGHT, FIELD_HEIGHT, FontRole, GROUP_COLORS, InspectorDensity,
+    LEDGER_HEIGHT, group_base, group_bright, note_colors, note_meta, palette, path_colors,
+    with_alpha,
 };
 
 use super::plural_ru;
+use super::widgets::{display_title, field_label, truncate_text};
 
 /// Число пар «число + подпись» в ledger-строке обзора.
 pub const LEDGER_PAIRS: usize = 4;
@@ -96,9 +105,36 @@ pub struct InspectorResponse {
 #[derive(Debug, Default)]
 pub struct InspectorState {
     tabs: HashMap<TabId, TabUiState>,
+    active_tab: Option<TabId>,
 }
 
-#[derive(Debug, Default)]
+impl InspectorState {
+    /// Коммитит незавершённый черновик активного текстового поля вкладки `tab`.
+    ///
+    /// Возвращает `true`, если черновик был и обработан (успешно или с ошибкой
+    /// валидации, показанной у поля). Вызывайте перед скрытием инспектора или
+    /// переключением вкладки, чтобы введённый текст не потерялся.
+    pub fn commit_pending(&mut self, tab: &mut AtlasTab) -> bool {
+        let Some(state) = self.tabs.get_mut(&tab.tab_id) else {
+            return false;
+        };
+        state.bend_draft = None;
+        state.commit_requested = false;
+        commit_draft(tab, state)
+    }
+
+    /// Отменяет незавершённый черновик текстового поля вкладки `tab_id`.
+    pub fn cancel_pending(&mut self, tab_id: TabId) {
+        if let Some(state) = self.tabs.get_mut(&tab_id) {
+            state.draft = None;
+            state.error = None;
+            state.bend_draft = None;
+            state.commit_requested = false;
+        }
+    }
+}
+
+#[derive(Default)]
 struct TabUiState {
     collapsed: HashSet<&'static str>,
     draft: Option<FieldDraft>,
@@ -106,13 +142,30 @@ struct TabUiState {
     bend_draft: Option<(PathId, f32)>,
     action_error: Option<&'static str>,
     last_selection: Option<Selection>,
+    thumbnails: HashMap<AssetId, egui::TextureHandle>,
+    commit_requested: bool,
+}
+
+impl std::fmt::Debug for TabUiState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TabUiState")
+            .field("collapsed", &self.collapsed)
+            .field("draft", &self.draft)
+            .field("error", &self.error)
+            .field("bend_draft", &self.bend_draft)
+            .field("action_error", &self.action_error)
+            .field("last_selection", &self.last_selection)
+            .field("thumbnails", &self.thumbnails.len())
+            .field("commit_requested", &self.commit_requested)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FieldDraft {
     key: FieldKey,
     text: String,
-    selection: Selection,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -148,8 +201,19 @@ pub fn show_inspector(
     state: &mut InspectorState,
 ) -> InspectorResponse {
     let density = InspectorDensity::for_window_width(ui.ctx().content_rect().width());
+    if state.active_tab != Some(tab.tab_id) {
+        if let Some(previous) = state.active_tab
+            && let Some(previous_state) = state.tabs.get_mut(&previous)
+        {
+            previous_state.draft = None;
+            previous_state.error = None;
+            previous_state.bend_draft = None;
+        }
+        state.active_tab = Some(tab.tab_id);
+    }
     let tab_state = state.tabs.entry(tab.tab_id).or_default();
     sync_selection(tab, tab_state);
+    commit_if_hidden(tab, tab_state);
     let mut response = InspectorResponse::default();
     ScrollArea::vertical()
         .id_salt(("gridmap_inspector_scroll", tab.tab_id.get()))
@@ -162,6 +226,11 @@ pub fn show_inspector(
                     ui.set_width(ui.available_width());
                     ui.add_space(density.top_padding);
                     render_current(ui, tab, tab_state, density, &mut response);
+                    if tab_state.commit_requested {
+                        tab_state.commit_requested = false;
+                        let _ = commit_draft(tab, tab_state);
+                    }
+                    commit_if_hidden(tab, tab_state);
                     ui.add_space(density.bottom_padding);
                 });
         });
@@ -196,9 +265,9 @@ fn sync_selection(tab: &mut AtlasTab, state: &mut TabUiState) {
     state.action_error = None;
     state.bend_draft = None;
     state.error = None;
-    if let Some(draft) = state.draft.take() {
-        let _ = apply_field(tab, &draft.key, &draft.text);
-    }
+    state.commit_requested = false;
+    let _ = commit_draft(tab, state);
+    state.error = None;
 }
 
 fn render_current(
@@ -296,7 +365,14 @@ fn render_overview(
         };
         path_rows.push((path.id.clone(), path_label(path), route, path.kind));
     }
-    let mut location_rows: Vec<(LocationId, String, String, String, Color32)> = Vec::new();
+    let mut location_rows: Vec<(
+        LocationId,
+        String,
+        String,
+        String,
+        Color32,
+        Option<egui::TextureId>,
+    )> = Vec::new();
     for location in &project.locations {
         let mut sub = count_label(location.anchors.len(), "точка", "точки", "точек");
         let description = location.description.trim();
@@ -310,12 +386,20 @@ fn render_overview(
             .and_then(|gid| project.groups.iter().find(|g| &g.id == gid))
             .map(|group| group_bright(group.color))
             .unwrap_or(p.accent_bright);
+        let thumbnail = tab
+            .assets
+            .get(&location.image)
+            .and_then(|asset| asset.thumbnail.clone());
+        let texture = thumbnail.and_then(|thumb| {
+            thumbnail_texture(ui.ctx(), state, &location.image, thumb.as_ref())
+        });
         location_rows.push((
             location.id.clone(),
             first_letter(&location.title),
             display_title(&location.title),
             sub,
             color,
+            texture,
         ));
     }
 
@@ -391,7 +475,7 @@ fn render_overview(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let width = ui.available_width();
-                        for (id, letter, title, sub, color) in &location_rows {
+                        for (id, letter, title, sub, color, texture) in &location_rows {
                             let selected = matches!(&tab.selection, Selection::Location(selected) if selected == id);
                             let row = entity_row(
                                 ui,
@@ -399,6 +483,7 @@ fn render_overview(
                                 &RowIcon::Location {
                                     letter: letter.clone(),
                                     color: *color,
+                                    thumbnail: *texture,
                                 },
                                 title,
                                 sub,
@@ -1293,8 +1378,6 @@ fn render_path(
 
     if section_header(ui, state, density, "path.hours", "Часов для расчёта", None) {
         ui.push_id("path.hours", |ui| {
-            field_label(ui, "Часов для расчёта");
-            ui.add_space(4.0);
             let key = FieldKey::PathTravelHours(id.clone());
             text_field(
                 ui,
@@ -1653,7 +1736,8 @@ fn render_group(
                             if row.clicked() {
                                 open_block = Some(block.clone());
                             }
-                            if icon_button(ui, "×", remove_width, 42.0, true).clicked() {
+                            if icon_button(ui, "×", remove_width, DENSE_ROW_HEIGHT, true).clicked()
+                            {
                                 remove_block = Some(block.clone());
                             }
                         });
@@ -1811,6 +1895,7 @@ fn block_rows(project: &Project, blocks: &[BlockRef]) -> Vec<(BlockRef, RowIcon,
                         RowIcon::Location {
                             letter: first_letter(&location.title),
                             color,
+                            thumbnail: None,
                         },
                         display_title(&location.title),
                         format!(
@@ -2108,6 +2193,64 @@ fn apply_field(tab: &mut AtlasTab, key: &FieldKey, text: &str) -> Result<(), &'s
     Ok(())
 }
 
+fn field_section(key: &FieldKey) -> &'static str {
+    match key {
+        FieldKey::LocationTitle(_) | FieldKey::LocationDescription(_) => "location.main",
+        FieldKey::LocationX(_) | FieldKey::LocationY(_) | FieldKey::LocationWidth(_) => {
+            "location.frame"
+        }
+        FieldKey::AnchorName(_) => "anchor.main",
+        FieldKey::PathName(_) | FieldKey::PathDuration(_) | FieldKey::PathDescription(_) => {
+            "path.label"
+        }
+        FieldKey::PathTravelHours(_) => "path.hours",
+        FieldKey::NoteTitle(_) | FieldKey::NoteText(_) => "note.text",
+        FieldKey::GroupName(_) => "group.main",
+    }
+}
+
+fn field_char_limit(key: &FieldKey) -> usize {
+    match key {
+        FieldKey::LocationDescription(_)
+        | FieldKey::PathDescription(_)
+        | FieldKey::NoteText(_) => MAX_TEXT_CHARS,
+        _ => MAX_TITLE_CHARS,
+    }
+}
+
+fn commit_field_text(tab: &mut AtlasTab, state: &mut TabUiState, key: &FieldKey, text: &str) {
+    match apply_field(tab, key, text) {
+        Ok(()) => {
+            if state
+                .error
+                .as_ref()
+                .is_some_and(|(error_key, _)| error_key == key)
+            {
+                state.error = None;
+            }
+        }
+        Err(message) => {
+            state.error = Some((key.clone(), message));
+        }
+    }
+}
+
+fn commit_draft(tab: &mut AtlasTab, state: &mut TabUiState) -> bool {
+    let Some(draft) = state.draft.take() else {
+        return false;
+    };
+    commit_field_text(tab, state, &draft.key, &draft.text);
+    true
+}
+
+fn commit_if_hidden(tab: &mut AtlasTab, state: &mut TabUiState) {
+    let section = state.draft.as_ref().map(|draft| field_section(&draft.key));
+    let hidden = section.is_some_and(|section| state.collapsed.contains(section));
+    if hidden {
+        let _ = commit_draft(tab, state);
+    }
+}
+
 fn text_field(
     ui: &mut Ui,
     tab: &mut AtlasTab,
@@ -2117,6 +2260,7 @@ fn text_field(
     kind: FieldKind,
 ) {
     let p = palette();
+    let limit = field_char_limit(&key);
     let was_focused = state.draft.as_ref().is_some_and(|draft| draft.key == key);
     let mut buffer = if was_focused {
         state
@@ -2127,6 +2271,9 @@ fn text_field(
     } else {
         current
     };
+    if buffer.chars().count() > limit {
+        buffer = buffer.chars().take(limit).collect();
+    }
     let (multiline, hint, rows) = match kind {
         FieldKind::Single { hint } => (false, hint, 1),
         FieldKind::Multiline { hint, rows } => (true, hint, rows),
@@ -2152,6 +2299,7 @@ fn text_field(
                 .margin(Margin::symmetric(9, 7))
                 .desired_width(f32::INFINITY)
                 .desired_rows(rows)
+                .char_limit(limit)
                 .font(font)
                 .text_color(text_color)
                 .hint_text(hint),
@@ -2165,11 +2313,15 @@ fn text_field(
                 .background_color(Color32::TRANSPARENT)
                 .margin(Margin::symmetric(9, 6))
                 .desired_width(f32::INFINITY)
+                .char_limit(limit)
                 .font(font)
                 .text_color(text_color)
                 .hint_text(hint),
         )
     };
+    if buffer.chars().count() > limit {
+        buffer = buffer.chars().take(limit).collect();
+    }
     let focused_now = response.has_focus();
     let border = if focused_now {
         p.accent
@@ -2188,24 +2340,14 @@ fn text_field(
     let lost = (was_focused && !focused_now) || response.lost_focus();
     if lost {
         if !escape {
-            match apply_field(tab, &key, &buffer) {
-                Ok(()) => {
-                    if state
-                        .error
-                        .as_ref()
-                        .is_some_and(|(error_key, _)| *error_key == key)
-                    {
-                        state.error = None;
-                    }
-                }
-                Err(message) => {
-                    state.error = Some((key, message));
-                }
-            }
+            commit_field_text(tab, state, &key, &buffer);
         }
         return;
     }
     if focused_now {
+        if let Some(previous) = state.draft.take() {
+            commit_field_text(tab, state, &previous.key, &previous.text);
+        }
         if escape {
             response.surrender_focus();
             return;
@@ -2217,11 +2359,7 @@ fn text_field(
         {
             state.error = None;
         }
-        state.draft = Some(FieldDraft {
-            key,
-            text: buffer,
-            selection: tab.selection.clone(),
-        });
+        state.draft = Some(FieldDraft { key, text: buffer });
     }
 }
 
@@ -2237,15 +2375,6 @@ fn field_error(ui: &mut Ui, state: &TabUiState, key: &FieldKey) {
 // ----------------------------------------------------------------------
 // Вспомогательные элементы отрисовки
 // ----------------------------------------------------------------------
-
-fn display_title(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        "Без названия".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
 
 fn first_letter(title: &str) -> String {
     title
@@ -2363,6 +2492,7 @@ fn section_header(
     if head_response.clicked() {
         if expanded {
             state.collapsed.insert(key);
+            state.commit_requested = true;
             expanded = false;
         } else {
             state.collapsed.remove(key);
@@ -2432,18 +2562,6 @@ fn actions_separator(ui: &mut Ui, density: InspectorDensity) {
     ui.painter()
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.line));
     ui.add_space((density.section_padding_top - 1.0).max(0.0));
-}
-
-fn field_label(ui: &mut Ui, text: &str) {
-    let p = palette();
-    ui.add(
-        Label::new(
-            RichText::new(text)
-                .font(FontId::new(11.0, FontRole::SansBold.family()))
-                .color(p.field_label),
-        )
-        .wrap(),
-    );
 }
 
 fn field_note(ui: &mut Ui, text: &str) {
@@ -2582,24 +2700,6 @@ fn empty_list(ui: &mut Ui, text: &str) {
                 .wrap(),
             );
         });
-}
-
-fn truncate_text(painter: &egui::Painter, text: &str, font: FontId, max_width: f32) -> String {
-    let measured = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    if measured.size().x <= max_width {
-        return text.to_owned();
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let mut candidate: String = chars.iter().collect();
-        candidate.push('…');
-        let galley = painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE);
-        if galley.size().x <= max_width {
-            return candidate;
-        }
-    }
-    "…".to_owned()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3000,6 +3100,7 @@ fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {
     let track_left = rect.left() + 4.0;
     let track_right = (rect.right() - value_width - 8.0).max(track_left + 20.0);
     let center_y = rect.center().y;
+    let bend_range = MAX_BEND - MIN_BEND;
     let mut new_value = value;
     let mut changed = false;
     if enabled
@@ -3007,7 +3108,8 @@ fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {
         && let Some(pos) = response.interact_pointer_pos()
     {
         let t = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
-        new_value = (((t * 1.2 - 0.6) * 100.0).round() / 100.0).clamp(-0.6, 0.6);
+        let raw = MIN_BEND + t * bend_range;
+        new_value = ((raw * 100.0).round() / 100.0).clamp(MIN_BEND, MAX_BEND);
         changed = true;
     }
     let released = enabled && (response.drag_stopped() || response.clicked());
@@ -3016,13 +3118,22 @@ fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {
         [pos2(track_left, center_y), pos2(track_right, center_y)],
         Stroke::new(4.0, if enabled { p.line_strong } else { p.line_soft }),
     );
-    let zero_x = track_left + (track_right - track_left) * 0.5;
+    let zero_t = if bend_range > 0.0 {
+        ((0.0 - MIN_BEND) / bend_range).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let zero_x = track_left + (track_right - track_left) * zero_t;
     painter.line_segment(
         [pos2(zero_x, center_y - 5.0), pos2(zero_x, center_y + 5.0)],
         Stroke::new(1.0, p.muted),
     );
-    let clamped = value.clamp(-0.6, 0.6);
-    let t = (clamped + 0.6) / 1.2;
+    let clamped = value.clamp(MIN_BEND, MAX_BEND);
+    let t = if bend_range > 0.0 {
+        ((clamped - MIN_BEND) / bend_range).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let thumb_x = track_left + (track_right - track_left) * t;
     painter.circle_filled(
         pos2(thumb_x, center_y),
@@ -3052,22 +3163,71 @@ fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {
 
 #[derive(Debug, Clone)]
 enum RowIcon {
-    Location { letter: String, color: Color32 },
+    Location {
+        letter: String,
+        color: Color32,
+        thumbnail: Option<egui::TextureId>,
+    },
     Path(PathKind),
     Note(NoteTone),
     Anchor,
+}
+
+fn thumbnail_texture(
+    ctx: &egui::Context,
+    state: &mut TabUiState,
+    asset_id: &AssetId,
+    thumbnail: &DecodedImage,
+) -> Option<egui::TextureId> {
+    if let Some(handle) = state.thumbnails.get(asset_id) {
+        return Some(handle.id());
+    }
+    if thumbnail.width == 0 || thumbnail.height == 0 {
+        return None;
+    }
+    let expected = (thumbnail.width as usize)
+        .checked_mul(thumbnail.height as usize)?
+        .checked_mul(4)?;
+    if thumbnail.rgba.len() != expected {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [thumbnail.width as usize, thumbnail.height as usize],
+        &thumbnail.rgba,
+    );
+    let handle = ctx.load_texture(
+        format!("inspector-thumbnail-{}", asset_id.as_str()),
+        image,
+        egui::TextureOptions::LINEAR,
+    );
+    let id = handle.id();
+    state.thumbnails.insert(asset_id.clone(), handle);
+    Some(id)
 }
 
 fn paint_row_icon(painter: &egui::Painter, rect: Rect, icon: &RowIcon) {
     let p = palette();
     let radius = CornerRadius::same(7);
     match icon {
-        RowIcon::Location { letter, color } => {
+        RowIcon::Location {
+            letter,
+            color,
+            thumbnail,
+        } => {
             painter.rect_filled(rect, radius, p.panel_3);
+            if let Some(texture) = thumbnail {
+                painter.image(
+                    *texture,
+                    rect.shrink(1.0),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                let font = FontId::new(12.0, FontRole::SerifBold.family());
+                let galley = painter.layout_no_wrap(letter.clone(), font, *color);
+                painter.galley(rect.center() - galley.size() * 0.5, galley, *color);
+            }
             painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
-            let font = FontId::new(12.0, FontRole::SerifBold.family());
-            let galley = painter.layout_no_wrap(letter.clone(), font, *color);
-            painter.galley(rect.center() - galley.size() * 0.5, galley, *color);
         }
         RowIcon::Path(kind) => {
             let colors = path_colors(*kind);
@@ -3155,7 +3315,7 @@ fn entity_row(
     selected: bool,
 ) -> Response {
     let p = palette();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 42.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, DENSE_ROW_HEIGHT), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let hovered = response.hovered();
     let fill = if selected {

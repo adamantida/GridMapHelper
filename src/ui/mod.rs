@@ -7,6 +7,7 @@
 pub mod inspector;
 pub mod modals;
 pub mod route_calculator;
+pub(crate) mod widgets;
 
 pub use inspector::{
     InspectorDeleteRequest, InspectorResponse, InspectorState, LEDGER_PAIRS, LedgerStat,

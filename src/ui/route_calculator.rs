@@ -17,6 +17,7 @@ use crate::routes::{CostMatrix, Route, RouteError, RouteGraph, alternative_route
 use crate::theme::{BUTTON_HEIGHT, FontRole, palette, with_alpha};
 
 use super::plural_ru;
+use super::widgets::{display_title, field_label, truncate_text};
 
 /// Активная вкладка калькулятора.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -696,15 +697,6 @@ fn select_route(state: &mut RouteDialogState, tab: &mut AtlasTab, index: usize) 
     tab.set_route_highlight(path_ids);
 }
 
-fn display_title(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        "Без названия".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 fn selected_title(locations: &[(LocationId, String)], selected: Option<&LocationId>) -> String {
     selected
         .and_then(|id| {
@@ -739,18 +731,6 @@ fn path_display_name(project: &Project, id: &PathId) -> String {
             }
         })
         .unwrap_or_else(|| "?".to_owned())
-}
-
-fn field_label(ui: &mut Ui, text: &str) {
-    let p = palette();
-    ui.add(
-        Label::new(
-            RichText::new(text)
-                .font(FontId::new(11.0, FontRole::SansBold.family()))
-                .color(p.field_label),
-        )
-        .wrap(),
-    );
 }
 
 fn empty_box(ui: &mut Ui, message: &str) {
@@ -836,24 +816,6 @@ fn small_button(ui: &mut Ui, label: &str, width: f32, height: f32) -> Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn truncate_text(painter: &egui::Painter, text: &str, font: FontId, max_width: f32) -> String {
-    let measured = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE);
-    if measured.size().x <= max_width {
-        return text.to_owned();
-    }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let mut candidate: String = chars.iter().collect();
-        candidate.push('…');
-        let galley = painter.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE);
-        if galley.size().x <= max_width {
-            return candidate;
-        }
-    }
-    "…".to_owned()
-}
-
 const MATRIX_HEADER_H: f32 = 28.0;
 const MATRIX_ROW_H: f32 = 28.0;
 const MATRIX_ROW_HEADER_W: f32 = 132.0;
@@ -879,11 +841,11 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
     let (rect, response) = ui.allocate_exact_size(vec2(avail, total_h), Sense::hover());
     if response.hovered() {
         let (delta, shift) = ui.input(|input| (input.smooth_scroll_delta, input.modifiers.shift));
-        if shift {
+        if shift && delta.x == 0.0 {
             scroll.x = (scroll.x - delta.y).clamp(0.0, max_x);
         } else {
-            scroll.y = (scroll.y - delta.y).clamp(0.0, max_y);
             scroll.x = (scroll.x - delta.x).clamp(0.0, max_x);
+            scroll.y = (scroll.y - delta.y).clamp(0.0, max_y);
         }
     }
 
@@ -1036,18 +998,60 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
 
     if max_y > 0.0 {
         let track_top = body_top + 2.0;
-        let track_h = body_h - 4.0;
-        let thumb_h = (track_h * body_h / body_content_h).max(18.0);
-        let thumb_y = track_top + (track_h - thumb_h) * (scroll.y / max_y);
-        let thumb = Rect::from_min_size(pos2(rect.right() - 4.0, thumb_y), vec2(3.0, thumb_h));
-        painter.rect_filled(thumb, CornerRadius::same(2), p.line_strong);
+        let track_h = (body_h - 4.0).max(1.0);
+        let thumb_h = (track_h * body_h / body_content_h).clamp(18.0_f32.min(track_h), track_h);
+        let scroll_range = track_h - thumb_h;
+        let mut thumb_y = track_top + scroll_range * (scroll.y / max_y);
+        let hit_rect =
+            Rect::from_min_size(pos2(rect.right() - 10.0, thumb_y), vec2(10.0, thumb_h));
+        let bar_response = ui
+            .interact(
+                hit_rect,
+                ui.scope_id().with("matrix_vertical_scrollbar"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::ResizeVertical);
+        if bar_response.dragged() && scroll_range > 0.0 {
+            scroll.y = (scroll.y + bar_response.drag_delta().y * max_y / scroll_range)
+                .clamp(0.0, max_y);
+            thumb_y = track_top + scroll_range * (scroll.y / max_y);
+        }
+        let active = bar_response.dragged() || bar_response.hovered();
+        let thumb = Rect::from_min_size(pos2(rect.right() - 4.0, thumb_y), vec2(4.0, thumb_h));
+        painter.rect_filled(
+            thumb,
+            CornerRadius::same(2),
+            if active { p.accent } else { p.line_strong },
+        );
     }
     if max_x > 0.0 {
         let track_left = data_left + 2.0;
         let track_w = (rect.right() - track_left - 2.0).max(10.0);
-        let thumb_w = (track_w * avail / table_w).max(18.0);
-        let thumb_x = track_left + (track_w - thumb_w) * (scroll.x / max_x);
-        let thumb = Rect::from_min_size(pos2(thumb_x, body_bottom - 4.0), vec2(thumb_w, 3.0));
-        painter.rect_filled(thumb, CornerRadius::same(2), p.line_strong);
+        let thumb_w = (track_w * avail / table_w).clamp(18.0_f32.min(track_w), track_w);
+        let scroll_range = track_w - thumb_w;
+        let mut thumb_x = track_left + scroll_range * (scroll.x / max_x);
+        let hit_rect = Rect::from_min_size(
+            pos2(thumb_x, body_bottom - 10.0),
+            vec2(thumb_w, 10.0),
+        );
+        let bar_response = ui
+            .interact(
+                hit_rect,
+                ui.scope_id().with("matrix_horizontal_scrollbar"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::ResizeHorizontal);
+        if bar_response.dragged() && scroll_range > 0.0 {
+            scroll.x = (scroll.x + bar_response.drag_delta().x * max_x / scroll_range)
+                .clamp(0.0, max_x);
+            thumb_x = track_left + scroll_range * (scroll.x / max_x);
+        }
+        let active = bar_response.dragged() || bar_response.hovered();
+        let thumb = Rect::from_min_size(pos2(thumb_x, body_bottom - 4.0), vec2(thumb_w, 4.0));
+        painter.rect_filled(
+            thumb,
+            CornerRadius::same(2),
+            if active { p.accent } else { p.line_strong },
+        );
     }
 }
