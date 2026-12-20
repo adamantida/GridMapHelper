@@ -5835,12 +5835,8 @@ fn inline_text_rect_tracks_target_geometry_and_zoom() {
             },
         );
         let name_height = name_galley.size().y;
-        let expected_name = crate::canvas::layout::path_label_name_pos(
-            center,
-            zoom,
-            label.size,
-            name_height,
-        );
+        let expected_name =
+            crate::canvas::layout::path_label_name_pos(center, zoom, label.size, name_height);
         assert_close(name_origin.x, expected_name.x, 1e-3);
         assert_close(name_origin.y, expected_name.y, 1e-3);
         assert_close(name_rect.min.x + inset, name_origin.x, 1e-3);
@@ -5853,8 +5849,9 @@ fn inline_text_rect_tracks_target_geometry_and_zoom() {
         );
 
         let duration_target = InlineTarget::PathDuration(way_around.clone());
-        let duration_origin = inline_text_origin(&ctx, &project, camera, viewport, &duration_target)
-            .expect("path duration origin");
+        let duration_origin =
+            inline_text_origin(&ctx, &project, camera, viewport, &duration_target)
+                .expect("path duration origin");
         let duration_rect = inline_text_rect(&ctx, &project, camera, viewport, &duration_target)
             .expect("path duration rect");
         let duration_field = (duration_width - 14.0).max(8.0);
@@ -5902,13 +5899,14 @@ fn inline_text_rect_tracks_target_geometry_and_zoom() {
     // Camera pan and viewport offset move origin and rect by the same screen delta.
     let camera = Camera::default();
     let title_target = InlineTarget::LocationTitle(loc_a);
-    let base_origin = inline_text_origin(&ctx, &project, camera, viewport, &title_target)
-        .expect("base origin");
+    let base_origin =
+        inline_text_origin(&ctx, &project, camera, viewport, &title_target).expect("base origin");
     let base_rect =
         inline_text_rect(&ctx, &project, camera, viewport, &title_target).expect("base rect");
     let shifted_camera = Camera::new(100.0, 50.0, 1.0);
-    let shifted_origin = inline_text_origin(&ctx, &project, shifted_camera, viewport, &title_target)
-        .expect("shifted origin");
+    let shifted_origin =
+        inline_text_origin(&ctx, &project, shifted_camera, viewport, &title_target)
+            .expect("shifted origin");
     let shifted_rect = inline_text_rect(&ctx, &project, shifted_camera, viewport, &title_target)
         .expect("shifted rect");
     assert_close(shifted_origin.x, base_origin.x + 100.0, 1e-3);
@@ -6521,9 +6519,7 @@ fn show_delete_confirmation_headless_handles_escape_and_enter() {
 // Task 10 QA-ревью: регрессии T10-QA-01, 02, 12 (кадровые цепочки egui)
 // ----------------------------------------------------------------------
 
-use crate::canvas::input::{
-    handle_canvas_input_egui, handle_canvas_input_with_measured_labels,
-};
+use crate::canvas::input::{handle_canvas_input_egui, handle_canvas_input_with_measured_labels};
 
 fn open_menu_with_highlight(
     state: &mut CanvasState,
@@ -6537,7 +6533,10 @@ fn open_menu_with_highlight(
         .iter()
         .position(|item| item.label == label)
         .unwrap_or_else(|| panic!("menu must contain {label:?}"));
-    assert!(menu.items[index].is_actionable(), "{label} must be actionable");
+    assert!(
+        menu.items[index].is_actionable(),
+        "{label} must be actionable"
+    );
     menu.highlighted = Some(index);
     state.context_menu = Some(menu);
 }
@@ -6712,7 +6711,10 @@ fn regression_t10_qa01_mouse_click_on_delete_item_does_not_confirm_in_same_frame
     };
     let (_, _, dialog_outcome) = frame(press, &mut tab, &mut state);
     assert_eq!(dialog_outcome, InputOutcome::default());
-    assert!(state.context_menu.is_some(), "press must not activate the item");
+    assert!(
+        state.context_menu.is_some(),
+        "press must not activate the item"
+    );
     assert!(state.pending_delete.is_none());
 
     let release = RawInput {
@@ -6778,7 +6780,10 @@ fn regression_t10_qa02_menu_inline_commands_keep_editor_open_after_enter() {
     });
     assert!(input_outcome.repaint);
     assert!(state.context_menu.is_none());
-    assert!(edit_outcome.shown, "editor must render in the activation frame");
+    assert!(
+        edit_outcome.shown,
+        "editor must render in the activation frame"
+    );
     assert!(!edit_outcome.committed);
     assert!(!edit_outcome.cancelled);
     let edit = tab.inline_edit.clone().expect("inline edit must stay open");
@@ -6793,9 +6798,11 @@ fn regression_t10_qa02_menu_inline_commands_keep_editor_open_after_enter() {
         "editor must remain open on the next frame: {second:?}"
     );
     assert!(tab.inline_edit.is_some());
-    assert!(ctx.memory(|memory| memory.has_focus(inline_editor_id(
-        &InlineTarget::LocationTitle(loc_a.clone())
-    ))));
+    assert!(ctx.memory(
+        |memory| memory.has_focus(inline_editor_id(&InlineTarget::LocationTitle(
+            loc_a.clone()
+        )))
+    ));
     assert!(actions::update_inline_edit(&mut tab, "Новое имя"));
     let enter = RawInput {
         events: vec![key_event(Key::Enter, Modifiers::NONE)],
@@ -6844,7 +6851,10 @@ fn regression_t10_qa02_menu_inline_commands_keep_editor_open_after_enter() {
     });
     assert!(edit_outcome.shown);
     assert!(!edit_outcome.committed);
-    let edit = tab.inline_edit.clone().expect("note title editor must stay open");
+    let edit = tab
+        .inline_edit
+        .clone()
+        .expect("note title editor must stay open");
     assert_eq!(edit.target, InlineTarget::NoteTitle(note_2.clone()));
     assert_eq!(edit.original, "Тайна обсерватории");
     assert!(tab.history.in_transaction());
@@ -7028,7 +7038,7 @@ fn regression_t10_qa12_menu_reopen_hits_measured_shifted_path_label() {
     let model = context_menu_for(
         &tab.project,
         &ContextTarget::Canvas {
-            world: [1200.0, 700.0]
+            world: [1200.0, 700.0],
         },
         &Selection::None,
     );
@@ -7123,9 +7133,7 @@ fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
         (measured.0 - estimated.0).abs() > 1.0,
         "fixture must distinguish measured and estimated widths: {measured:?} vs {estimated:?}"
     );
-    let labels = run_ui_cleared(&ctx, input(), |ui| {
-        layout_canvas_labels(ui.ctx(), &project)
-    });
+    let labels = run_ui_cleared(&ctx, input(), |ui| layout_canvas_labels(ui.ctx(), &project));
     let label = labels
         .iter()
         .find(|label| label.path_id == way)
@@ -7133,8 +7141,8 @@ fn regression_t10_qa03_measured_label_double_click_splits_name_and_duration() {
     let inset = inline_editor_inset(1.0);
     let name_target = InlineTarget::PathName(way.clone());
     let duration_target = InlineTarget::PathDuration(way.clone());
-    let name_rect = inline_text_rect(&ctx, &project, camera, viewport, &name_target)
-        .expect("name rect");
+    let name_rect =
+        inline_text_rect(&ctx, &project, camera, viewport, &name_target).expect("name rect");
     let duration_rect = inline_text_rect(&ctx, &project, camera, viewport, &duration_target)
         .expect("duration rect");
 
@@ -7261,7 +7269,8 @@ fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
         &Selection::Note(note_id.clone()),
     );
     let labels: Vec<&str> = model.items.iter().map(|item| item.label.as_str()).collect();
-    for required in ["Прикрепить к…", "Слой", "Группа", "Удалить заметку"] {
+    for required in ["Прикрепить к…", "Слой", "Группа", "Удалить заметку"]
+    {
         assert!(labels.contains(&required), "missing menu item {required}");
     }
     let attach_count = model
@@ -7288,7 +7297,12 @@ fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
     assert_eq!(state.highlighted, Some(actionable[0]));
 
     // The visible window is limited by the window height and starts at the top.
-    let window = menu_window(&state.items, state.highlighted, state.scroll_top, max_height);
+    let window = menu_window(
+        &state.items,
+        state.highlighted,
+        state.scroll_top,
+        max_height,
+    );
     assert_eq!(window.start, 0);
     assert!(window.end < state.items.len());
     assert_eq!(window.hidden_above, 0);
@@ -7307,7 +7321,12 @@ fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
     let mut visited = Vec::new();
     for _ in 0..actionable.len() {
         let index = state.highlighted.expect("highlighted item");
-        let window = menu_window(&state.items, state.highlighted, state.scroll_top, max_height);
+        let window = menu_window(
+            &state.items,
+            state.highlighted,
+            state.scroll_top,
+            max_height,
+        );
         assert!(
             window.height() <= max_height + 1e-3,
             "window overflows: {} > {max_height}",
@@ -7337,7 +7356,8 @@ fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
         })
         .count();
     assert_eq!(attach_visited, 30);
-    for required in ["Наверх", "Разгруппировать", "Удалить заметку"] {
+    for required in ["Наверх", "Разгруппировать", "Удалить заметку"]
+    {
         assert!(
             visited
                 .iter()
@@ -7353,7 +7373,12 @@ fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
     );
     let last = state.highlighted.expect("last highlight");
     assert_eq!(state.items[last].label, "Удалить заметку");
-    let window = menu_window(&state.items, state.highlighted, state.scroll_top, max_height);
+    let window = menu_window(
+        &state.items,
+        state.highlighted,
+        state.scroll_top,
+        max_height,
+    );
     assert!(window.start > 0);
     assert_eq!(window.end, state.items.len());
     assert!((window.start..window.end).contains(&last));
@@ -7401,7 +7426,10 @@ fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
         show_context_menu(ui.ctx(), &mut tab, &mut canvas_state, viewport)
     });
     assert_eq!(outcome, InputOutcome::default());
-    let menu = canvas_state.context_menu.clone().expect("menu after scroll");
+    let menu = canvas_state
+        .context_menu
+        .clone()
+        .expect("menu after scroll");
     let rect = menu.rect.expect("menu rect after scroll");
     assert!(
         menu.scroll_top > 0,
@@ -7461,8 +7489,8 @@ fn regression_t10_qa11_inline_origin_matches_drawn_text_positions() {
         for (target, drawn_pos, field_width) in cases {
             let origin = inline_text_origin(&ctx, &project, camera, viewport, &target)
                 .expect("inline origin");
-            let rect = inline_text_rect(&ctx, &project, camera, viewport, &target)
-                .expect("inline rect");
+            let rect =
+                inline_text_rect(&ctx, &project, camera, viewport, &target).expect("inline rect");
             assert_close(origin.x, drawn_pos.x, 1e-3);
             assert_close(origin.y, drawn_pos.y, 1e-3);
             assert_close(rect.min.x + inset, origin.x, 1e-3);
