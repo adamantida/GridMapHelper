@@ -2072,8 +2072,8 @@ fn inspector_overview_creates_and_paints_thumbnail_texture_headless() {
     assert!((10.0..40.0).contains(&thumb_rect.width()));
     assert!((10.0..40.0).contains(&thumb_rect.height()));
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1400.0));
-    assert!(screen.contains(thumb_rect.min()));
-    assert!(screen.contains(thumb_rect.max()));
+    assert!(screen.contains(thumb_rect.min));
+    assert!(screen.contains(thumb_rect.max));
     assert!(
         frame.texture_ids_set.contains(&thumb_id),
         "thumbnail texture must be uploaded on first paint"
