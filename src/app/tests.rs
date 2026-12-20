@@ -1509,12 +1509,20 @@ fn drag_resize_clamps_width_and_updates_attached_notes() {
     assert!(begin_drag(&mut tab, DragKind::Resize(loc_id("loc-a"))));
     assert!(update_drag(&mut tab, 100.0, 0.0));
     assert_eq!(find_location(&tab, "loc-a").width, 400.0);
+    // The attached note keeps (u, v) = (0.1, 0.1): height = 400 / 1.5, so y = 0.1 * height.
     assert_close(find_note(&tab, "note-1").x, 40.0);
-    assert_close(find_note(&tab, "note-1").y, 20.0);
+    assert_close(find_note(&tab, "note-1").y, 26.6667);
 
     assert!(update_drag(&mut tab, 50.0, 0.0));
     assert_eq!(find_location(&tab, "loc-a").width, 350.0);
     assert_close(find_note(&tab, "note-1").x, 35.0);
+    assert_close(find_note(&tab, "note-1").y, 23.3333);
+    let attachment = find_note(&tab, "note-1")
+        .attachment
+        .clone()
+        .expect("note must stay attached");
+    assert_close(attachment.u, 0.1);
+    assert_close(attachment.v, 0.1);
 
     assert!(update_drag(&mut tab, 1000.0, 0.0));
     assert_eq!(find_location(&tab, "loc-a").width, MAX_LOCATION_WIDTH);
@@ -1526,6 +1534,7 @@ fn drag_resize_clamps_width_and_updates_attached_notes() {
     assert!(tab.undo());
     assert_eq!(find_location(&tab, "loc-a").width, 300.0);
     assert_close(find_note(&tab, "note-1").x, 30.0);
+    assert_close(find_note(&tab, "note-1").y, 20.0);
 }
 
 #[test]
