@@ -21,8 +21,8 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Margin, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Margin, Rect, Response,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::app::{
@@ -2623,9 +2623,12 @@ fn text_field_sized(
             rect,
             egui::TextEdit::multiline(&mut buffer)
                 .id_salt(&key)
-                .frame(Frame::NONE)
-                .background_color(Color32::TRANSPARENT)
-                .margin(Margin::symmetric(9, 7))
+                .frame(
+                    Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(Margin::symmetric(9, 7)),
+                )
+                .align(Align2::LEFT_TOP)
                 .desired_width(f32::INFINITY)
                 .desired_rows(rows)
                 .char_limit(limit)
@@ -2638,9 +2641,12 @@ fn text_field_sized(
             rect,
             egui::TextEdit::singleline(&mut buffer)
                 .id_salt(&key)
-                .frame(Frame::NONE)
-                .background_color(Color32::TRANSPARENT)
-                .margin(Margin::symmetric(9, 6))
+                .frame(
+                    Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(Margin::symmetric(9, 6)),
+                )
+                .align(Align2::LEFT_CENTER)
                 .desired_width(f32::INFINITY)
                 .char_limit(limit)
                 .font(font)

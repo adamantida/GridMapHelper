@@ -11,7 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use egui::{
-    Align, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect,
+    Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect,
     RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
 
@@ -1141,9 +1141,12 @@ fn text_input(
         rect,
         TextEdit::singleline(value)
             .id_salt(id_salt)
-            .frame(Frame::NONE)
-            .background_color(Color32::TRANSPARENT)
-            .margin(Margin::symmetric(9, 6))
+            .frame(
+                Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin::symmetric(9, 6)),
+            )
+            .align(Align2::LEFT_CENTER)
             .desired_width(f32::INFINITY)
             .char_limit(limit)
             .font(font)

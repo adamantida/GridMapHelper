@@ -4929,3 +4929,251 @@ fn redesign_inspector_overview_and_entity_type_labels_are_flat_and_clear() {
         );
     }
 }
+
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    outer.min.x <= inner.min.x
+        && outer.min.y <= inner.min.y
+        && outer.max.x >= inner.max.x
+        && outer.max.y >= inner.max.y
+}
+
+/// Finds the painted text `text` and the filled field rect that contains it.
+/// Entity headers or preview boxes may repeat nearby strings, so only
+/// occurrences geometrically inside a field rect qualify. `matches_fill` lets
+/// disabled fields pass their opacity-scaled readonly fill.
+fn text_inside_field_matching(
+    shapes: &[egui::epaint::ClippedShape],
+    text: &str,
+    matches_fill: impl Fn(egui::Color32) -> bool,
+) -> (Rect, Pos2, Vec2, egui::Color32) {
+    let metrics = text_shape_positions(shapes)
+        .into_iter()
+        .filter(|info| info.text == text)
+        .collect::<Vec<_>>();
+    assert!(
+        !metrics.is_empty(),
+        "field text «{text}» must be painted in the rendered frame"
+    );
+    for info in metrics {
+        let text_rect = Rect::from_min_size(info.pos, info.size);
+        let mut fields = Vec::new();
+        for clipped in shapes {
+            visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Rect(rect) = shape
+                    && matches_fill(rect.fill)
+                    && rect.rect.width() > 100.0
+                    && rect.rect.height() > info.size.y + 6.0
+                    && rect_contains(rect.rect, text_rect)
+                {
+                    fields.push((rect.rect, rect.fill));
+                }
+            });
+        }
+        fields.sort_by(|(a, _), (b, _)| {
+            a.width()
+                .total_cmp(&b.width())
+                .then_with(|| a.height().total_cmp(&b.height()))
+        });
+        if let Some((field, fill)) = fields.first() {
+            return (*field, info.pos, info.size, *fill);
+        }
+    }
+    panic!("text «{text}» must be painted inside a filled field rect");
+}
+
+fn text_inside_field(
+    shapes: &[egui::epaint::ClippedShape],
+    text: &str,
+    fill: egui::Color32,
+) -> (Rect, Pos2, Vec2) {
+    let (field, pos, size, _) = text_inside_field_matching(shapes, text, |painted| painted == fill);
+    (field, pos, size)
+}
+
+/// A singleline TextEdit must inset text ~9 px from the left and center it
+/// vertically inside its field (egui 0.38 ignores `margin` with `Frame::NONE`).
+fn assert_singleline_field_inset(field: Rect, pos: Pos2, size: Vec2, label: &str) {
+    let left = pos.x - field.left();
+    assert!(
+        (left - 9.0).abs() <= 1.0,
+        "{label}: singleline text must be inset ~9 px from the left edge, got {left:.2} px (field {field:?}, text at {pos:?})"
+    );
+    let text_center_y = pos.y + size.y * 0.5;
+    let center_delta = (text_center_y - field.center().y).abs();
+    assert!(
+        center_delta <= 1.0,
+        "{label}: singleline text must be vertically centered, text center {text_center_y:.2} vs field center {:.2} (delta {center_delta:.2} px)",
+        field.center().y
+    );
+    assert!(
+        pos.y - field.top() >= 4.0,
+        "{label}: singleline text must not be glued to the top edge, top offset {:.2} px",
+        pos.y - field.top()
+    );
+    assert!(
+        pos.x + size.x <= field.right() - 4.0,
+        "{label}: singleline text must stay inside the field horizontally, right {:.2} vs field right {:.2}",
+        pos.x + size.x,
+        field.right()
+    );
+}
+
+/// A multiline TextEdit must inset text ~9 px from the left and ~7 px from
+/// the top of its field instead of drawing flush against the top-left corner.
+fn assert_multiline_field_inset(field: Rect, pos: Pos2, size: Vec2, label: &str) {
+    let left = pos.x - field.left();
+    assert!(
+        (left - 9.0).abs() <= 1.0,
+        "{label}: multiline text must be inset ~9 px from the left edge, got {left:.2} px (field {field:?}, text at {pos:?})"
+    );
+    let top = pos.y - field.top();
+    assert!(
+        (top - 7.0).abs() <= 1.0,
+        "{label}: multiline text must start ~7 px below the top edge, got {top:.2} px (field {field:?}, text at {pos:?})"
+    );
+    assert!(
+        top >= 5.0,
+        "{label}: multiline text must not be glued to the top edge, top offset {top:.2} px"
+    );
+    assert!(
+        pos.x + size.x <= field.right() - 4.0,
+        "{label}: multiline text must stay inside the field horizontally, right {:.2} vs field right {:.2}",
+        pos.x + size.x,
+        field.right()
+    );
+}
+
+fn settled_dialog_frame(
+    ctx: &Context,
+    state: &mut SaveDialogState,
+    tab: &mut AtlasTab,
+) -> FrameOutput {
+    // A freshly opened egui::Modal fades in over several frames: advance the
+    // frame time so the final frame paints full-opacity field backgrounds.
+    let start = ctx.input(|input| input.time);
+    for step in 1..=4 {
+        let mut input = screen_input_size(1440.0, 1400.0);
+        input.time = Some(start + step as f64);
+        run_ui_cleared(ctx, input, |ui| {
+            let _ = show_save_dialog(ui.ctx(), state, tab);
+        });
+    }
+    let mut input = screen_input_size(1440.0, 1400.0);
+    input.time = Some(start + 5.0);
+    let (_, frame) = run_ui_frame(ctx, input, |ui| {
+        let _ = show_save_dialog(ui.ctx(), state, tab);
+    });
+    frame
+}
+
+#[test]
+fn regression_inspector_text_fields_keep_inner_padding_for_values_and_placeholders() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let _ = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let input_bg = palette().input_bg;
+
+    // Singleline title value.
+    let (field, pos, size) = text_inside_field(&frame.shapes, "Старый перевал", input_bg);
+    assert!(
+        (field.height() - FIELD_HEIGHT).abs() <= 0.5,
+        "title field must be one line tall: {field:?}"
+    );
+    assert_singleline_field_inset(field, pos, size, "inspector title value");
+
+    // Multiline description value.
+    let description = "Горный тракт и застава на границе королевства.";
+    let (field, pos, size) = text_inside_field(&frame.shapes, description, input_bg);
+    assert!(
+        field.height() >= 60.0,
+        "description field must be multiline tall: {field:?}"
+    );
+    assert_multiline_field_inset(field, pos, size, "inspector description value");
+
+    // Empty title/description show hints in the same padded positions.
+    let pass_id = LocationId::from(DEMO_PASS_ID);
+    {
+        let location = tab
+            .project
+            .locations
+            .iter_mut()
+            .find(|location| location.id == pass_id)
+            .expect("demo pass location must exist");
+        location.title.clear();
+        location.description.clear();
+    }
+    let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let (field, pos, size) = text_inside_field(&frame.shapes, "Например, Старый перевал", input_bg);
+    assert_singleline_field_inset(field, pos, size, "inspector title placeholder");
+    let hint = "Что здесь происходит? Кто живёт и чем полезно героям?";
+    let (field, pos, size) = text_inside_field(&frame.shapes, hint, input_bg);
+    assert!(
+        field.height() >= 60.0,
+        "description placeholder field must be multiline tall: {field:?}"
+    );
+    assert_multiline_field_inset(field, pos, size, "inspector description placeholder");
+}
+
+#[test]
+fn regression_save_dialog_text_inputs_keep_inner_padding_values_placeholder_and_disabled() {
+    let ctx = headless_ctx();
+    let input_bg = palette().input_bg;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = SaveDialogState::default();
+    state.open_for(&tab, &[dir.path().to_path_buf()], None);
+
+    // Enabled project title value.
+    let frame = settled_dialog_frame(&ctx, &mut state, &mut tab);
+    let (field, pos, size) = text_inside_field(&frame.shapes, DEMO_TITLE, input_bg);
+    assert!(
+        (field.height() - BUTTON_HEIGHT).abs() <= 0.5,
+        "save dialog title field must be 32 px tall: {field:?}"
+    );
+    assert_singleline_field_inset(field, pos, size, "save dialog title value");
+
+    // Enabled file name value.
+    let slug = file_slug(DEMO_TITLE);
+    let (field, pos, size) = text_inside_field(&frame.shapes, &slug, input_bg);
+    assert!(
+        (field.height() - BUTTON_HEIGHT).abs() <= 0.5,
+        "save dialog file name field must be 32 px tall: {field:?}"
+    );
+    assert_singleline_field_inset(field, pos, size, "save dialog file name value");
+
+    // Placeholders use the same frame/margin path.
+    state.title.clear();
+    state.file_name.clear();
+    let frame = settled_dialog_frame(&ctx, &mut state, &mut tab);
+    let (field, pos, size) = text_inside_field(&frame.shapes, "Название атласа", input_bg);
+    assert_singleline_field_inset(field, pos, size, "save dialog title placeholder");
+    let (field, pos, size) = text_inside_field(&frame.shapes, "имя-файла", input_bg);
+    assert_singleline_field_inset(field, pos, size, "save dialog file name placeholder");
+
+    // "Save to current" disables the file name field (input_bg_readonly) but
+    // it must still render through the same padded TextEdit path.
+    let current_path = dir.path().join("current.gridmap");
+    tab.current_path = Some(current_path);
+    state.open_for(&tab, &[dir.path().to_path_buf()], None);
+    assert_eq!(state.mode, SaveMode::Current);
+    let frame = settled_dialog_frame(&ctx, &mut state, &mut tab);
+    let slug = state.file_name.clone();
+    assert!(!slug.is_empty(), "current mode keeps the file slug visible");
+    // Disabled UI scales opacity, so the readonly fill is painted translucent.
+    let (field, pos, size, painted_fill) =
+        text_inside_field_matching(&frame.shapes, &slug, |painted| {
+            painted.a() > 0 && painted.a() < 255
+        });
+    assert!(
+        (field.height() - BUTTON_HEIGHT).abs() <= 0.5,
+        "disabled file name field must be 32 px tall: {field:?}"
+    );
+    assert_ne!(
+        painted_fill, input_bg,
+        "disabled field must not use the enabled input background"
+    );
+    assert_singleline_field_inset(field, pos, size, "save dialog disabled file name");
+}
