@@ -36,6 +36,8 @@ fn location(id: &str, anchors: Vec<Anchor>) -> Location {
         anchors,
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -55,6 +57,8 @@ fn path(id: &str, from: &str, to: &str, hours: f32) -> Path {
         waypoints: Vec::new(),
         description: String::new(),
         z_index: DEFAULT_PATH_Z,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -713,4 +717,239 @@ fn matrix_respects_direction_parallel_minimum_loops_and_shortest_paths() {
     );
     assert_eq!(matrix.cost(&loc("loc-f"), &loc("loc-f")), Some(0.0));
     assert_eq!(matrix.cost(&loc("loc-e"), &loc("loc-a")), None);
+}
+
+#[test]
+fn parallel_paths_same_anchor_pair_include_bidirectional_routes_and_minimum_matrix_cost() {
+    let mut bidi = path("way-bidi", "pin-s", "pin-t", 12.0);
+    bidi.bidirectional = true;
+    let atlas = project(
+        "Параллельные и двунаправленный",
+        vec![
+            location("loc-s", vec![anchor("pin-s", 0.5, 0.5)]),
+            location("loc-t", vec![anchor("pin-t", 0.5, 0.5)]),
+        ],
+        vec![
+            path("way-slow", "pin-s", "pin-t", 30.0),
+            bidi,
+            path("way-fast", "pin-s", "pin-t", 7.0),
+        ],
+    );
+    let graph = RouteGraph::from_project(&atlas);
+    assert_eq!(
+        graph.edges.len(),
+        4,
+        "slow + bidirectional (forward/reverse) + fast"
+    );
+    let forward_ids: Vec<PathId> = graph
+        .outgoing_edges(&loc("loc-s"))
+        .into_iter()
+        .map(|edge| edge.path_id.clone())
+        .collect();
+    assert_eq!(
+        forward_ids,
+        vec![way("way-slow"), way("way-bidi"), way("way-fast")]
+    );
+
+    let routes = alternative_routes(&graph, &loc("loc-s"), &loc("loc-t")).expect("routes exist");
+    assert_eq!(routes.len(), 3, "each parallel path is a separate route");
+    let summary: Vec<(Vec<PathId>, f32)> = routes
+        .iter()
+        .map(|route| (route.path_ids(), route.total_hours))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (vec![way("way-fast")], 7.0),
+            (vec![way("way-bidi")], 12.0),
+            (vec![way("way-slow")], 30.0),
+        ]
+    );
+    for route in &routes {
+        assert_eq!(route.from, loc("loc-s"));
+        assert_eq!(route.to, loc("loc-t"));
+        assert_eq!(route.legs.len(), 1);
+        assert_eq!(
+            route.legs[0].hours, route.total_hours,
+            "single-leg route total"
+        );
+    }
+    let shortest = shortest_route(&graph, &loc("loc-s"), &loc("loc-t")).expect("shortest exists");
+    assert_eq!(shortest.path_ids(), vec![way("way-fast")]);
+
+    let backward = alternative_routes(&graph, &loc("loc-t"), &loc("loc-s")).expect("routes exist");
+    assert_eq!(backward.len(), 1);
+    assert_eq!(backward[0].path_ids(), vec![way("way-bidi")]);
+    assert_eq!(backward[0].total_hours, 12.0);
+
+    let matrix = CostMatrix::from_project(&atlas);
+    assert_eq!(
+        matrix.cost(&loc("loc-s"), &loc("loc-t")),
+        Some(7.0),
+        "matrix takes the minimum over parallel paths"
+    );
+    assert_eq!(
+        matrix.cost(&loc("loc-t"), &loc("loc-s")),
+        Some(12.0),
+        "only the bidirectional parallel path provides the reverse edge"
+    );
+    assert_eq!(matrix.cost(&loc("loc-s"), &loc("loc-s")), Some(0.0));
+}
+
+#[test]
+fn parallel_paths_via_different_anchors_between_same_locations_are_distinct_routes() {
+    let atlas = project(
+        "Разные якоря",
+        vec![
+            location(
+                "loc-a",
+                vec![anchor("pin-a1", 0.3, 0.3), anchor("pin-a2", 0.7, 0.7)],
+            ),
+            location(
+                "loc-b",
+                vec![anchor("pin-b1", 0.3, 0.3), anchor("pin-b2", 0.7, 0.7)],
+            ),
+            location(
+                "loc-c",
+                vec![anchor("pin-c1", 0.5, 0.5), anchor("pin-c2", 0.2, 0.8)],
+            ),
+        ],
+        vec![
+            path("way-a1-b1", "pin-a1", "pin-b1", 5.0),
+            path("way-a1-b2", "pin-a1", "pin-b2", 9.0),
+            path("way-a2-b1", "pin-a2", "pin-b1", 4.0),
+            path("way-a-c", "pin-a1", "pin-c1", 2.0),
+            path("way-c-b", "pin-c1", "pin-b1", 4.0),
+        ],
+    );
+    let graph = RouteGraph::from_project(&atlas);
+    assert_eq!(graph.edges.len(), 5);
+    let routes = alternative_routes(&graph, &loc("loc-a"), &loc("loc-b")).expect("routes exist");
+    assert_eq!(routes.len(), 4);
+    let summary: Vec<(Vec<PathId>, f32)> = routes
+        .iter()
+        .map(|route| (route.path_ids(), route.total_hours))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (vec![way("way-a2-b1")], 4.0),
+            (vec![way("way-a1-b1")], 5.0),
+            (vec![way("way-a-c"), way("way-c-b")], 6.0),
+            (vec![way("way-a1-b2")], 9.0),
+        ],
+        "parallel paths through different anchors are neither merged nor deduplicated"
+    );
+    for route in &routes {
+        assert_eq!(route.from, loc("loc-a"));
+        assert_eq!(route.to, loc("loc-b"));
+        assert_eq!(route.legs.len(), route.path_ids().len());
+        for pair in route.legs.windows(2) {
+            assert_eq!(pair[0].to_location, pair[1].from_location);
+        }
+        assert_close(
+            route.legs.iter().map(|leg| leg.hours).sum::<f32>(),
+            route.total_hours,
+            EPS,
+            "total equals the sum of legs",
+        );
+    }
+    let shortest = shortest_route(&graph, &loc("loc-a"), &loc("loc-b")).expect("shortest exists");
+    assert_eq!(shortest.path_ids(), vec![way("way-a2-b1")]);
+
+    let matrix = CostMatrix::from_project(&atlas);
+    assert_eq!(
+        matrix.cost(&loc("loc-a"), &loc("loc-b")),
+        Some(4.0),
+        "minimum across anchor pairs and the two-leg route"
+    );
+    assert_eq!(matrix.cost(&loc("loc-a"), &loc("loc-c")), Some(2.0));
+    assert_eq!(matrix.cost(&loc("loc-c"), &loc("loc-b")), Some(4.0));
+    assert_eq!(matrix.cost(&loc("loc-b"), &loc("loc-a")), None);
+}
+
+#[test]
+fn visible_project_filters_hidden_paths_and_locations_before_routing() {
+    let mut hidden_path = path("way-hidden", "pin-a", "pin-b", 1.0);
+    hidden_path.hidden = true;
+    let mut hidden_location = location("loc-hidden", vec![anchor("pin-hidden", 0.5, 0.5)]);
+    hidden_location.group_id = Some(GroupId::from("grp-hidden"));
+    let atlas = Project {
+        title: "Скрытые до маршрутов".to_owned(),
+        locations: vec![
+            location("loc-a", vec![anchor("pin-a", 0.5, 0.5)]),
+            location("loc-b", vec![anchor("pin-b", 0.5, 0.5)]),
+            hidden_location,
+        ],
+        paths: vec![
+            path("way-visible", "pin-a", "pin-b", 10.0),
+            hidden_path,
+            path("way-to-hidden", "pin-a", "pin-hidden", 0.5),
+        ],
+        notes: Vec::new(),
+        groups: vec![Group {
+            id: GroupId::from("grp-hidden"),
+            name: "Скрытая группа".to_owned(),
+            color: GroupColor::Gold,
+            parent_id: None,
+            hidden: true,
+            locked: false,
+        }],
+    };
+
+    let full_graph = RouteGraph::from_project(&atlas);
+    assert_eq!(
+        full_graph.locations.len(),
+        3,
+        "RouteGraph itself does not filter hidden objects"
+    );
+    assert_eq!(
+        full_graph.edges.len(),
+        3,
+        "callers must pass visible_project(project)"
+    );
+    let full_routes = alternative_routes(&full_graph, &loc("loc-a"), &loc("loc-b"))
+        .expect("full graph has routes");
+    assert_eq!(full_routes[0].path_ids(), vec![way("way-hidden")]);
+    assert_eq!(
+        CostMatrix::from_project(&atlas).cost(&loc("loc-a"), &loc("loc-b")),
+        Some(1.0)
+    );
+
+    let visible = visible_project(&atlas);
+    assert_eq!(
+        visible.locations,
+        vec![atlas.locations[0].clone(), atlas.locations[1].clone()],
+        "hidden location (via group) is removed"
+    );
+    assert_eq!(
+        visible.paths,
+        vec![atlas.paths[0].clone()],
+        "hidden path and path to the hidden location are removed"
+    );
+    assert_eq!(visible.groups, atlas.groups, "groups are preserved as is");
+
+    let graph = RouteGraph::from_project(&visible);
+    assert_eq!(graph.locations, vec![loc("loc-a"), loc("loc-b")]);
+    assert_eq!(graph.edges.len(), 1);
+    let routes = alternative_routes(&graph, &loc("loc-a"), &loc("loc-b")).expect("routes exist");
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].path_ids(), vec![way("way-visible")]);
+    assert_eq!(routes[0].total_hours, 10.0);
+    assert_eq!(
+        shortest_route(&graph, &loc("loc-a"), &loc("loc-b"))
+            .expect("visible route exists")
+            .path_ids(),
+        vec![way("way-visible")]
+    );
+
+    let matrix = CostMatrix::from_project(&visible);
+    assert_eq!(matrix.size(), 2);
+    assert_eq!(matrix.cost(&loc("loc-a"), &loc("loc-b")), Some(10.0));
+    assert_eq!(
+        matrix.cost(&loc("loc-a"), &loc("loc-hidden")),
+        None,
+        "hidden location is absent from the visible matrix"
+    );
+    assert_eq!(matrix.index_of(&loc("loc-hidden")), None);
 }

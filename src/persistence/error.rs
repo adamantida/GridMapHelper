@@ -67,12 +67,8 @@ pub enum LoadError {
     NotPositive { field: String, value: f32 },
     #[error("Ссылка «{field}» указывает на неизвестный идентификатор «{id}»")]
     UnknownReference { field: &'static str, id: String },
-    #[error("Путь «{id}» дублирует уже существующий путь между «{from}» и «{to}»")]
-    DuplicatePath {
-        id: String,
-        from: String,
-        to: String,
-    },
+    #[error("Некорректный родитель группы «{group}»: {reason}")]
+    InvalidGroupParent { group: String, reason: String },
     #[error("Некорректный data URL в «{field}»: {reason}")]
     InvalidDataUrl { field: String, reason: String },
     #[error("Не удалось декодировать изображение в «{field}»: {source}")]

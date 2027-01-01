@@ -22,6 +22,12 @@ pub struct Location {
     pub z_index: i32,
     #[serde(default)]
     pub group_id: Option<GroupId>,
+    /// Объект скрыт (наследуется от группы).
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub hidden: bool,
+    /// Объект заблокирован для изменений (наследуется от группы).
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub locked: bool,
 }
 
 /// Точка привязки на изображении в нормализованных координатах `(u, v)` из `[0, 1]`.

@@ -93,6 +93,8 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                 ],
                 z_index: 3,
                 group_id: Some(GroupId::from("grp-north")),
+                hidden: false,
+                locked: false,
             },
             Location {
                 id: LocationId::from("loc-harbor"),
@@ -111,6 +113,8 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                 }],
                 z_index: 0,
                 group_id: None,
+                hidden: false,
+                locked: false,
             },
         ],
         paths: vec![Path {
@@ -137,6 +141,8 @@ fn full_project() -> (Project, AssetStore, Viewport) {
             ],
             description: "Тайный обход соляных лагун.".to_owned(),
             z_index: 9,
+            hidden: false,
+            locked: false,
         }],
         notes: vec![
             Note {
@@ -155,6 +161,8 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                     u: 0.25,
                     v: -1.5,
                 }),
+                hidden: false,
+                locked: false,
             },
             Note {
                 id: NoteId::from("note-free"),
@@ -168,12 +176,17 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                 z_index: 0,
                 group_id: None,
                 attachment: None,
+                hidden: false,
+                locked: false,
             },
         ],
         groups: vec![Group {
             id: GroupId::from("grp-north"),
             name: "Северный путь".to_owned(),
             color: GroupColor::Rose,
+            parent_id: None,
+            hidden: false,
+            locked: false,
         }],
     };
     let viewport = Viewport {
@@ -199,6 +212,9 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
         "\"attachedTo\"",
         "\"attachU\"",
         "\"attachV\"",
+        "\"hidden\"",
+        "\"locked\"",
+        "\"parentId\"",
     ] {
         assert!(
             !raw.contains(legacy_marker),
@@ -242,6 +258,14 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert_eq!(pass.z_index, 0);
     assert_eq!(pass.group_id, None);
     assert_eq!(pass.anchors.len(), 2);
+    assert!(
+        !pass.hidden,
+        "legacy fixture location must default hidden=false"
+    );
+    assert!(
+        !pass.locked,
+        "legacy fixture location must default locked=false"
+    );
     assert_eq!(pass.anchors[0].id, AnchorId::from("pin-pass-north"));
     assert_eq!(pass.anchors[0].name, "Северные ворота");
     assert_eq!(pass.anchors[0].u, 0.84);
@@ -276,6 +300,14 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert_eq!(harbor.z_index, DEFAULT_BLOCK_Z);
     assert_eq!(harbor.group_id, None);
     assert_eq!(harbor.anchors.len(), 2);
+    assert!(
+        !harbor.hidden,
+        "legacy fixture location must default hidden=false"
+    );
+    assert!(
+        !harbor.locked,
+        "legacy fixture location must default locked=false"
+    );
     assert_eq!(harbor.anchors[1].id, AnchorId::from("pin-harbor-market"));
     let harbor_asset = loaded
         .assets
@@ -301,6 +333,14 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert!(salt.waypoints.is_empty());
     assert_eq!(salt.z_index, DEFAULT_PATH_Z);
     assert_eq!(salt.z_index, 5);
+    assert!(
+        !salt.hidden,
+        "legacy fixture path must default hidden=false"
+    );
+    assert!(
+        !salt.locked,
+        "legacy fixture path must default locked=false"
+    );
 
     let forgotten = &loaded.project.paths[1];
     assert_eq!(forgotten.id, PathId::from("way-forgotten"));
@@ -311,6 +351,14 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert_eq!(forgotten.routing, PathRouting::Over);
     assert_eq!(forgotten.bend, 0.5);
     assert_eq!(forgotten.z_index, DEFAULT_PATH_Z);
+    assert!(
+        !forgotten.hidden,
+        "legacy fixture path must default hidden=false"
+    );
+    assert!(
+        !forgotten.locked,
+        "legacy fixture path must default locked=false"
+    );
 
     let rumor = &loaded.project.notes[0];
     assert_eq!(rumor.id, NoteId::from("note-rumor"));
@@ -319,6 +367,14 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert_eq!(rumor.z_index, 0);
     assert_eq!(rumor.group_id, None);
     assert_eq!(rumor.attachment, None);
+    assert!(
+        !rumor.hidden,
+        "legacy fixture note must default hidden=false"
+    );
+    assert!(
+        !rumor.locked,
+        "legacy fixture note must default locked=false"
+    );
 
     let secret = &loaded.project.notes[1];
     assert_eq!(secret.id, NoteId::from("note-secret"));
@@ -326,6 +382,14 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert_eq!(secret.z_index, 0);
     assert_eq!(secret.group_id, None);
     assert_eq!(secret.attachment, None);
+    assert!(
+        !secret.hidden,
+        "legacy fixture note must default hidden=false"
+    );
+    assert!(
+        !secret.locked,
+        "legacy fixture note must default locked=false"
+    );
 }
 
 #[test]
@@ -360,6 +424,21 @@ fn legacy_fixture_roundtrips_through_write_and_read() {
     assert_eq!(value["project"]["notes"][0]["attachU"], json!(0.0));
     assert_eq!(value["project"]["notes"][0]["attachV"], json!(0.0));
     assert_eq!(value["project"]["groups"], json!([]));
+    for collection in ["nodes", "roads", "notes"] {
+        for entity in value["project"][collection]
+            .as_array()
+            .expect("legacy collection must be an array")
+        {
+            assert!(
+                entity.get("hidden").is_none(),
+                "legacy default hidden must not be written back: {entity}"
+            );
+            assert!(
+                entity.get("locked").is_none(),
+                "legacy default locked must not be written back: {entity}"
+            );
+        }
+    }
 
     let reread = read_project_file(&path).expect("written legacy project must load again");
     assert_eq!(reread.project, loaded.project);
@@ -398,6 +477,33 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
         json!("Северный путь")
     );
     assert_eq!(value["project"]["groups"][0]["color"], json!("rose"));
+    assert!(
+        value["project"]["groups"][0].get("parentId").is_none(),
+        "parentId=None must be omitted from JSON"
+    );
+    assert!(
+        value["project"]["groups"][0].get("hidden").is_none(),
+        "hidden=false must be omitted from group JSON"
+    );
+    assert!(
+        value["project"]["groups"][0].get("locked").is_none(),
+        "locked=false must be omitted from group JSON"
+    );
+    for collection in ["nodes", "roads", "notes"] {
+        for entity in value["project"][collection]
+            .as_array()
+            .expect("full collection must be an array")
+        {
+            assert!(
+                entity.get("hidden").is_none(),
+                "hidden=false must be omitted from JSON: {entity}"
+            );
+            assert!(
+                entity.get("locked").is_none(),
+                "locked=false must be omitted from JSON: {entity}"
+            );
+        }
+    }
 
     let pass_node = &value["project"]["nodes"][0];
     assert_eq!(pass_node["id"], json!("loc-pass"));
@@ -515,6 +621,8 @@ fn write_uses_avif_only_when_ready_and_keeps_original_fallback() {
             anchors: Vec::new(),
             z_index: 0,
             group_id: None,
+            hidden: false,
+            locked: false,
         }],
         paths: Vec::new(),
         notes: Vec::new(),
@@ -825,4 +933,320 @@ fn note_resize_roundtrip_persists_width_height_and_legacy_file_without_fields_us
             note.id.as_str()
         );
     }
+}
+
+#[test]
+fn hidden_locked_and_group_parent_roundtrip_only_when_set() {
+    let (mut project, assets, viewport) = full_project();
+    project.locations[0].hidden = true;
+    project.locations[0].locked = true;
+    // loc-harbor остаётся с дефолтами false/false.
+    project.paths[0].hidden = true;
+    project.paths[0].locked = true;
+    project.notes[0].hidden = true;
+    project.notes[0].locked = true;
+    // note-free остаётся с дефолтами false/false.
+    project.groups.push(Group {
+        id: GroupId::from("grp-child"),
+        name: "Дочерняя группа".to_owned(),
+        color: GroupColor::Sky,
+        parent_id: Some(GroupId::from("grp-north")),
+        hidden: true,
+        locked: true,
+    });
+    project.groups.push(Group {
+        id: GroupId::from("grp-grand"),
+        name: "Внучатая группа".to_owned(),
+        color: GroupColor::Violet,
+        parent_id: Some(GroupId::from("grp-child")),
+        hidden: false,
+        locked: true,
+    });
+
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("new-fields.gridmap");
+    write_project_file(&path, &project, &assets, Some(viewport))
+        .expect("project with new fields must write");
+    let text = fs::read_to_string(&path).expect("written file must be readable");
+    let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
+    let project_json = &value["project"];
+
+    // Установленные значения записаны под camelCase-именами.
+    assert_eq!(project_json["nodes"][0]["hidden"], json!(true));
+    assert_eq!(project_json["nodes"][0]["locked"], json!(true));
+    assert_eq!(project_json["roads"][0]["hidden"], json!(true));
+    assert_eq!(project_json["roads"][0]["locked"], json!(true));
+    assert_eq!(project_json["notes"][0]["hidden"], json!(true));
+    assert_eq!(project_json["notes"][0]["locked"], json!(true));
+    let groups = project_json["groups"]
+        .as_array()
+        .expect("groups must be an array");
+    assert_eq!(groups.len(), 3);
+    assert!(groups[0].get("parentId").is_none());
+    assert!(groups[0].get("hidden").is_none());
+    assert!(groups[0].get("locked").is_none());
+    assert_eq!(groups[1]["parentId"], json!("grp-north"));
+    assert_eq!(groups[1]["hidden"], json!(true));
+    assert_eq!(groups[1]["locked"], json!(true));
+    assert!(
+        groups[1].get("parent_id").is_none(),
+        "Rust field name parent_id must not leak"
+    );
+    assert_eq!(groups[2]["parentId"], json!("grp-child"));
+    assert!(
+        groups[2].get("hidden").is_none(),
+        "hidden=false must be omitted: {}",
+        groups[2]
+    );
+    assert_eq!(groups[2]["locked"], json!(true));
+
+    // Дефолтные сущности не получают новых ключей.
+    assert!(project_json["nodes"][1].get("hidden").is_none());
+    assert!(project_json["nodes"][1].get("locked").is_none());
+    assert!(project_json["notes"][1].get("hidden").is_none());
+    assert!(project_json["notes"][1].get("locked").is_none());
+
+    let loaded = read_project_file(&path).expect("project with new fields must load");
+    assert_eq!(
+        loaded.project, project,
+        "all new fields must survive file roundtrip"
+    );
+    assert!(loaded.project.locations[0].hidden && loaded.project.locations[0].locked);
+    assert!(!loaded.project.locations[1].hidden && !loaded.project.locations[1].locked);
+    assert!(loaded.project.paths[0].hidden && loaded.project.paths[0].locked);
+    assert!(loaded.project.notes[0].hidden && loaded.project.notes[0].locked);
+    assert!(!loaded.project.notes[1].hidden && !loaded.project.notes[1].locked);
+    assert_eq!(loaded.project.groups.len(), 3);
+    assert_eq!(
+        loaded.project.groups[1].parent_id,
+        Some(GroupId::from("grp-north"))
+    );
+    assert!(loaded.project.groups[1].hidden && loaded.project.groups[1].locked);
+    assert_eq!(
+        loaded.project.groups[2].parent_id,
+        Some(GroupId::from("grp-child"))
+    );
+    assert!(!loaded.project.groups[2].hidden && loaded.project.groups[2].locked);
+    assert_eq!(loaded.viewport, Some(viewport));
+}
+
+#[test]
+fn legacy_file_without_new_fields_loads_defaults_and_rewrites_without_new_keys() {
+    let (project, assets, viewport) = full_project();
+    let dir = tempdir().expect("temp dir must be created");
+    let modern_path = dir.path().join("modern.gridmap");
+    write_project_file(&modern_path, &project, &assets, Some(viewport))
+        .expect("modern baseline must write");
+    let modern: Value = serde_json::from_str(
+        &fs::read_to_string(&modern_path).expect("modern file must be readable"),
+    )
+    .expect("modern JSON must parse");
+
+    // Удаляем все новые поля — получаем файл старого формата.
+    let mut legacy_value = modern.clone();
+    for collection in ["nodes", "roads", "notes", "groups"] {
+        for entity in legacy_value["project"][collection]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("{collection} must be an array"))
+        {
+            let object = entity.as_object_mut().expect("entity must be an object");
+            assert!(
+                object.remove("hidden").is_none(),
+                "baseline must not contain hidden yet"
+            );
+            assert!(
+                object.remove("locked").is_none(),
+                "baseline must not contain locked yet"
+            );
+            assert!(
+                object.remove("parentId").is_none(),
+                "baseline must not contain parentId yet"
+            );
+        }
+    }
+    let legacy_path = dir.path().join("legacy-stripped.gridmap");
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_value).expect("legacy JSON must serialize"),
+    )
+    .expect("legacy file must be writable");
+
+    let loaded = read_project_file(&legacy_path).expect("legacy file without new fields must load");
+    assert_eq!(
+        loaded.project, project,
+        "missing new fields must default to false/None"
+    );
+    for location in &loaded.project.locations {
+        assert!(!location.hidden && !location.locked);
+    }
+    for path in &loaded.project.paths {
+        assert!(!path.hidden && !path.locked);
+    }
+    for note in &loaded.project.notes {
+        assert!(!note.hidden && !note.locked);
+    }
+    for group in &loaded.project.groups {
+        assert!(!group.hidden && !group.locked);
+        assert_eq!(group.parent_id, None);
+    }
+
+    // Обратная запись старого файла не вносит новых ключей.
+    let rewritten_path = dir.path().join("legacy-rewritten.gridmap");
+    write_project_file(
+        &rewritten_path,
+        &loaded.project,
+        &loaded.assets,
+        loaded.viewport,
+    )
+    .expect("legacy project must rewrite");
+    let rewritten: Value = serde_json::from_str(
+        &fs::read_to_string(&rewritten_path).expect("rewritten file must be readable"),
+    )
+    .expect("rewritten JSON must parse");
+    for collection in ["nodes", "roads", "notes", "groups"] {
+        for entity in rewritten["project"][collection]
+            .as_array()
+            .expect("collection must be an array")
+        {
+            assert!(
+                entity.get("hidden").is_none(),
+                "default hidden must be omitted: {entity}"
+            );
+            assert!(
+                entity.get("locked").is_none(),
+                "default locked must be omitted: {entity}"
+            );
+            assert!(
+                entity.get("parentId").is_none(),
+                "default parentId must be omitted: {entity}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_and_reversed_paths_roundtrip_through_file() {
+    let (mut project, assets, viewport) = full_project();
+    let mut parallel = project.paths[0].clone();
+    parallel.id = PathId::from("way-parallel");
+    parallel.name = "Параллельный тракт".to_owned();
+    parallel.duration = "1 час".to_owned();
+    parallel.travel_hours = 1.0;
+    project.paths.push(parallel);
+
+    let mut reversed = project.paths[0].clone();
+    reversed.id = PathId::from("way-reversed");
+    reversed.from = project.paths[0].to.clone();
+    reversed.to = project.paths[0].from.clone();
+    reversed.name = "Обратный тракт".to_owned();
+    project.paths.push(reversed);
+
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("parallel.gridmap");
+    write_project_file(&path, &project, &assets, Some(viewport))
+        .expect("parallel and reversed paths must be writable");
+    let loaded = read_project_file(&path).expect("parallel and reversed paths must load");
+    assert_eq!(loaded.project, project);
+    assert_eq!(loaded.project.paths.len(), 3);
+    assert_eq!(loaded.project.paths[0].from, loaded.project.paths[1].from);
+    assert_eq!(loaded.project.paths[0].to, loaded.project.paths[1].to);
+    assert_eq!(loaded.project.paths[2].from, loaded.project.paths[0].to);
+    assert_eq!(loaded.project.paths[2].to, loaded.project.paths[0].from);
+    let parallel = &loaded.project.paths[1];
+    assert_eq!(parallel.id, PathId::from("way-parallel"));
+    assert_eq!(parallel.travel_hours, 1.0);
+}
+
+#[test]
+fn invalid_group_tree_is_rejected_on_write_and_read() {
+    let (project, assets, viewport) = full_project();
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("group-tree.gridmap");
+    write_project_file(&path, &project, &assets, Some(viewport)).expect("baseline must write");
+    let original_bytes = fs::read(&path).expect("baseline must be readable");
+
+    // Самородитель: запись отклоняется, файл не меняется.
+    let mut self_parent = project.clone();
+    self_parent.groups[0].parent_id = Some(self_parent.groups[0].id.clone());
+    let error = write_project_file(&path, &self_parent, &assets, Some(viewport))
+        .expect_err("self-parent group must be rejected on write");
+    assert!(
+        matches!(&error, LoadError::InvalidGroupParent { group, reason } if group == "grp-north" && reason.contains("сам")),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read(&path).expect("file must stay readable"),
+        original_bytes
+    );
+
+    // Цикл: запись отклоняется, файл не меняется.
+    let mut cyclic = project.clone();
+    cyclic.groups.push(Group {
+        id: GroupId::from("grp-child"),
+        name: "Дочерняя".to_owned(),
+        color: GroupColor::Mint,
+        parent_id: Some(GroupId::from("grp-north")),
+        hidden: false,
+        locked: false,
+    });
+    cyclic.groups[0].parent_id = Some(GroupId::from("grp-child"));
+    let error = write_project_file(&path, &cyclic, &assets, Some(viewport))
+        .expect_err("cyclic group tree must be rejected on write");
+    assert!(
+        matches!(&error, LoadError::InvalidGroupParent { reason, .. } if reason.contains("цикл")),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read(&path).expect("file must stay readable"),
+        original_bytes
+    );
+
+    // Несуществующий parentId: запись отклоняется, файл не меняется.
+    let mut missing_parent = project.clone();
+    missing_parent.groups[0].parent_id = Some(GroupId::from("grp-missing"));
+    let error = write_project_file(&path, &missing_parent, &assets, Some(viewport))
+        .expect_err("unknown parent must be rejected on write");
+    assert!(
+        matches!(&error, LoadError::UnknownReference { field, id } if *field == "groups.parentId" && id == "grp-missing"),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read(&path).expect("file must stay readable"),
+        original_bytes
+    );
+
+    // Чтение файла с самородителем/циклом отклоняется с InvalidGroupParent.
+    for (label, broken, reason) in [("self", &self_parent, "сам"), ("cycle", &cyclic, "цикл")]
+    {
+        let dto = ProjectFile::from_domain(broken, &assets, Some(viewport))
+            .expect("DTO construction must succeed before validation");
+        let broken_path = dir.path().join(format!("broken-{label}.gridmap"));
+        fs::write(
+            &broken_path,
+            serde_json::to_string_pretty(&dto).expect("broken DTO must serialize"),
+        )
+        .expect("broken file must be writable");
+        let error = read_project_file(&broken_path)
+            .expect_err("invalid group parent must be rejected on read");
+        assert!(
+            matches!(&error, LoadError::InvalidGroupParent { reason: actual, .. } if actual.contains(reason)),
+            "{label}: {error:?}"
+        );
+    }
+
+    // Чтение файла с несуществующим родителем отклоняется с UnknownReference.
+    let dto = ProjectFile::from_domain(&missing_parent, &assets, Some(viewport))
+        .expect("DTO construction must succeed before validation");
+    let missing_path = dir.path().join("broken-missing-parent.gridmap");
+    fs::write(
+        &missing_path,
+        serde_json::to_string_pretty(&dto).expect("broken DTO must serialize"),
+    )
+    .expect("broken file must be writable");
+    let error = read_project_file(&missing_path)
+        .expect_err("unknown group parent must be rejected on read");
+    assert!(
+        matches!(&error, LoadError::UnknownReference { field, id } if *field == "groups.parentId" && id == "grp-missing"),
+        "{error:?}"
+    );
 }

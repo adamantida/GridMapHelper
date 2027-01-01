@@ -5,18 +5,19 @@
 //! и не трогает `AssetStore` и камеру; подсветка маршрута лишь очищается от удалённых
 //! путей. `Project` — единственное изменяемое доменное состояние.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
 
+use crate::assets::{AssetStatus, AssetStore, ImageAsset, asset_id_from_hash, find_asset_by_hash};
 use crate::geometry::{
     DEFAULT_BEND, anchor_world_pos_by_id, default_waypoints, find_anchor, note_height, note_width,
 };
 use crate::model::*;
 
 use super::state::{
-    BlockRef, DragKind, DragSession, InlineEdit, InlineTarget, Selection, Tool, block_exists,
-    group_members,
+    BlockRef, DragKind, DragSession, InlineEdit, InlineTarget, PathTemplate, Selection, Tool,
+    block_exists, group_members,
 };
 use super::tab::AtlasTab;
 
@@ -45,13 +46,96 @@ pub enum PathError {
     /// Начальная и конечная точки совпадают.
     #[error("начальная и конечная точки совпадают")]
     SameAnchor,
-    /// Путь между этой парой точек уже существует (в любом направлении).
-    #[error("эти точки уже соединены путём")]
-    Duplicate,
     /// Достигнут лимит числа путей в атласе (`MAX_PATHS`).
     #[error("достигнут лимит числа путей в атласе")]
     TooManyPaths,
 }
+
+/// Ошибки буфера обмена и дублирования объектов.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ClipboardError {
+    /// В буфере обмена нет объектов (или выделение нельзя скопировать).
+    #[error("нечего копировать или вставлять")]
+    Empty,
+    /// В целевой вкладке нет якорей, на которые ссылается вставляемый путь.
+    #[error("в целевой вкладке отсутствуют нужные точки привязки")]
+    MissingAnchors,
+    /// Достигнут лимит числа локаций в атласе (`MAX_LOCATIONS`).
+    #[error("достигнут лимит числа локаций в атласе")]
+    TooManyLocations,
+    /// Достигнут лимит числа заметок в атласе (`MAX_NOTES`).
+    #[error("достигнут лимит числа заметок в атласе")]
+    TooManyNotes,
+    /// Достигнут лимит числа путей в атласе (`MAX_PATHS`).
+    #[error("достигнут лимит числа путей в атласе")]
+    TooManyPaths,
+    /// Достигнут лимит числа групп в атласе (`MAX_GROUPS`).
+    #[error("достигнут лимит числа групп в атласе")]
+    TooManyGroups,
+}
+
+/// Природа скопированного выделения: определяет итоговое выделение после вставки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardOrigin {
+    Location,
+    Note,
+    Path,
+    Group,
+    Blocks,
+}
+
+/// Снимок ассета изображения, переносимый в буфере обмена.
+#[derive(Debug, Clone)]
+struct CopiedAsset {
+    source_id: AssetId,
+    asset: ImageAsset,
+}
+
+/// Внутренний буфер обмена приложения для копирования/вставки/дублирования объектов.
+///
+/// Хранит снимки выбранных объектов и их изображений; при вставке все объекты
+/// получают новые идентификаторы, а ссылки (группы, привязки заметок, ассеты)
+/// переназначаются на копии.
+#[derive(Debug, Clone)]
+pub struct ObjectClipboard {
+    locations: Vec<Location>,
+    notes: Vec<Note>,
+    paths: Vec<Path>,
+    groups: Vec<Group>,
+    assets: Vec<CopiedAsset>,
+    root_group: Option<GroupId>,
+    origin: ClipboardOrigin,
+}
+
+impl Default for ObjectClipboard {
+    fn default() -> Self {
+        Self {
+            locations: Vec::new(),
+            notes: Vec::new(),
+            paths: Vec::new(),
+            groups: Vec::new(),
+            assets: Vec::new(),
+            root_group: None,
+            origin: ClipboardOrigin::Blocks,
+        }
+    }
+}
+
+impl ObjectClipboard {
+    /// Буфер пуст.
+    pub fn is_empty(&self) -> bool {
+        self.locations.is_empty()
+            && self.notes.is_empty()
+            && self.paths.is_empty()
+            && self.groups.is_empty()
+    }
+}
+
+/// Суффикс названия/заголовка копии.
+const COPY_SUFFIX: &str = " (копия)";
+
+/// Смещение дубликата относительно оригинала (мировые px).
+const DUPLICATE_OFFSET: (f32, f32) = (24.0, 24.0);
 
 /// Ошибки группировки блоков.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -65,6 +149,9 @@ pub enum GroupError {
     /// Достигнут лимит числа групп в атласе (`MAX_GROUPS`).
     #[error("достигнут лимит числа групп в атласе")]
     TooManyGroups,
+    /// Один из блоков или групп заблокирован для изменений.
+    #[error("объект заблокирован")]
+    Locked,
 }
 
 /// Ссылка на объект, участвующий в сортировке слоёв.
@@ -127,6 +214,17 @@ pub fn apply_z_order(tab: &mut AtlasTab, command: ZOrderCommand) -> bool {
     let order = layer_order(&tab.project);
     let targets = selected_layer_refs(tab);
     if targets.is_empty() {
+        return false;
+    }
+    let locked = targets.iter().any(|layer| match layer {
+        LayerRef::Location(id) => find_location(&tab.project, id)
+            .is_some_and(|location| effective_location_locked(&tab.project, location)),
+        LayerRef::Note(id) => find_note(&tab.project, id)
+            .is_some_and(|note| effective_note_locked(&tab.project, note)),
+        LayerRef::Path(id) => find_path(&tab.project, id)
+            .is_some_and(|path| effective_path_locked(&tab.project, path)),
+    });
+    if locked {
         return false;
     }
     let mut selected = Vec::new();
@@ -243,6 +341,8 @@ pub fn add_location(
         anchors: Vec::new(),
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
+        hidden: false,
+        locked: false,
     };
     let before = tab.project.clone();
     tab.project.locations.push(location);
@@ -266,6 +366,442 @@ pub fn set_project_title(tab: &mut AtlasTab, title: impl Into<String>) -> bool {
     tab.history.record(before, &tab.project)
 }
 
+/// Скрывает или показывает локацию (с историей).
+///
+/// Скрытие снимает эффективно скрытые объекты с выделения и чистит подсветку
+/// маршрута; показ возвращает объект к отрисовке. Доступно и для заблокированной
+/// локации. Возвращает `true`, если проект изменился.
+pub fn set_location_hidden(tab: &mut AtlasTab, location_id: &LocationId, hidden: bool) -> bool {
+    let Some(location) = find_location(&tab.project, location_id) else {
+        return false;
+    };
+    if location.hidden == hidden {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(location) = find_location_mut(&mut tab.project, location_id) {
+        location.hidden = hidden;
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Блокирует или разблокирует локацию (с историей). Разблокировка доступна
+/// всегда; блокировка запрещает мутирующие действия через guards.
+pub fn set_location_locked(tab: &mut AtlasTab, location_id: &LocationId, locked: bool) -> bool {
+    let Some(location) = find_location(&tab.project, location_id) else {
+        return false;
+    };
+    if location.locked == locked {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(location) = find_location_mut(&mut tab.project, location_id) {
+        location.locked = locked;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Скрывает или показывает заметку (с историей); скрытие снимает скрытые
+/// объекты с выделения и чистит подсветку маршрута.
+pub fn set_note_hidden(tab: &mut AtlasTab, note_id: &NoteId, hidden: bool) -> bool {
+    let Some(note) = find_note(&tab.project, note_id) else {
+        return false;
+    };
+    if note.hidden == hidden {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(note) = find_note_mut(&mut tab.project, note_id) {
+        note.hidden = hidden;
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Блокирует или разблокирует заметку (с историей).
+pub fn set_note_locked(tab: &mut AtlasTab, note_id: &NoteId, locked: bool) -> bool {
+    let Some(note) = find_note(&tab.project, note_id) else {
+        return false;
+    };
+    if note.locked == locked {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(note) = find_note_mut(&mut tab.project, note_id) {
+        note.locked = locked;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Скрывает или показывает путь (с историей); скрытие снимает скрытые
+/// объекты с выделения и чистит подсветку маршрута.
+pub fn set_path_hidden(tab: &mut AtlasTab, path_id: &PathId, hidden: bool) -> bool {
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if path.hidden == hidden {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(path) = find_path_mut(&mut tab.project, path_id) {
+        path.hidden = hidden;
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Блокирует или разблокирует путь (с историей).
+pub fn set_path_locked(tab: &mut AtlasTab, path_id: &PathId, locked: bool) -> bool {
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if path.locked == locked {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(path) = find_path_mut(&mut tab.project, path_id) {
+        path.locked = locked;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Скрывает или показывает группу (с историей); скрытие наследуется участниками
+/// и поддеревами, снимает эффективно скрытые объекты с выделения и чистит
+/// подсветку маршрута. Доступно и для заблокированной группы.
+pub fn set_group_hidden(tab: &mut AtlasTab, group_id: &GroupId, hidden: bool) -> bool {
+    let Some(group) = find_group(&tab.project, group_id) else {
+        return false;
+    };
+    if group.hidden == hidden {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(group) = find_group_mut(&mut tab.project, group_id) {
+        group.hidden = hidden;
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Блокирует или разблокирует группу (с историей); блокировка наследуется
+/// участниками и поддеревами.
+pub fn set_group_locked(tab: &mut AtlasTab, group_id: &GroupId, locked: bool) -> bool {
+    let Some(group) = find_group(&tab.project, group_id) else {
+        return false;
+    };
+    if group.locked == locked {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(group) = find_group_mut(&mut tab.project, group_id) {
+        group.locked = locked;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Эффективно скрывает или показывает локацию.
+///
+/// При `hidden = true` выставляется собственный флаг локации (если он уже `true` —
+/// no-op, `false`). При `hidden = false` снимаются собственный флаг и флаги всех
+/// групп-предков, эффективно скрывающих локацию; одна запись истории. Скрытие
+/// снимает скрытые объекты с выделения и чистит подсветку маршрута.
+pub fn set_location_hidden_effective(
+    tab: &mut AtlasTab,
+    location_id: &LocationId,
+    hidden: bool,
+) -> bool {
+    let Some(location) = find_location(&tab.project, location_id) else {
+        return false;
+    };
+    let group_id = location.group_id.clone();
+    if hidden {
+        if location.hidden {
+            return false;
+        }
+    } else if !location.hidden && !group_chain_has_flag(&tab.project, group_id.as_ref(), true) {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(location) = find_location_mut(&mut tab.project, location_id) {
+        location.hidden = hidden;
+    }
+    if !hidden {
+        clear_group_chain_flag(&mut tab.project, group_id.as_ref(), true);
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Эффективно блокирует или разблокирует локацию.
+///
+/// При `locked = true` выставляется собственный флаг (если уже `true` — no-op).
+/// При `locked = false` снимаются собственный флаг и флаги всех групп-предков,
+/// эффективно блокирующих локацию; одна запись истории.
+pub fn set_location_locked_effective(
+    tab: &mut AtlasTab,
+    location_id: &LocationId,
+    locked: bool,
+) -> bool {
+    let Some(location) = find_location(&tab.project, location_id) else {
+        return false;
+    };
+    let group_id = location.group_id.clone();
+    if locked {
+        if location.locked {
+            return false;
+        }
+    } else if !location.locked && !group_chain_has_flag(&tab.project, group_id.as_ref(), false) {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(location) = find_location_mut(&mut tab.project, location_id) {
+        location.locked = locked;
+    }
+    if !locked {
+        clear_group_chain_flag(&mut tab.project, group_id.as_ref(), false);
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Эффективно скрывает или показывает заметку.
+///
+/// При `hidden = true` выставляется собственный флаг заметки (если уже `true` —
+/// no-op). При `hidden = false` снимаются собственный флаг и флаги всех
+/// групп-предков, эффективно скрывающих заметку; одна запись истории. Скрытие
+/// снимает скрытые объекты с выделения и чистит подсветку маршрута.
+pub fn set_note_hidden_effective(tab: &mut AtlasTab, note_id: &NoteId, hidden: bool) -> bool {
+    let Some(note) = find_note(&tab.project, note_id) else {
+        return false;
+    };
+    let group_id = note.group_id.clone();
+    if hidden {
+        if note.hidden {
+            return false;
+        }
+    } else if !note.hidden && !group_chain_has_flag(&tab.project, group_id.as_ref(), true) {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(note) = find_note_mut(&mut tab.project, note_id) {
+        note.hidden = hidden;
+    }
+    if !hidden {
+        clear_group_chain_flag(&mut tab.project, group_id.as_ref(), true);
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Эффективно блокирует или разблокирует заметку.
+///
+/// При `locked = true` выставляется собственный флаг (если уже `true` — no-op).
+/// При `locked = false` снимаются собственный флаг и флаги всех групп-предков,
+/// эффективно блокирующих заметку; одна запись истории.
+pub fn set_note_locked_effective(tab: &mut AtlasTab, note_id: &NoteId, locked: bool) -> bool {
+    let Some(note) = find_note(&tab.project, note_id) else {
+        return false;
+    };
+    let group_id = note.group_id.clone();
+    if locked {
+        if note.locked {
+            return false;
+        }
+    } else if !note.locked && !group_chain_has_flag(&tab.project, group_id.as_ref(), false) {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(note) = find_note_mut(&mut tab.project, note_id) {
+        note.locked = locked;
+    }
+    if !locked {
+        clear_group_chain_flag(&mut tab.project, group_id.as_ref(), false);
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Эффективно скрывает или показывает путь.
+///
+/// При `hidden = true` выставляется собственный флаг пути (если уже `true` —
+/// no-op, `false`). При `hidden = false` снимается только `path.hidden` (локации-концы
+/// не изменяются); если собственный флаг уже `false` — no-op, даже если путь скрыт
+/// концом. Одна запись истории; скрытие чистит выделение и подсветку маршрута.
+pub fn set_path_hidden_effective(tab: &mut AtlasTab, path_id: &PathId, hidden: bool) -> bool {
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if path.hidden == hidden {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(path) = find_path_mut(&mut tab.project, path_id) {
+        path.hidden = hidden;
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Эффективно блокирует или разблокирует путь: выставляет/снимает только
+/// `path.locked`; если флаг уже равен `locked` — no-op (`false`). Одна запись истории.
+pub fn set_path_locked_effective(tab: &mut AtlasTab, path_id: &PathId, locked: bool) -> bool {
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if path.locked == locked {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(path) = find_path_mut(&mut tab.project, path_id) {
+        path.locked = locked;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Эффективно скрывает или показывает группу.
+///
+/// При `hidden = true` выставляется собственный флаг группы (если уже `true` —
+/// no-op). При `hidden = false` снимаются собственный флаг группы и флаги всех
+/// её предков, эффективно скрывающих группу; одна запись истории. Скрытие
+/// снимает скрытые объекты с выделения и чистит подсветку маршрута.
+pub fn set_group_hidden_effective(tab: &mut AtlasTab, group_id: &GroupId, hidden: bool) -> bool {
+    let Some(group) = find_group(&tab.project, group_id) else {
+        return false;
+    };
+    if hidden {
+        if group.hidden {
+            return false;
+        }
+    } else if !group_chain_has_flag(&tab.project, Some(group_id), true) {
+        return false;
+    }
+    let before = tab.project.clone();
+    if hidden {
+        if let Some(group) = find_group_mut(&mut tab.project, group_id) {
+            group.hidden = true;
+        }
+    } else {
+        clear_group_chain_flag(&mut tab.project, Some(group_id), true);
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed && hidden {
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
+}
+
+/// Эффективно блокирует или разблокирует группу.
+///
+/// При `locked = true` выставляется собственный флаг группы (если уже `true` —
+/// no-op). При `locked = false` снимаются собственный флаг группы и флаги всех
+/// её предков, эффективно блокирующих группу; одна запись истории.
+pub fn set_group_locked_effective(tab: &mut AtlasTab, group_id: &GroupId, locked: bool) -> bool {
+    let Some(group) = find_group(&tab.project, group_id) else {
+        return false;
+    };
+    if locked {
+        if group.locked {
+            return false;
+        }
+    } else if !group_chain_has_flag(&tab.project, Some(group_id), false) {
+        return false;
+    }
+    let before = tab.project.clone();
+    if locked {
+        if let Some(group) = find_group_mut(&mut tab.project, group_id) {
+            group.locked = true;
+        }
+    } else {
+        clear_group_chain_flag(&mut tab.project, Some(group_id), false);
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Первая локация-конец пути (`from`, затем `to`), которая эффективно скрыта
+/// (собственный флаг или скрытая группа). Если якорь отсутствует или концы
+/// видимы, возвращает `None`.
+pub fn path_hidden_endpoint(project: &Project, path: &Path) -> Option<LocationId> {
+    for anchor_id in [&path.from, &path.to] {
+        let Some(location) = project.locations.iter().find(|location| {
+            location
+                .anchors
+                .iter()
+                .any(|anchor| &anchor.id == anchor_id)
+        }) else {
+            continue;
+        };
+        if effective_location_hidden(project, location) {
+            return Some(location.id.clone());
+        }
+    }
+    None
+}
+
+/// Есть ли в поддереве группы цели, которые запретят каскадное удаление группы:
+/// эффективно заблокированные локации/заметки поддерева, эффективно заблокированная
+/// прикреплённая заметка у локации поддерева или эффективно заблокированный путь,
+/// использующий якоря локации поддерева (те же условия, что guards удаления).
+pub fn group_has_locked_deletion_targets(project: &Project, group_id: &GroupId) -> bool {
+    if find_group(project, group_id).is_none() {
+        return false;
+    }
+    if group_subtree_is_locked(project, group_id) {
+        return true;
+    }
+    let blocks = group_members(project, group_id);
+    let mut location_ids: HashSet<LocationId> = HashSet::new();
+    let mut anchor_ids: HashSet<AnchorId> = HashSet::new();
+    for block in &blocks {
+        if let BlockRef::Location(id) = block {
+            location_ids.insert(id.clone());
+            if let Some(location) = find_location(project, id) {
+                for anchor in &location.anchors {
+                    anchor_ids.insert(anchor.id.clone());
+                }
+            }
+        }
+    }
+    if project
+        .paths
+        .iter()
+        .any(|path| path_uses_anchor(path, &anchor_ids) && effective_path_locked(project, path))
+    {
+        return true;
+    }
+    project.notes.iter().any(|note| {
+        matches!(&note.attachment, Some(attachment) if location_ids.contains(&attachment.location_id))
+            && effective_note_locked(project, note)
+    })
+}
+
 /// Удаляет локацию каскадно: её точки и все связанные с ними пути; прикреплённые
 /// заметки открепляются и сохраняются на месте. Опустевшие группы удаляются.
 /// Ассеты не удаляются — Undo возвращает карточку с картинкой.
@@ -273,9 +809,23 @@ pub fn delete_location(tab: &mut AtlasTab, location_id: &LocationId) -> bool {
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
     let mut anchor_ids: HashSet<AnchorId> = HashSet::new();
     for anchor in &location.anchors {
         anchor_ids.insert(anchor.id.clone());
+    }
+    if tab.project.paths.iter().any(|path| {
+        path_uses_anchor(path, &anchor_ids) && effective_path_locked(&tab.project, path)
+    }) {
+        return false;
+    }
+    if tab.project.notes.iter().any(|note| {
+        matches!(&note.attachment, Some(attachment) if &attachment.location_id == location_id)
+            && effective_note_locked(&tab.project, note)
+    }) {
+        return false;
     }
     let before = tab.project.clone();
     let Project {
@@ -313,6 +863,9 @@ pub fn set_location_title(
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
     if location.title == title {
         return false;
     }
@@ -333,6 +886,9 @@ pub fn set_location_description(
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
     if location.description == description {
         return false;
     }
@@ -351,6 +907,12 @@ pub fn set_location_position(tab: &mut AtlasTab, location_id: &LocationId, x: f3
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
+    if locked_attached_notes(&tab.project, &HashSet::from([location_id.clone()])) {
+        return false;
+    }
     if location.x == x && location.y == y {
         return false;
     }
@@ -368,7 +930,13 @@ pub fn move_location(tab: &mut AtlasTab, location_id: &LocationId, dx: f32, dy: 
     if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return false;
     }
-    if find_location(&tab.project, location_id).is_none() {
+    let Some(location) = find_location(&tab.project, location_id) else {
+        return false;
+    };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
+    if locked_attached_notes(&tab.project, &HashSet::from([location_id.clone()])) {
         return false;
     }
     let before = tab.project.clone();
@@ -387,6 +955,12 @@ pub fn resize_location(tab: &mut AtlasTab, location_id: &LocationId, width: f32)
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
+    if locked_attached_notes(&tab.project, &HashSet::from([location_id.clone()])) {
+        return false;
+    }
     if location.width == width {
         return false;
     }
@@ -413,6 +987,9 @@ pub fn resize_note(tab: &mut AtlasTab, note_id: &NoteId, width: f32, height: Opt
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
+    if effective_note_locked(&tab.project, note) {
+        return false;
+    }
     if note.width == width && note.height == height {
         return false;
     }
@@ -439,6 +1016,9 @@ pub fn add_anchor(
         return None;
     }
     let location = find_location(&tab.project, location_id)?;
+    if effective_location_locked(&tab.project, location) {
+        return None;
+    }
     if location.anchors.len() >= MAX_ANCHORS_PER_LOCATION {
         return None;
     }
@@ -464,6 +1044,15 @@ pub fn delete_anchor(tab: &mut AtlasTab, anchor_id: &AnchorId) -> bool {
     let Some((location, _)) = find_anchor(&tab.project, anchor_id) else {
         return false;
     };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
+    if tab.project.paths.iter().any(|path| {
+        (&path.from == anchor_id || &path.to == anchor_id)
+            && effective_path_locked(&tab.project, path)
+    }) {
+        return false;
+    }
     let location_id = location.id.clone();
     let was_selected = matches!(&tab.selection, Selection::Anchor(id) if id == anchor_id);
     let before = tab.project.clone();
@@ -485,9 +1074,12 @@ pub fn delete_anchor(tab: &mut AtlasTab, anchor_id: &AnchorId) -> bool {
 /// Переименовывает точку привязки.
 pub fn set_anchor_name(tab: &mut AtlasTab, anchor_id: &AnchorId, name: impl Into<String>) -> bool {
     let name = clamp_text(name, MAX_TITLE_CHARS);
-    let Some((_, anchor)) = find_anchor(&tab.project, anchor_id) else {
+    let Some((location, anchor)) = find_anchor(&tab.project, anchor_id) else {
         return false;
     };
+    if effective_location_locked(&tab.project, location) {
+        return false;
+    }
     if anchor.name == name {
         return false;
     }
@@ -498,14 +1090,30 @@ pub fn set_anchor_name(tab: &mut AtlasTab, anchor_id: &AnchorId, name: impl Into
     tab.history.record(before, &tab.project)
 }
 
-/// Создаёт путь между двумя существующими точками привязки.
+/// Создаёт путь между двумя существующими точками привязки с параметрами шаблона
+/// по умолчанию (`Road`/`Curved`/`Over`/`false`).
 ///
-/// Дубликат между той же парой точек в любом направлении запрещён (`PathError::Duplicate`),
-/// как и путь из точки в неё же. Новый путь получает параметры по умолчанию макета
-/// (`DEFAULT_BEND`, `DEFAULT_TRAVEL_HOURS`, `DEFAULT_PATH_Z`), становится выделенным,
-/// инструмент переключается на `Tool::Select`. При достижении `MAX_PATHS` возвращается
-/// `PathError::TooManyPaths`. При ошибке проект и история не меняются.
+/// Параллельные пути между одной парой точек разрешены, как и путь из точки в неё же
+/// запрещён (`PathError::SameAnchor`). Новый путь получает `DEFAULT_BEND`,
+/// `DEFAULT_TRAVEL_HOURS`, `DEFAULT_PATH_Z`, становится выделенным; инструмент
+/// (`tab.tool`) не меняется, inline-редактирование не открывается. При достижении
+/// `MAX_PATHS` возвращается `PathError::TooManyPaths`. При ошибке проект и история
+/// не меняются.
 pub fn add_path(tab: &mut AtlasTab, from: &AnchorId, to: &AnchorId) -> Result<PathId, PathError> {
+    add_path_with_template(tab, from, to, &PathTemplate::default())
+}
+
+/// Создаёт путь между двумя существующими точками привязки, применяя параметры
+/// шаблона (`kind`, `shape`, `routing`, `bidirectional`).
+///
+/// `tab.tool` не меняется, inline-редактирование не открывается; при ошибке проект
+/// и история не меняются.
+pub fn add_path_with_template(
+    tab: &mut AtlasTab,
+    from: &AnchorId,
+    to: &AnchorId,
+    template: &PathTemplate,
+) -> Result<PathId, PathError> {
     if find_anchor(&tab.project, from).is_none() {
         return Err(PathError::AnchorNotFound(from.clone()));
     }
@@ -514,12 +1122,6 @@ pub fn add_path(tab: &mut AtlasTab, from: &AnchorId, to: &AnchorId) -> Result<Pa
     }
     if from == to {
         return Err(PathError::SameAnchor);
-    }
-    let duplicate = tab.project.paths.iter().any(|path| {
-        (&path.from == from && &path.to == to) || (&path.from == to && &path.to == from)
-    });
-    if duplicate {
-        return Err(PathError::Duplicate);
     }
     if tab.project.paths.len() >= MAX_PATHS {
         return Err(PathError::TooManyPaths);
@@ -532,26 +1134,401 @@ pub fn add_path(tab: &mut AtlasTab, from: &AnchorId, to: &AnchorId) -> Result<Pa
         name: "Новый путь".to_owned(),
         duration: String::new(),
         travel_hours: DEFAULT_TRAVEL_HOURS,
-        kind: PathKind::Road,
-        shape: PathShape::Curved,
-        routing: PathRouting::Over,
-        bidirectional: false,
+        kind: template.kind,
+        shape: template.shape,
+        routing: template.routing,
+        bidirectional: template.bidirectional,
         bend: DEFAULT_BEND,
         waypoints: Vec::new(),
         description: String::new(),
         z_index: DEFAULT_PATH_Z,
+        hidden: false,
+        locked: false,
     };
     let before = tab.project.clone();
     tab.project.paths.push(path);
     tab.history.record(before, &tab.project);
     tab.selection = Selection::Path(id.clone());
-    tab.tool = Tool::Select;
     Ok(id)
+}
+
+/// Копирует выделение во внутренний буфер обмена.
+///
+/// `Selection::Location` копирует локацию с якорями и снимком изображения,
+/// `Selection::Note` — заметку, `Selection::Path` — путь с теми же `from`/`to`,
+/// `Selection::Group` — группу, всё её поддерево и участников, `Selection::Multi` —
+/// выбранные блоки с якорями без групп. `Selection::Anchor` и `Selection::None`
+/// не копируются (`None`).
+pub fn copy_selection(
+    project: &Project,
+    assets: &AssetStore,
+    selection: &Selection,
+) -> Option<ObjectClipboard> {
+    match selection {
+        Selection::None | Selection::Anchor(_) => None,
+        Selection::Location(id) => build_clipboard(
+            project,
+            assets,
+            &[BlockRef::Location(id.clone())],
+            Vec::new(),
+            None,
+            ClipboardOrigin::Location,
+        ),
+        Selection::Note(id) => build_clipboard(
+            project,
+            assets,
+            &[BlockRef::Note(id.clone())],
+            Vec::new(),
+            None,
+            ClipboardOrigin::Note,
+        ),
+        Selection::Path(id) => {
+            let path = find_path(project, id)?.clone();
+            Some(ObjectClipboard {
+                paths: vec![path],
+                origin: ClipboardOrigin::Path,
+                ..ObjectClipboard::default()
+            })
+        }
+        Selection::Group(group_id) => {
+            find_group(project, group_id)?;
+            let descendants = group_descendant_ids(project, group_id);
+            let groups: Vec<Group> = descendants
+                .iter()
+                .filter_map(|id| find_group(project, id).cloned())
+                .collect();
+            let blocks = group_members(project, group_id);
+            build_clipboard(
+                project,
+                assets,
+                &blocks,
+                groups,
+                Some(group_id.clone()),
+                ClipboardOrigin::Group,
+            )
+        }
+        Selection::Multi(set) => {
+            let mut blocks: Vec<BlockRef> = set.iter().cloned().collect();
+            blocks.sort();
+            build_clipboard(
+                project,
+                assets,
+                &blocks,
+                Vec::new(),
+                None,
+                ClipboardOrigin::Blocks,
+            )
+        }
+    }
+}
+
+fn build_clipboard(
+    project: &Project,
+    assets: &AssetStore,
+    blocks: &[BlockRef],
+    groups: Vec<Group>,
+    root_group: Option<GroupId>,
+    origin: ClipboardOrigin,
+) -> Option<ObjectClipboard> {
+    let mut locations = Vec::new();
+    let mut notes = Vec::new();
+    let mut copied_assets: Vec<CopiedAsset> = Vec::new();
+    for block in blocks {
+        match block {
+            BlockRef::Location(id) => {
+                let Some(location) = find_location(project, id) else {
+                    continue;
+                };
+                if let Some(asset) = assets.get(&location.image)
+                    && !copied_assets
+                        .iter()
+                        .any(|item| item.source_id == location.image)
+                {
+                    copied_assets.push(CopiedAsset {
+                        source_id: location.image.clone(),
+                        asset: asset.clone(),
+                    });
+                }
+                locations.push(location.clone());
+            }
+            BlockRef::Note(id) => {
+                if let Some(note) = find_note(project, id) {
+                    notes.push(note.clone());
+                }
+            }
+        }
+    }
+    if locations.is_empty() && notes.is_empty() && groups.is_empty() {
+        return None;
+    }
+    Some(ObjectClipboard {
+        locations,
+        notes,
+        groups,
+        assets: copied_assets,
+        root_group,
+        origin,
+        ..ObjectClipboard::default()
+    })
+}
+
+/// Вставляет объекты из буфера обмена в вкладку со смещением `(dx, dy)` мировых px.
+///
+/// Все объекты получают новые идентификаторы; к названию/заголовку добавляется
+/// « (копия)» в пределах лимитов длины. Изображения локаций переносятся в
+/// `tab.assets` копиями `ImageAsset` по content hash. Привязка заметки
+/// переназначается на скопированную локацию или снимается, если локации в
+/// буфере нет. Для пути проверяются якоря целевой вкладки (`MissingAnchors`).
+/// Лимиты проверяются до любых изменений (атомарно); при успехе пишется одна
+/// запись истории, а выделение переключается на вставленные объекты.
+pub fn paste_clipboard(
+    tab: &mut AtlasTab,
+    clipboard: &ObjectClipboard,
+    offset: (f32, f32),
+) -> Result<Selection, ClipboardError> {
+    if clipboard.is_empty() {
+        return Err(ClipboardError::Empty);
+    }
+    if tab.project.locations.len() + clipboard.locations.len() > MAX_LOCATIONS {
+        return Err(ClipboardError::TooManyLocations);
+    }
+    if tab.project.notes.len() + clipboard.notes.len() > MAX_NOTES {
+        return Err(ClipboardError::TooManyNotes);
+    }
+    if tab.project.paths.len() + clipboard.paths.len() > MAX_PATHS {
+        return Err(ClipboardError::TooManyPaths);
+    }
+    if tab.project.groups.len() + clipboard.groups.len() > MAX_GROUPS {
+        return Err(ClipboardError::TooManyGroups);
+    }
+    for path in &clipboard.paths {
+        if find_anchor(&tab.project, &path.from).is_none()
+            || find_anchor(&tab.project, &path.to).is_none()
+        {
+            return Err(ClipboardError::MissingAnchors);
+        }
+    }
+    let dx = if offset.0.is_finite() { offset.0 } else { 0.0 };
+    let dy = if offset.1.is_finite() { offset.1 } else { 0.0 };
+
+    let mut location_map: HashMap<LocationId, LocationId> = HashMap::new();
+    for location in &clipboard.locations {
+        location_map.insert(location.id.clone(), LocationId(new_id("loc")));
+    }
+    let mut group_map: HashMap<GroupId, GroupId> = HashMap::new();
+    for group in &clipboard.groups {
+        group_map.insert(group.id.clone(), GroupId(new_id("grp")));
+    }
+
+    let mut asset_map: HashMap<AssetId, AssetId> = HashMap::new();
+    let mut new_assets: Vec<(AssetId, ImageAsset)> = Vec::new();
+    let mut pending_hashes: HashMap<String, AssetId> = HashMap::new();
+    for copied in &clipboard.assets {
+        if let Some(existing) = find_asset_by_hash(&tab.assets, &copied.asset.content_hash) {
+            asset_map.insert(copied.source_id.clone(), existing);
+            continue;
+        }
+        if let Some(existing) = pending_hashes.get(&copied.asset.content_hash) {
+            asset_map.insert(copied.source_id.clone(), existing.clone());
+            continue;
+        }
+        let mut asset = copied.asset.clone();
+        match asset.status {
+            AssetStatus::Encoding => {
+                asset.status = AssetStatus::Pending;
+                asset.avif_data_url = None;
+            }
+            AssetStatus::Ready if asset.avif_data_url.is_none() => {
+                asset.status = AssetStatus::Pending;
+            }
+            _ => {}
+        }
+        let mut id = asset.id.clone();
+        let occupied = |candidate: &AssetId| {
+            tab.assets
+                .get(candidate)
+                .is_some_and(|existing| existing.content_hash != asset.content_hash)
+                || new_assets.iter().any(|(existing_id, other)| {
+                    existing_id == candidate && other.content_hash != asset.content_hash
+                })
+        };
+        if occupied(&id) {
+            id = asset_id_from_hash(&asset.content_hash);
+        }
+        if occupied(&id) {
+            id = AssetId(new_id("asset"));
+        }
+        asset.id = id.clone();
+        pending_hashes.insert(asset.content_hash.clone(), id.clone());
+        new_assets.push((id.clone(), asset));
+        asset_map.insert(copied.source_id.clone(), id);
+    }
+
+    let new_locations: Vec<Location> = clipboard
+        .locations
+        .iter()
+        .map(|location| {
+            let id = location_map
+                .get(&location.id)
+                .cloned()
+                .unwrap_or_else(|| LocationId(new_id("loc")));
+            let anchors = location
+                .anchors
+                .iter()
+                .map(|anchor| Anchor {
+                    id: AnchorId(new_id("pin")),
+                    name: anchor.name.clone(),
+                    u: anchor.u,
+                    v: anchor.v,
+                })
+                .collect();
+            let image = asset_map
+                .get(&location.image)
+                .cloned()
+                .unwrap_or_else(|| location.image.clone());
+            let group_id = location
+                .group_id
+                .as_ref()
+                .and_then(|group_id| group_map.get(group_id).cloned());
+            Location {
+                id,
+                title: copied_title(&location.title, MAX_TITLE_CHARS),
+                description: location.description.clone(),
+                image,
+                x: finite_or_zero(location.x + dx),
+                y: finite_or_zero(location.y + dy),
+                width: location.width,
+                aspect: location.aspect,
+                anchors,
+                z_index: location.z_index,
+                group_id,
+                hidden: location.hidden,
+                locked: location.locked,
+            }
+        })
+        .collect();
+
+    let new_notes: Vec<Note> = clipboard
+        .notes
+        .iter()
+        .map(|note| {
+            let attachment = note.attachment.as_ref().and_then(|attachment| {
+                location_map
+                    .get(&attachment.location_id)
+                    .map(|new_location| NoteAttachment {
+                        location_id: new_location.clone(),
+                        u: attachment.u,
+                        v: attachment.v,
+                    })
+            });
+            let group_id = note
+                .group_id
+                .as_ref()
+                .and_then(|group_id| group_map.get(group_id).cloned());
+            Note {
+                id: NoteId(new_id("note")),
+                x: finite_or_zero(note.x + dx),
+                y: finite_or_zero(note.y + dy),
+                width: note.width,
+                height: note.height,
+                tone: note.tone,
+                title: copied_title(&note.title, MAX_TITLE_CHARS),
+                text: note.text.clone(),
+                z_index: note.z_index,
+                group_id,
+                attachment,
+                hidden: note.hidden,
+                locked: note.locked,
+            }
+        })
+        .collect();
+
+    let new_paths: Vec<Path> = clipboard
+        .paths
+        .iter()
+        .map(|path| {
+            let mut copy = path.clone();
+            copy.id = PathId(new_id("way"));
+            copy.name = copied_title(&path.name, MAX_TITLE_CHARS);
+            copy
+        })
+        .collect();
+
+    let new_groups: Vec<Group> = clipboard
+        .groups
+        .iter()
+        .map(|group| {
+            let mut copy = group.clone();
+            copy.id = group_map
+                .get(&group.id)
+                .cloned()
+                .unwrap_or_else(|| GroupId(new_id("grp")));
+            copy.name = copied_title(&group.name, MAX_GROUP_NAME_CHARS);
+            copy.parent_id = group
+                .parent_id
+                .as_ref()
+                .and_then(|parent_id| group_map.get(parent_id).cloned());
+            copy
+        })
+        .collect();
+
+    let selection = match clipboard.origin {
+        ClipboardOrigin::Path => new_paths
+            .first()
+            .map(|path| Selection::Path(path.id.clone()))
+            .unwrap_or(Selection::None),
+        ClipboardOrigin::Group => clipboard
+            .root_group
+            .as_ref()
+            .and_then(|root| group_map.get(root))
+            .map(|group_id| Selection::Group(group_id.clone()))
+            .unwrap_or(Selection::None),
+        ClipboardOrigin::Location | ClipboardOrigin::Note | ClipboardOrigin::Blocks => {
+            let blocks = new_locations
+                .iter()
+                .map(|location| BlockRef::Location(location.id.clone()))
+                .chain(new_notes.iter().map(|note| BlockRef::Note(note.id.clone())));
+            Selection::from_blocks(blocks)
+        }
+    };
+
+    let before = tab.project.clone();
+    for (id, asset) in new_assets {
+        tab.assets.insert(id, asset);
+    }
+    tab.project.locations.extend(new_locations);
+    tab.project.notes.extend(new_notes);
+    tab.project.paths.extend(new_paths);
+    tab.project.groups.extend(new_groups);
+    tab.history.record(before, &tab.project);
+    tab.selection = selection.clone();
+    Ok(selection)
+}
+
+/// Дублирует выделение: копирует его и вставляет в ту же вкладку со смещением
+/// `+24, +24` мировых px (одна запись истории).
+pub fn duplicate_selection(
+    tab: &mut AtlasTab,
+    selection: &Selection,
+) -> Result<Selection, ClipboardError> {
+    let clipboard =
+        copy_selection(&tab.project, &tab.assets, selection).ok_or(ClipboardError::Empty)?;
+    paste_clipboard(tab, &clipboard, DUPLICATE_OFFSET)
+}
+
+fn copied_title(text: &str, max_chars: usize) -> String {
+    let keep = max_chars.saturating_sub(COPY_SUFFIX.chars().count());
+    let mut result: String = text.chars().take(keep).collect();
+    result.push_str(COPY_SUFFIX);
+    result
 }
 
 /// Удаляет путь; если он был выделен, выделение снимается.
 pub fn delete_path(tab: &mut AtlasTab, path_id: &PathId) -> bool {
-    if find_path(&tab.project, path_id).is_none() {
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if effective_path_locked(&tab.project, path) {
         return false;
     }
     let before = tab.project.clone();
@@ -565,7 +1542,10 @@ pub fn delete_path(tab: &mut AtlasTab, path_id: &PathId) -> bool {
 /// Разворачивает направление пути: меняет `from`/`to` местами, меняет знак `bend`
 /// и зеркалит `waypoints` так, чтобы нарисованная кривая осталась на прежнем месте.
 pub fn swap_path_direction(tab: &mut AtlasTab, path_id: &PathId) -> bool {
-    if find_path(&tab.project, path_id).is_none() {
+    let Some(path) = find_path(&tab.project, path_id) else {
+        return false;
+    };
+    if effective_path_locked(&tab.project, path) {
         return false;
     }
     let before = tab.project.clone();
@@ -590,6 +1570,9 @@ pub fn set_path_name(tab: &mut AtlasTab, path_id: &PathId, name: impl Into<Strin
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.name == name {
         return false;
     }
@@ -617,6 +1600,9 @@ pub fn set_path_duration(
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.duration == duration && path.travel_hours == hours {
         return false;
     }
@@ -638,6 +1624,9 @@ pub fn set_path_description(
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.description == description {
         return false;
     }
@@ -653,6 +1642,9 @@ pub fn set_path_kind(tab: &mut AtlasTab, path_id: &PathId, kind: PathKind) -> bo
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.kind == kind {
         return false;
     }
@@ -671,6 +1663,9 @@ pub fn set_path_bend(tab: &mut AtlasTab, path_id: &PathId, bend: f32) -> bool {
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.bend == bend {
         return false;
     }
@@ -694,6 +1689,9 @@ pub fn set_path_travel_hours(tab: &mut AtlasTab, path_id: &PathId, hours: f32) -
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.travel_hours == hours && path.duration == duration {
         return false;
     }
@@ -721,6 +1719,9 @@ pub fn set_path_time(tab: &mut AtlasTab, path_id: &PathId, value: f32, unit: Tim
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.travel_hours == hours && path.duration == duration {
         return false;
     }
@@ -740,6 +1741,9 @@ pub fn set_path_bidirectional(tab: &mut AtlasTab, path_id: &PathId, bidirectiona
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.bidirectional == bidirectional {
         return false;
     }
@@ -759,6 +1763,9 @@ pub fn set_path_shape(tab: &mut AtlasTab, path_id: &PathId, shape: PathShape) ->
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.shape == shape {
         return false;
     }
@@ -780,6 +1787,9 @@ pub fn set_path_routing(tab: &mut AtlasTab, path_id: &PathId, routing: PathRouti
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.routing == routing {
         return false;
     }
@@ -799,6 +1809,9 @@ pub fn add_waypoint(tab: &mut AtlasTab, path_id: &PathId) -> bool {
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.waypoints.len() >= MAX_WAYPOINTS {
         return false;
     }
@@ -829,6 +1842,9 @@ pub fn remove_last_waypoint(tab: &mut AtlasTab, path_id: &PathId) -> bool {
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     if path.waypoints.is_empty() {
         return false;
     }
@@ -848,6 +1864,9 @@ pub fn reset_waypoints(tab: &mut AtlasTab, path_id: &PathId) -> bool {
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     let waypoints = default_waypoints_for(&tab.project, path);
     if path.waypoints == waypoints {
         return false;
@@ -876,6 +1895,9 @@ pub fn set_waypoint(
     let Some(path) = find_path(&tab.project, path_id) else {
         return false;
     };
+    if effective_path_locked(&tab.project, path) {
+        return false;
+    }
     let Some(current) = path.waypoints.get(index) else {
         return false;
     };
@@ -914,6 +1936,8 @@ pub fn add_note(tab: &mut AtlasTab, x: f32, y: f32) -> Option<NoteId> {
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
         attachment: None,
+        hidden: false,
+        locked: false,
     };
     let before = tab.project.clone();
     tab.project.notes.push(note);
@@ -925,7 +1949,10 @@ pub fn add_note(tab: &mut AtlasTab, x: f32, y: f32) -> Option<NoteId> {
 
 /// Удаляет заметку; опустевшая группа удаляется.
 pub fn delete_note(tab: &mut AtlasTab, note_id: &NoteId) -> bool {
-    if find_note(&tab.project, note_id).is_none() {
+    let Some(note) = find_note(&tab.project, note_id) else {
+        return false;
+    };
+    if effective_note_locked(&tab.project, note) {
         return false;
     }
     let before = tab.project.clone();
@@ -948,6 +1975,9 @@ pub fn set_note_title(tab: &mut AtlasTab, note_id: &NoteId, title: impl Into<Str
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
+    if effective_note_locked(&tab.project, note) {
+        return false;
+    }
     if note.title == title {
         return false;
     }
@@ -964,6 +1994,9 @@ pub fn set_note_text(tab: &mut AtlasTab, note_id: &NoteId, text: impl Into<Strin
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
+    if effective_note_locked(&tab.project, note) {
+        return false;
+    }
     if note.text == text {
         return false;
     }
@@ -979,6 +2012,9 @@ pub fn set_note_tone(tab: &mut AtlasTab, note_id: &NoteId, tone: NoteTone) -> bo
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
+    if effective_note_locked(&tab.project, note) {
+        return false;
+    }
     if note.tone == tone {
         return false;
     }
@@ -995,7 +2031,10 @@ pub fn move_note(tab: &mut AtlasTab, note_id: &NoteId, dx: f32, dy: f32) -> bool
     if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return false;
     }
-    if find_note(&tab.project, note_id).is_none() {
+    let Some(note) = find_note(&tab.project, note_id) else {
+        return false;
+    };
+    if effective_note_locked(&tab.project, note) {
         return false;
     }
     let before = tab.project.clone();
@@ -1015,6 +2054,9 @@ pub fn attach_note(tab: &mut AtlasTab, note_id: &NoteId, location_id: &LocationI
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
+    if effective_note_locked(&tab.project, note) {
+        return false;
+    }
     let Some(location) = find_location(&tab.project, location_id) else {
         return false;
     };
@@ -1055,6 +2097,9 @@ pub fn detach_note(tab: &mut AtlasTab, note_id: &NoteId) -> bool {
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
+    if effective_note_locked(&tab.project, note) {
+        return false;
+    }
     if note.attachment.is_none() {
         return false;
     }
@@ -1086,6 +2131,9 @@ pub fn group_blocks(tab: &mut AtlasTab, blocks: &[BlockRef]) -> Result<GroupId, 
         if !block_exists(&tab.project, block) {
             return Err(GroupError::BlockNotFound(block.clone()));
         }
+        if block_is_locked(&tab.project, block) {
+            return Err(GroupError::Locked);
+        }
     }
     if tab.project.groups.len() >= MAX_GROUPS {
         return Err(GroupError::TooManyGroups);
@@ -1114,6 +2162,9 @@ pub fn group_blocks(tab: &mut AtlasTab, blocks: &[BlockRef]) -> Result<GroupId, 
         id: group_id.clone(),
         name,
         color,
+        parent_id: None,
+        hidden: false,
+        locked: false,
     });
     remove_empty_groups(groups, locations, notes);
     tab.history.record(before, &tab.project);
@@ -1121,27 +2172,149 @@ pub fn group_blocks(tab: &mut AtlasTab, blocks: &[BlockRef]) -> Result<GroupId, 
     Ok(group_id)
 }
 
-/// Разгруппировывает группу: снимает `group_id` с участников и удаляет группу.
-/// Выделение группы сбрасывается.
+/// Разгруппировывает группу: дочерние группы и участники поднимаются к родителю
+/// удаляемой группы (или становятся корневыми), сама группа удаляется.
+/// Выделение нормализуется, скрытые объекты снимаются с выбора. Заблокированная
+/// группа (или её заблокированное поддерево/участники) не изменяется (`false`).
 pub fn ungroup(tab: &mut AtlasTab, group_id: &GroupId) -> bool {
-    if find_group(&tab.project, group_id).is_none() {
+    let Some(group) = find_group(&tab.project, group_id) else {
+        return false;
+    };
+    if group_subtree_is_locked(&tab.project, group_id) {
         return false;
     }
+    let parent = group.parent_id.clone();
     let before = tab.project.clone();
     tab.project.groups.retain(|group| &group.id != group_id);
+    for child in &mut tab.project.groups {
+        if child.parent_id.as_ref() == Some(group_id) {
+            child.parent_id = parent.clone();
+        }
+    }
     for location in &mut tab.project.locations {
         if location.group_id.as_ref() == Some(group_id) {
-            location.group_id = None;
+            location.group_id = parent.clone();
         }
     }
     for note in &mut tab.project.notes {
         if note.group_id.as_ref() == Some(group_id) {
-            note.group_id = None;
+            note.group_id = parent.clone();
         }
     }
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
+    drop_hidden_from_selection(tab);
+    tab.prune_route_highlight();
     true
+}
+
+/// Удаляет группу каскадно по поддереву: саму группу, все дочерние группы и всех
+/// участников (локации с якорями/путями и заметки). Одна запись истории; прикреплённые
+/// извне заметки открепляются. Заблокированное поддерево, участники, их пути или
+/// прикреплённые заметки защищены (`false` без изменений).
+pub fn delete_group(tab: &mut AtlasTab, group_id: &GroupId) -> bool {
+    if find_group(&tab.project, group_id).is_none() {
+        return false;
+    }
+    if group_has_locked_deletion_targets(&tab.project, group_id) {
+        return false;
+    }
+    let removed: HashSet<GroupId> = group_descendant_ids(&tab.project, group_id)
+        .into_iter()
+        .collect();
+    let blocks = group_members(&tab.project, group_id);
+    let mut location_ids: HashSet<LocationId> = HashSet::new();
+    let mut anchor_ids: HashSet<AnchorId> = HashSet::new();
+    let mut note_ids: HashSet<NoteId> = HashSet::new();
+    for block in &blocks {
+        match block {
+            BlockRef::Location(id) => {
+                if let Some(location) = find_location(&tab.project, id) {
+                    for anchor in &location.anchors {
+                        anchor_ids.insert(anchor.id.clone());
+                    }
+                }
+                location_ids.insert(id.clone());
+            }
+            BlockRef::Note(id) => {
+                note_ids.insert(id.clone());
+            }
+        }
+    }
+    let before = tab.project.clone();
+    let Project {
+        locations,
+        paths,
+        notes,
+        groups,
+        ..
+    } = &mut tab.project;
+    locations.retain(|location| !location_ids.contains(&location.id));
+    paths.retain(|path| !path_uses_anchor(path, &anchor_ids));
+    notes.retain(|note| !note_ids.contains(&note.id));
+    for note in notes.iter_mut() {
+        let attached_here = matches!(
+            &note.attachment,
+            Some(attachment) if location_ids.contains(&attachment.location_id)
+        );
+        if attached_here {
+            note.attachment = None;
+        }
+    }
+    groups.retain(|group| !removed.contains(&group.id));
+    remove_empty_groups(groups, locations, notes);
+    tab.history.record(before, &tab.project);
+    tab.normalize_selection();
+    drop_hidden_from_selection(tab);
+    tab.prune_route_highlight();
+    true
+}
+
+/// Задаёт родителя группы (`None` — корень дерева). Отклоняет самого себя,
+/// несуществующего родителя, циклы и заблокированную группу; no-op возвращает
+/// `false`. При изменении пишется одна запись истории.
+pub fn set_group_parent(tab: &mut AtlasTab, group_id: &GroupId, parent: Option<&GroupId>) -> bool {
+    let Some(group) = find_group(&tab.project, group_id) else {
+        return false;
+    };
+    if let Some(parent_id) = parent {
+        if parent_id == group_id || find_group(&tab.project, parent_id).is_none() {
+            return false;
+        }
+        if group_descendant_ids(&tab.project, group_id)
+            .iter()
+            .any(|id| id == parent_id)
+        {
+            return false;
+        }
+    }
+    if effective_group_locked(&tab.project, group_id) {
+        return false;
+    }
+    if group.parent_id.as_ref() == parent {
+        return false;
+    }
+    let new_parent = parent.cloned();
+    let before = tab.project.clone();
+    if let Some(group) = find_group_mut(&mut tab.project, group_id) {
+        group.parent_id = new_parent;
+    }
+    {
+        let Project {
+            locations,
+            notes,
+            groups,
+            ..
+        } = &mut tab.project;
+        remove_empty_groups(groups, locations, notes);
+    }
+    let changed = tab.history.record(before, &tab.project);
+    if changed {
+        tab.normalize_selection();
+        drop_hidden_from_selection(tab);
+        tab.prune_route_highlight();
+    }
+    changed
 }
 
 /// Переименовывает группу: имя обрезается по краям и ограничивается
@@ -1155,6 +2328,9 @@ pub fn rename_group(tab: &mut AtlasTab, group_id: &GroupId, name: impl Into<Stri
     let Some(group) = find_group(&tab.project, group_id) else {
         return false;
     };
+    if effective_group_locked(&tab.project, group_id) {
+        return false;
+    }
     if group.name == name {
         return false;
     }
@@ -1170,6 +2346,9 @@ pub fn set_group_color(tab: &mut AtlasTab, group_id: &GroupId, color: GroupColor
     let Some(group) = find_group(&tab.project, group_id) else {
         return false;
     };
+    if effective_group_locked(&tab.project, group_id) {
+        return false;
+    }
     if group.color == color {
         return false;
     }
@@ -1183,6 +2362,9 @@ pub fn set_group_color(tab: &mut AtlasTab, group_id: &GroupId, color: GroupColor
 /// Исключает блок из группы; опустевшая группа удаляется.
 pub fn remove_from_group(tab: &mut AtlasTab, group_id: &GroupId, block: &BlockRef) -> bool {
     if find_group(&tab.project, group_id).is_none() {
+        return false;
+    }
+    if effective_group_locked(&tab.project, group_id) || block_is_locked(&tab.project, block) {
         return false;
     }
     let before = tab.project.clone();
@@ -1234,6 +2416,19 @@ pub fn move_selection(tab: &mut AtlasTab, dx: f32, dy: f32) -> bool {
     if blocks.is_empty() {
         return false;
     }
+    if blocks
+        .iter()
+        .any(|block| block_is_locked(&tab.project, block))
+    {
+        return false;
+    }
+    let location_ids: HashSet<LocationId> = blocks
+        .iter()
+        .filter_map(|block| block.location_id().cloned())
+        .collect();
+    if locked_attached_notes(&tab.project, &location_ids) {
+        return false;
+    }
     let before = tab.project.clone();
     if !apply_move_blocks(&mut tab.project, &blocks, dx, dy) {
         return false;
@@ -1241,7 +2436,9 @@ pub fn move_selection(tab: &mut AtlasTab, dx: f32, dy: f32) -> bool {
     tab.history.record(before, &tab.project)
 }
 
-/// Перемещает все блоки группы на `(dx, dy)` как единое целое (одна операция истории).
+/// Перемещает все блоки группы и её поддерева на `(dx, dy)` как единое целое
+/// (одна операция истории). Заблокированная группа или любой заблокированный
+/// участник поддерева отклоняют перемещение без изменений.
 pub fn move_group(tab: &mut AtlasTab, group_id: &GroupId, dx: f32, dy: f32) -> bool {
     if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return false;
@@ -1249,8 +2446,24 @@ pub fn move_group(tab: &mut AtlasTab, group_id: &GroupId, dx: f32, dy: f32) -> b
     if find_group(&tab.project, group_id).is_none() {
         return false;
     }
+    if effective_group_locked(&tab.project, group_id) {
+        return false;
+    }
     let blocks = group_members(&tab.project, group_id);
     if blocks.is_empty() {
+        return false;
+    }
+    if blocks
+        .iter()
+        .any(|block| block_is_locked(&tab.project, block))
+    {
+        return false;
+    }
+    let location_ids: HashSet<LocationId> = blocks
+        .iter()
+        .filter_map(|block| block.location_id().cloned())
+        .collect();
+    if locked_attached_notes(&tab.project, &location_ids) {
         return false;
     }
     let before = tab.project.clone();
@@ -1274,10 +2487,14 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
     if tab.drag.is_some() || tab.inline_edit.is_some() || tab.history.in_transaction() {
         return false;
     }
+    if !drag_targets_mutable(&tab.project, &tab.selection, &kind) {
+        return false;
+    }
     let valid = match &kind {
-        DragKind::Move => !tab.selection.blocks(&tab.project).is_empty(),
-        DragKind::Resize(location_id) => find_location(&tab.project, location_id).is_some(),
-        DragKind::ResizeNote(note_id) => find_note(&tab.project, note_id).is_some(),
+        DragKind::Move | DragKind::Resize(_) | DragKind::ResizeNote(_) => true,
+        DragKind::Anchor { location_id, .. } => {
+            find_location(&tab.project, location_id).is_some_and(is_valid_location_geometry)
+        }
         DragKind::Waypoint { path_id, index } => {
             let Some(path) = find_path(&tab.project, path_id) else {
                 return false;
@@ -1302,6 +2519,21 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
             .unwrap_or(0.0),
         _ => 0.0,
     };
+    let (start_u, start_v) = match &kind {
+        DragKind::Anchor {
+            anchor_id,
+            location_id,
+        } => find_location(&tab.project, location_id)
+            .and_then(|location| {
+                location
+                    .anchors
+                    .iter()
+                    .find(|anchor| &anchor.id == anchor_id)
+            })
+            .map(|anchor| (anchor.u, anchor.v))
+            .unwrap_or((0.0, 0.0)),
+        _ => (0.0, 0.0),
+    };
     tab.history.begin_transaction(&tab.project);
     tab.drag = Some(DragSession {
         kind,
@@ -1309,6 +2541,8 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
         dy: 0.0,
         moved: false,
         start_height,
+        start_u,
+        start_v,
     });
     true
 }
@@ -1367,6 +2601,13 @@ pub fn update_drag_with_note_metrics(
     let Some(kind) = tab.drag.as_ref().map(|session| session.kind.clone()) else {
         return false;
     };
+    if !drag_targets_mutable(&tab.project, &tab.selection, &kind) {
+        return false;
+    }
+    let (start_u, start_v) = tab
+        .drag
+        .as_ref()
+        .map_or((0.0, 0.0), |session| (session.start_u, session.start_v));
     let Some(mut project) = tab.history.transaction_snapshot().cloned() else {
         return false;
     };
@@ -1374,6 +2615,43 @@ pub fn update_drag_with_note_metrics(
         DragKind::Move => {
             let blocks = tab.selection.blocks(&project);
             apply_move_blocks(&mut project, &blocks, dx, dy)
+        }
+        DragKind::Anchor {
+            anchor_id,
+            location_id,
+        } => {
+            let Some(location) = find_location(&project, location_id) else {
+                return false;
+            };
+            if !is_valid_location_geometry(location) {
+                return false;
+            }
+            let width = location.width;
+            let height = location.width / location.aspect;
+            let u = (start_u + dx / width).clamp(0.0, 1.0);
+            let v = (start_v + dy / height).clamp(0.0, 1.0);
+            let Some((current_u, current_v)) = location
+                .anchors
+                .iter()
+                .find(|anchor| &anchor.id == anchor_id)
+                .map(|anchor| (anchor.u, anchor.v))
+            else {
+                return false;
+            };
+            if current_u == u && current_v == v {
+                false
+            } else {
+                if let Some(location) = find_location_mut(&mut project, location_id)
+                    && let Some(anchor) = location
+                        .anchors
+                        .iter_mut()
+                        .find(|anchor| &anchor.id == anchor_id)
+                {
+                    anchor.u = u;
+                    anchor.v = v;
+                }
+                true
+            }
         }
         DragKind::Resize(location_id) => {
             let Some(location) = find_location(&project, location_id) else {
@@ -1458,6 +2736,9 @@ pub fn begin_inline_edit(tab: &mut AtlasTab, target: InlineTarget) -> bool {
     } else if tab.history.in_transaction() {
         return false;
     }
+    if !inline_target_editable(&tab.project, &target) {
+        return false;
+    }
     let Some(original) = inline_text(&tab.project, &target).map(str::to_owned) else {
         return false;
     };
@@ -1476,15 +2757,23 @@ pub fn begin_inline_edit(tab: &mut AtlasTab, target: InlineTarget) -> bool {
 /// Значение обрезается до лимита поля: `MAX_TITLE_CHARS` для заголовков, имён и
 /// длительности, `MAX_TEXT_CHARS` для текста заметки.
 pub fn update_inline_edit(tab: &mut AtlasTab, text: impl Into<String>) -> bool {
-    let Some(edit) = &mut tab.inline_edit else {
+    let Some((target, current_text)) = tab
+        .inline_edit
+        .as_ref()
+        .map(|edit| (edit.target.clone(), edit.text.clone()))
+    else {
         return false;
     };
-    let target = edit.target.clone();
     let text = clamp_text(text, inline_limit(&target));
-    if edit.text == text {
+    if current_text == text {
         return false;
     }
-    edit.text.clone_from(&text);
+    if !inline_target_editable(&tab.project, &target) {
+        return false;
+    }
+    if let Some(edit) = &mut tab.inline_edit {
+        edit.text.clone_from(&text);
+    }
     let parsed_hours = if matches!(target, InlineTarget::PathDuration(_)) {
         parse_duration_hours(&text)
     } else {
@@ -1511,6 +2800,10 @@ pub fn commit_inline_edit(tab: &mut AtlasTab) -> bool {
     let Some(edit) = tab.inline_edit.take() else {
         return false;
     };
+    if !inline_target_editable(&tab.project, &edit.target) {
+        let _ = tab.history.cancel_transaction(&mut tab.project);
+        return false;
+    }
     if matches!(edit.target, InlineTarget::PathDuration(_))
         && parse_duration_hours(&edit.text).is_none()
     {
@@ -1527,6 +2820,246 @@ pub fn cancel_inline_edit(tab: &mut AtlasTab) -> bool {
         return false;
     }
     tab.history.cancel_transaction(&mut tab.project)
+}
+
+fn block_is_locked(project: &Project, block: &BlockRef) -> bool {
+    match block {
+        BlockRef::Location(id) => find_location(project, id)
+            .is_some_and(|location| effective_location_locked(project, location)),
+        BlockRef::Note(id) => {
+            find_note(project, id).is_some_and(|note| effective_note_locked(project, note))
+        }
+    }
+}
+
+fn block_is_hidden(project: &Project, block: &BlockRef) -> bool {
+    match block {
+        BlockRef::Location(id) => find_location(project, id)
+            .is_none_or(|location| effective_location_hidden(project, location)),
+        BlockRef::Note(id) => {
+            find_note(project, id).is_none_or(|note| effective_note_hidden(project, note))
+        }
+    }
+}
+
+/// Есть ли среди заметок, прикреплённых к любой из локаций `location_ids`,
+/// эффективно заблокированная заметка (сама или через группу).
+fn locked_attached_notes(project: &Project, location_ids: &HashSet<LocationId>) -> bool {
+    if location_ids.is_empty() {
+        return false;
+    }
+    project.notes.iter().any(|note| {
+        note.attachment
+            .as_ref()
+            .is_some_and(|attachment| location_ids.contains(&attachment.location_id))
+            && effective_note_locked(project, note)
+    })
+}
+
+fn group_subtree_is_locked(project: &Project, group_id: &GroupId) -> bool {
+    let descendants = group_descendant_ids(project, group_id);
+    if descendants
+        .iter()
+        .any(|id| effective_group_locked(project, id))
+    {
+        return true;
+    }
+    group_members(project, group_id)
+        .iter()
+        .any(|block| block_is_locked(project, block))
+}
+
+/// Установлен ли флаг `hidden`/`locked` у группы или любого её предка.
+fn group_chain_has_flag(project: &Project, group_id: Option<&GroupId>, hidden: bool) -> bool {
+    let Some(group_id) = group_id else {
+        return false;
+    };
+    group_ancestor_ids(project, group_id).iter().any(|id| {
+        find_group(project, id).is_some_and(
+            |group| {
+                if hidden { group.hidden } else { group.locked }
+            },
+        )
+    })
+}
+
+/// Снимает флаги `hidden`/`locked` у группы и всех её предков.
+fn clear_group_chain_flag(project: &mut Project, group_id: Option<&GroupId>, hidden: bool) {
+    let Some(group_id) = group_id else {
+        return;
+    };
+    let ids = group_ancestor_ids(project, group_id);
+    for id in ids {
+        if let Some(group) = project.groups.iter_mut().find(|group| group.id == id) {
+            if hidden {
+                group.hidden = false;
+            } else {
+                group.locked = false;
+            }
+        }
+    }
+}
+
+fn drag_targets_mutable(project: &Project, selection: &Selection, kind: &DragKind) -> bool {
+    match kind {
+        DragKind::Move if matches!(selection, Selection::Group(_)) => {
+            let Selection::Group(group_id) = selection else {
+                return false;
+            };
+            let unlocked = find_group(project, group_id).is_some_and(|_| {
+                !effective_group_hidden(project, group_id)
+                    && !effective_group_locked(project, group_id)
+            });
+            let blocks = group_members(project, group_id);
+            let location_ids: HashSet<LocationId> = blocks
+                .iter()
+                .filter_map(|block| block.location_id().cloned())
+                .collect();
+            unlocked
+                && !blocks.is_empty()
+                && blocks.iter().all(|block| !block_is_locked(project, block))
+                && !locked_attached_notes(project, &location_ids)
+        }
+        DragKind::Move => {
+            let blocks = selection.blocks(project);
+            if blocks.is_empty() {
+                return false;
+            }
+            let allowed = blocks.iter().all(|block| match block {
+                BlockRef::Location(id) => project
+                    .locations
+                    .iter()
+                    .find(|location| &location.id == id)
+                    .is_some_and(|location| {
+                        !effective_location_hidden(project, location)
+                            && !effective_location_locked(project, location)
+                    }),
+                BlockRef::Note(id) => project
+                    .notes
+                    .iter()
+                    .find(|note| &note.id == id)
+                    .is_some_and(|note| {
+                        !effective_note_hidden(project, note)
+                            && !effective_note_locked(project, note)
+                    }),
+            });
+            if !allowed {
+                return false;
+            }
+            let location_ids: HashSet<LocationId> = blocks
+                .iter()
+                .filter_map(|block| block.location_id().cloned())
+                .collect();
+            !locked_attached_notes(project, &location_ids)
+        }
+        DragKind::Anchor {
+            anchor_id,
+            location_id,
+        } => project
+            .locations
+            .iter()
+            .find(|location| &location.id == location_id)
+            .is_some_and(|location| {
+                !effective_location_hidden(project, location)
+                    && !effective_location_locked(project, location)
+                    && location
+                        .anchors
+                        .iter()
+                        .any(|anchor| &anchor.id == anchor_id)
+            }),
+        DragKind::Resize(location_id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == location_id)
+            .is_some_and(|location| {
+                !effective_location_hidden(project, location)
+                    && !effective_location_locked(project, location)
+                    && !locked_attached_notes(project, &HashSet::from([location_id.clone()]))
+            }),
+        DragKind::ResizeNote(note_id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == note_id)
+            .is_some_and(|note| {
+                !effective_note_hidden(project, note) && !effective_note_locked(project, note)
+            }),
+        DragKind::Waypoint { path_id, .. } => project
+            .paths
+            .iter()
+            .find(|path| &path.id == path_id)
+            .is_some_and(|path| {
+                !effective_path_hidden(project, path) && !effective_path_locked(project, path)
+            }),
+    }
+}
+
+fn inline_target_editable(project: &Project, target: &InlineTarget) -> bool {
+    match target {
+        InlineTarget::LocationTitle(id) => find_location(project, id).is_some_and(|location| {
+            !effective_location_hidden(project, location)
+                && !effective_location_locked(project, location)
+        }),
+        InlineTarget::PathName(id) | InlineTarget::PathDuration(id) => find_path(project, id)
+            .is_some_and(|path| {
+                !effective_path_hidden(project, path) && !effective_path_locked(project, path)
+            }),
+        InlineTarget::NoteTitle(id) | InlineTarget::NoteText(id) => find_note(project, id)
+            .is_some_and(|note| {
+                !effective_note_hidden(project, note) && !effective_note_locked(project, note)
+            }),
+    }
+}
+
+fn drop_hidden_from_selection(tab: &mut AtlasTab) {
+    let next = {
+        let project = &tab.project;
+        match &tab.selection {
+            Selection::None => Selection::None,
+            Selection::Location(id) => project
+                .locations
+                .iter()
+                .find(|location| &location.id == id)
+                .filter(|location| !effective_location_hidden(project, location))
+                .map(|location| Selection::Location(location.id.clone()))
+                .unwrap_or(Selection::None),
+            Selection::Anchor(id) => project
+                .locations
+                .iter()
+                .find(|location| location.anchors.iter().any(|anchor| &anchor.id == id))
+                .filter(|location| !effective_location_hidden(project, location))
+                .map(|_| Selection::Anchor(id.clone()))
+                .unwrap_or(Selection::None),
+            Selection::Path(id) => project
+                .paths
+                .iter()
+                .find(|path| &path.id == id)
+                .filter(|path| !effective_path_hidden(project, path))
+                .map(|path| Selection::Path(path.id.clone()))
+                .unwrap_or(Selection::None),
+            Selection::Note(id) => project
+                .notes
+                .iter()
+                .find(|note| &note.id == id)
+                .filter(|note| !effective_note_hidden(project, note))
+                .map(|note| Selection::Note(note.id.clone()))
+                .unwrap_or(Selection::None),
+            Selection::Group(id) => project
+                .groups
+                .iter()
+                .find(|group| &group.id == id)
+                .filter(|_| !effective_group_hidden(project, id))
+                .map(|group| Selection::Group(group.id.clone()))
+                .unwrap_or(Selection::None),
+            Selection::Multi(blocks) => {
+                let kept = blocks
+                    .iter()
+                    .filter(|block| !block_is_hidden(project, block))
+                    .cloned();
+                Selection::from_blocks(kept)
+            }
+        }
+    };
+    tab.selection = next;
 }
 
 fn selected_layer_refs(tab: &AtlasTab) -> HashSet<LayerRef> {
@@ -1871,24 +3404,28 @@ fn apply_waypoint_drag(
 }
 
 fn remove_empty_groups(groups: &mut Vec<Group>, locations: &[Location], notes: &[Note]) {
-    groups.retain(|group| {
-        let mut has_member = false;
-        for location in locations {
-            if location.group_id.as_ref() == Some(&group.id) {
-                has_member = true;
-                break;
-            }
+    loop {
+        let remove: HashSet<GroupId> = groups
+            .iter()
+            .filter(|group| {
+                let has_member = locations
+                    .iter()
+                    .any(|location| location.group_id.as_ref() == Some(&group.id))
+                    || notes
+                        .iter()
+                        .any(|note| note.group_id.as_ref() == Some(&group.id));
+                let has_child = groups
+                    .iter()
+                    .any(|other| other.parent_id.as_ref() == Some(&group.id));
+                !has_member && !has_child
+            })
+            .map(|group| group.id.clone())
+            .collect();
+        if remove.is_empty() {
+            break;
         }
-        if !has_member {
-            for note in notes {
-                if note.group_id.as_ref() == Some(&group.id) {
-                    has_member = true;
-                    break;
-                }
-            }
-        }
-        has_member
-    });
+        groups.retain(|group| !remove.contains(&group.id));
+    }
 }
 
 fn next_group_name(groups: &[Group]) -> String {

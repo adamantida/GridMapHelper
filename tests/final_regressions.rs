@@ -12,10 +12,10 @@ use tempfile::tempdir;
 use gridmap_helper::app::AtlasTab;
 use gridmap_helper::app::actions::{self, LayerRef};
 use gridmap_helper::assets::{
-    AssetError, AssetStatus, AssetStore, DataUrlError, DecodeError, ImageAsset, PipelineEvent,
-    WorkerPool, asset_id_from_hash, content_hash, decode_image, encode_avif_rgba, encode_data_url,
-    insert_image_from_data_url, probe_image_dimensions, register_loaded_image_from_bytes,
-    register_loaded_image_from_data_url,
+    AVIF_QUALITY, AssetError, AssetStatus, AssetStore, DataUrlError, DecodeError, ImageAsset,
+    PipelineEvent, WorkerPool, asset_id_from_hash, content_hash, decode_image, encode_avif_rgba,
+    encode_data_url, insert_image_from_data_url, probe_image_dimensions,
+    register_loaded_image_from_bytes, register_loaded_image_from_data_url,
 };
 use gridmap_helper::canvas::{CanvasObjectId, z_order};
 use gridmap_helper::geometry::{
@@ -78,6 +78,8 @@ fn make_location(
         anchors,
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -97,6 +99,8 @@ fn make_path(id: &str, from: &str, to: &str, shape: PathShape, routing: PathRout
         waypoints: Vec::new(),
         description: String::new(),
         z_index: DEFAULT_PATH_Z,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -113,6 +117,8 @@ fn make_note(id: &str, x: f32, y: f32) -> Note {
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
         attachment: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -158,7 +164,7 @@ fn avif_image(width: u32, height: u32) -> Vec<u8> {
             ]);
         }
     }
-    encode_avif_rgba(&rgba, width, height).expect("test AVIF must encode")
+    encode_avif_rgba(&rgba, width, height, AVIF_QUALITY).expect("test AVIF must encode")
 }
 
 fn noise_png_data_url(width: u32, height: u32) -> String {
@@ -1409,7 +1415,12 @@ fn f05_worker_pool_drop_is_bounded_during_long_avif_encode() {
     // 250 ms shutdown grace, so `Drop` must detach the busy worker instead of
     // joining it until the encode finishes.
     let heavy = noise_png_data_url(2048, 2048);
-    let _encode_token = pool.enqueue_encode(TabId::new(1), AssetId::from("asset-heavy"), heavy);
+    let _encode_token = pool.enqueue_encode(
+        TabId::new(1),
+        AssetId::from("asset-heavy"),
+        heavy,
+        AVIF_QUALITY,
+    );
     // One short pause lets the single worker dequeue and start the heavy job.
     std::thread::sleep(Duration::from_millis(120));
     let started = Instant::now();

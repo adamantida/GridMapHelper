@@ -19,30 +19,40 @@ use crate::assets::{
     encode_data_url, register_pending_image_from_bytes, sniff_image_media_type,
 };
 use crate::canvas::{
-    CanvasOverlay, CanvasRenderState, CanvasState, DOCK_WIDTH, InputOutcome, STATUS_BAR_HEIGHT,
-    TextureCache, ZOOM_BUTTON_FACTOR, fit_atlas, handle_canvas_input_egui, paint_anchor_ghost,
-    render_canvas, show_context_menu, show_delete_confirmation, show_empty_status_bar,
-    show_empty_tool_dock, show_inline_editor, show_status_bar, show_tool_dock, zoom_by,
+    CanvasOverlay, CanvasRenderState, CanvasState, DOCK_WIDTH, ExportOptions, ExportScale,
+    InputOutcome, STATUS_BAR_HEIGHT, TextureCache, ZOOM_BUTTON_FACTOR, export_png, fit_atlas,
+    handle_canvas_input_egui, paint_anchor_ghost, render_canvas, show_context_menu,
+    show_delete_confirmation, show_empty_status_bar, show_empty_tool_dock, show_inline_editor,
+    show_path_template_panel, show_status_bar, show_tool_dock, zoom_by,
 };
 use crate::demo;
 use crate::geometry::Camera;
 use crate::model::AssetId;
 use crate::model::limits::{MAX_IMAGE_BYTES, MAX_LOCATIONS};
+use crate::model::{
+    Project, effective_group_hidden, effective_location_hidden, effective_note_hidden,
+    effective_path_hidden,
+};
 use crate::persistence::read_project_file;
 use crate::theme::palette;
 use crate::ui::{
-    CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, InspectorDeleteRequest,
-    InspectorState, RouteDialogState, SaveDialogAction, SaveDialogError, SaveDialogState,
-    SaveError, SaveMode, TOP_BAR_HEIGHT, add_recent_folder, check_target_not_open_elsewhere,
+    CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, ExportDialogAction,
+    InspectorDeleteRequest, InspectorState, RouteDialogState, SaveDialogAction, SaveDialogError,
+    SaveDialogState, SaveError, SaveMode, SearchAction, SearchUiState, TOP_BAR_HEIGHT,
+    add_recent_folder, capture_modal_sizes, check_target_not_open_elsewhere, restore_modal_sizes,
     save_tab_to, show_about_dialog, show_confirm_dialog, show_drop_overlay, show_empty_state,
-    show_error_dialog, show_inspector_panel, show_resize_borders, show_route_calculator,
-    show_save_dialog, show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome,
+    show_error_dialog, show_export_png_dialog, show_inspector_panel, show_recovery_dialog,
+    show_resize_borders, show_route_calculator, show_save_dialog, show_search_palette,
+    show_settings_dialog, show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome,
     window_title,
 };
 
 pub mod actions;
 pub mod files;
 pub mod history;
+pub mod recovery;
+pub mod search;
+pub mod settings;
 pub mod state;
 pub mod tab;
 pub mod tabs;
@@ -50,6 +60,9 @@ pub mod tabs;
 pub use actions::*;
 pub use files::*;
 pub use history::*;
+pub use recovery::*;
+pub use search::*;
+pub use settings::*;
 pub use state::*;
 pub use tab::*;
 pub use tabs::*;
@@ -58,6 +71,11 @@ pub use tabs::*;
 const TOAST_TTL: Duration = Duration::from_secs(4);
 /// Сколько тостов показывается одновременно.
 const MAX_VISIBLE_TOASTS: usize = 3;
+/// Минимальный интервал между записями `settings.json` при частых изменениях
+/// (перетаскивание окна/калькулятора); при закрытии настройки пишутся сразу.
+const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Максимальная задержка повторной попытки записи настроек после ошибки.
+const SETTINGS_SAVE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// UI-флаги оболочки, не относящиеся к домену.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +88,14 @@ pub struct AppUiState {
     pub shortcuts_open: bool,
     /// Окно «О программе» открыто.
     pub about_open: bool,
+    /// Показывать скрытые объекты полупрозрачно («Вид → Показать скрытые»).
+    pub show_hidden: bool,
+    /// Открыта палитра поиска (`Ctrl+F`).
+    pub search_open: bool,
+    /// Открыто окно настроек («Файл → Настройки…»).
+    pub settings_open: bool,
+    /// Открыто окно экспорта PNG («Файл → Экспорт PNG…»).
+    pub export_open: bool,
     /// Окно развёрнуто (для иконки «развернуть/восстановить»).
     pub maximized: bool,
     /// Прогресс AVIF активной вкладки `(завершено, всего)` для тулбара.
@@ -83,6 +109,10 @@ impl Default for AppUiState {
             route_calculator_open: false,
             shortcuts_open: false,
             about_open: false,
+            show_hidden: false,
+            search_open: false,
+            settings_open: false,
+            export_open: false,
             maximized: false,
             encoding: None,
         }
@@ -195,6 +225,26 @@ pub struct GridMapApp {
     pub worker_pool: WorkerPool,
     /// UI-флаги оболочки.
     pub ui: AppUiState,
+    /// Настройки приложения (`settings.json`): окно, калькулятор, модалки,
+    /// шаблоны путей и качество AVIF.
+    pub settings: AppSettings,
+    /// Менеджер снимков несохранённых вкладок (автосохранение каждые 20 с).
+    pub recovery: RecoveryManager,
+    /// Снимки, ожидающие решения пользователя в диалоге восстановления при старте.
+    pub recovery_prompt: Option<Vec<RecoveryEntry>>,
+    /// Внутренний буфер обмена объектов (на сессию приложения, между вкладками).
+    pub clipboard: ObjectClipboard,
+    /// Счётчик вставок из буфера: смещение вставки `24 * (paste_seq + 1)` мировых px.
+    pub paste_seq: u32,
+    /// Состояние палитры поиска.
+    pub search_ui: SearchUiState,
+    /// Выбранный масштаб экспорта PNG.
+    pub export_scale: ExportScale,
+    /// Путь к `settings.json`; `None` в headless-режиме (без чтения/записи диска).
+    pub settings_path: Option<PathBuf>,
+    /// Автоматически делать периодические снимки recovery в `begin_frame`
+    /// (включено в нативном приложении; в headless-тестах можно включить вручную).
+    pub auto_recovery: bool,
     /// Последний известный прогресс кодирования по вкладкам.
     pub encoding: HashMap<TabId, EncodingProgress>,
     /// Недавние папки сохранения текущей сессии.
@@ -212,6 +262,16 @@ pub struct GridMapApp {
     pub last_viewport: Rect,
     toast_until: Vec<Instant>,
     last_window_title: String,
+    /// Headless-режим (тесты/`Default`): не трогает реальные файлы настроек и recovery.
+    headless: bool,
+    settings_dirty: bool,
+    last_settings_save: Option<Instant>,
+    settings_save_backoff: Duration,
+    settings_error_reported: bool,
+    window_clamp_pending: Option<WindowState>,
+    /// Отложенное центрирование камеры после перехода из поиска, когда размер
+    /// итогового viewport (с открытым инспектором) станет известен в следующем кадре.
+    pending_search_focus: Option<[f32; 2]>,
 }
 
 impl Default for GridMapApp {
@@ -229,7 +289,7 @@ impl GridMapApp {
         if let Some(active) = tabs.active_mut() {
             *active = demo::demo_tab(demo_id);
         }
-        Self {
+        let mut app = Self {
             tabs,
             textures: TextureCache::new(),
             app_icon: None,
@@ -242,6 +302,15 @@ impl GridMapApp {
             canvas: CanvasState::new(),
             worker_pool: WorkerPool::new(),
             ui: AppUiState::default(),
+            settings: AppSettings::default(),
+            recovery: RecoveryManager::new(recovery_dir()),
+            recovery_prompt: None,
+            clipboard: ObjectClipboard::default(),
+            paste_seq: 0,
+            search_ui: SearchUiState::default(),
+            export_scale: ExportScale::default(),
+            settings_path: None,
+            auto_recovery: false,
             encoding: HashMap::new(),
             recent_folders: Vec::new(),
             toasts: Vec::new(),
@@ -251,15 +320,74 @@ impl GridMapApp {
             last_viewport: Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 700.0)),
             toast_until: Vec::new(),
             last_window_title: String::new(),
-        }
+            headless: true,
+            settings_dirty: false,
+            last_settings_save: None,
+            settings_save_backoff: SETTINGS_SAVE_INTERVAL,
+            settings_error_reported: false,
+            window_clamp_pending: None,
+            pending_search_focus: None,
+        };
+        app.sync_canvas_from_settings();
+        app
     }
 
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, mut settings: AppSettings) -> Self {
         crate::theme::apply(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
         let mut app = Self::new_headless();
+        app.headless = false;
+        app.auto_recovery = true;
         app.app_icon = load_app_icon(&cc.egui_ctx);
+        settings.normalize();
+        app.window_clamp_pending = settings.window;
+        app.settings = settings;
+        app.settings_path = Some(settings_path());
+        app.recovery = RecoveryManager::new(recovery_dir());
+        restore_modal_sizes(&cc.egui_ctx, &app.settings.modal_sizes);
+        app.sync_canvas_from_settings();
+        // Снимки прошлого запуска: показываем диалог восстановления, если они есть.
+        let _ = app.load_recovery_prompt();
         app
+    }
+
+    /// Проверяет снимки восстановления при старте: заполняет `recovery_prompt`,
+    /// если есть снимки. Читает только манифесты (лёгкий старт); содержимое
+    /// `.gridmap` валидируется лениво при восстановлении. Возвращает число снимков.
+    pub fn load_recovery_prompt(&mut self) -> usize {
+        let entries = self.recovery.list_lazy();
+        let count = entries.len();
+        self.recovery_prompt = if entries.is_empty() {
+            None
+        } else {
+            Some(entries)
+        };
+        count
+    }
+
+    /// Забирает ошибки фоновой/синхронной записи снимков восстановления и
+    /// показывает их пользователю тостом (не чаще одного тоста на ошибку).
+    fn poll_recovery_errors(&mut self) {
+        let errors = self.recovery.drain_errors();
+        for error in errors {
+            self.push_toast(Toast::alert(format!(
+                "Не удалось сохранить снимок восстановления: {error}"
+            )));
+        }
+    }
+
+    /// Синхронизирует runtime-зеркало полотна (`CanvasState`) с настройками и
+    /// UI-флагами: `show_hidden`, `path_templates`, `selected_path_template`.
+    fn sync_canvas_from_settings(&mut self) {
+        self.canvas.show_hidden = self.ui.show_hidden;
+        self.canvas.path_templates = self.settings.path_templates;
+        self.canvas.selected_path_template = self.settings.selected_template_index();
+    }
+
+    /// Сбрасывает состояние ввода полотна, сохраняя зеркало шаблонов и `show_hidden`.
+    fn reset_canvas(&mut self) {
+        self.canvas = CanvasState::new();
+        self.sync_canvas_from_settings();
     }
 
     // ------------------------------------------------------------------
@@ -330,6 +458,12 @@ impl GridMapApp {
             ChromeAction::CopyPath => self.copy_current_path(ctx),
             ChromeAction::Shortcuts => self.ui.shortcuts_open = true,
             ChromeAction::About => self.ui.about_open = true,
+            ChromeAction::OpenSearch => self.open_search(),
+            ChromeAction::ExportPng => self.open_export_dialog(),
+            ChromeAction::OpenSettings => {
+                self.ui.settings_open = true;
+            }
+            ChromeAction::ToggleShowHidden => self.toggle_show_hidden(),
         }
         ctx.request_repaint();
     }
@@ -341,7 +475,7 @@ impl GridMapApp {
             self.inspector.commit_pending(tab);
         }
         let new_id = self.tabs.new_tab();
-        self.canvas = CanvasState::new();
+        self.reset_canvas();
         self.switch_route_dialog(from, Some(new_id));
     }
 
@@ -355,7 +489,7 @@ impl GridMapApp {
         }
         let from = self.tabs.active_id();
         if self.tabs.activate(tab_id) {
-            self.canvas = CanvasState::new();
+            self.reset_canvas();
             self.switch_route_dialog(from, Some(tab_id));
         }
     }
@@ -389,6 +523,9 @@ impl GridMapApp {
         self.pending_imports.retain(|job, _| job.tab_id != tab_id);
         self.inspector.remove_tab(tab_id);
         let _ = self.route_dialogs.remove(&tab_id);
+        // Закрытая вкладка (чистая или с отказом от сохранения) больше не
+        // восстанавливается: её снимок удаляется.
+        self.recovery.remove_for_tab(tab_id);
         if was_active {
             // Состояние закрытой активной вкладки больше не нужно; ниже восстановим
             // сессию калькулятора новой активной вкладки.
@@ -397,10 +534,10 @@ impl GridMapApp {
         if self.tabs.is_empty() {
             // Последняя вкладка закрыта — оставляем пустой «Новый атлас».
             self.tabs.new_tab();
-            self.canvas = CanvasState::new();
+            self.reset_canvas();
             self.restore_route_dialog_for_active();
         } else if was_active {
-            self.canvas = CanvasState::new();
+            self.reset_canvas();
             self.restore_route_dialog_for_active();
         }
         self.push_toast(Toast::info("Вкладка закрыта"));
@@ -446,12 +583,15 @@ impl GridMapApp {
             self.worker_pool.cancel_tab(tab_id);
             // Освобождаем состояние инспектора и текстуры миниатюр закрываемых вкладок.
             self.inspector.remove_tab(tab_id);
+            // Чистое закрытие окна: снимки вкладок текущей сессии больше не нужны.
+            self.recovery.remove_for_tab(tab_id);
         }
         self.encoding.clear();
         self.pending_imports.clear();
         self.route_dialogs.clear();
         self.textures.clear();
         self.save_dialog.close();
+        self.persist_settings_now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -480,7 +620,7 @@ impl GridMapApp {
                             }
                             let from = self.tabs.active_id();
                             self.tabs.activate(tab_id);
-                            self.canvas = CanvasState::new();
+                            self.reset_canvas();
                             self.switch_route_dialog(from, Some(tab_id));
                         }
                         self.pending_after_save = Some(ConfirmAction::CloseTab(tab_id));
@@ -503,7 +643,7 @@ impl GridMapApp {
                         && self.tabs.active_id() != Some(tab_id)
                         && self.tabs.activate(tab_id)
                     {
-                        self.canvas = CanvasState::new();
+                        self.reset_canvas();
                         self.switch_route_dialog(from, Some(tab_id));
                     }
                     self.pending_after_save = Some(ConfirmAction::CloseWindow { dirty_titles });
@@ -521,11 +661,23 @@ impl GridMapApp {
             return;
         }
         let active_id = self.tabs.active_id();
-        self.route_dialog = Some(
-            active_id
-                .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
-                .unwrap_or_default(),
-        );
+        let state = active_id
+            .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
+            .unwrap_or_default();
+        self.route_dialog = Some(self.route_state_with_saved_geometry(state));
+    }
+
+    /// Применяет сохранённую геометрию калькулятора к новому состоянию окна.
+    fn route_state_with_saved_geometry(&self, mut state: RouteDialogState) -> RouteDialogState {
+        if let Some(rect) = self.settings.calculator
+            && state.last_rect.is_none()
+            && state.restore_pos.is_none()
+            && state.restore_size.is_none()
+        {
+            state.restore_pos = Some([rect.x, rect.y]);
+            state.restore_size = Some([rect.width, rect.height]);
+        }
+        state
     }
 
     /// Запоминает состояние калькулятора покидаемой вкладки и восстанавливает
@@ -542,7 +694,8 @@ impl GridMapApp {
         }
         if let Some(to_id) = to {
             if self.ui.route_calculator_open {
-                self.route_dialog = Some(self.route_dialogs.remove(&to_id).unwrap_or_default());
+                let state = self.route_dialogs.remove(&to_id).unwrap_or_default();
+                self.route_dialog = Some(self.route_state_with_saved_geometry(state));
             } else {
                 let _ = self.route_dialogs.remove(&to_id);
                 self.route_dialog = None;
@@ -577,11 +730,10 @@ impl GridMapApp {
         } else {
             self.ui.route_calculator_open = true;
             let active_id = self.tabs.active_id();
-            self.route_dialog = Some(
-                active_id
-                    .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
-                    .unwrap_or_default(),
-            );
+            let state = active_id
+                .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
+                .unwrap_or_default();
+            self.route_dialog = Some(self.route_state_with_saved_geometry(state));
         }
     }
 
@@ -591,6 +743,8 @@ impl GridMapApp {
             tabs,
             inspector,
             canvas,
+            ui,
+            settings,
             ..
         } = self;
         if let Some(tab) = tabs.active_mut() {
@@ -605,6 +759,9 @@ impl GridMapApp {
             let undone = tab.undo();
             if committed || cancelled_inline || undone {
                 *canvas = CanvasState::new();
+                canvas.show_hidden = ui.show_hidden;
+                canvas.path_templates = settings.path_templates;
+                canvas.selected_path_template = settings.selected_template_index();
             }
         }
     }
@@ -615,6 +772,8 @@ impl GridMapApp {
             tabs,
             inspector,
             canvas,
+            ui,
+            settings,
             ..
         } = self;
         if let Some(tab) = tabs.active_mut() {
@@ -629,6 +788,9 @@ impl GridMapApp {
             let redone = tab.redo();
             if committed || cancelled_inline || redone {
                 *canvas = CanvasState::new();
+                canvas.show_hidden = ui.show_hidden;
+                canvas.path_templates = settings.path_templates;
+                canvas.selected_path_template = settings.selected_template_index();
             }
         }
     }
@@ -730,6 +892,8 @@ impl GridMapApp {
                 match result {
                     Ok(()) => {
                         self.merge_recent_folders();
+                        // Атлас сохранён — снимок восстановления этой вкладки больше не нужен.
+                        self.recovery.remove_for_tab(tab_id);
                         let mode = target.mode;
                         let path = target.path.clone();
                         let pending = self.pending_after_save.take();
@@ -840,6 +1004,7 @@ impl GridMapApp {
                     }
                 }
                 self.canvas = CanvasState::new();
+                self.sync_canvas_from_settings();
                 self.switch_route_dialog(from, Some(tab_id));
                 let label = if title.trim().is_empty() {
                     path.file_name()
@@ -1084,6 +1249,7 @@ impl GridMapApp {
                 tabs,
                 worker_pool,
                 encoding,
+                settings,
                 ..
             } = self;
             if let Some(tab) = tabs.get_mut(job.tab_id) {
@@ -1135,7 +1301,12 @@ impl GridMapApp {
                     if (!had_import || added) && tab.assets.contains_key(asset_id) {
                         let tab_id = tab.tab_id;
                         if worker_pool
-                            .enqueue_encode_asset(tab_id, asset_id, &mut tab.assets)
+                            .enqueue_encode_asset(
+                                tab_id,
+                                asset_id,
+                                &mut tab.assets,
+                                settings.avif_quality_f32(),
+                            )
                             .is_some()
                         {
                             // Прогресс AVIF считаем только по фактически поставленным EncodeAvif.
@@ -1193,6 +1364,7 @@ impl GridMapApp {
             last_viewport,
             canvas,
             encoding,
+            settings,
             ..
         } = self;
         let tab = tabs
@@ -1245,7 +1417,12 @@ impl GridMapApp {
         };
         let tab_id = tab.tab_id;
         if worker_pool
-            .enqueue_encode_asset(tab_id, &asset_id, &mut tab.assets)
+            .enqueue_encode_asset(
+                tab_id,
+                &asset_id,
+                &mut tab.assets,
+                settings.avif_quality_f32(),
+            )
             .is_some()
         {
             encoding.entry(tab_id).or_default().total += 1;
@@ -1348,6 +1525,7 @@ impl GridMapApp {
         if let Some(toast) = outcome.toast {
             self.push_toast(toast);
         }
+        let mut action_repaint = false;
         if !self.any_modal_open() {
             if outcome.save_requested {
                 self.pending_after_save = None;
@@ -1359,9 +1537,407 @@ impl GridMapApp {
             if outcome.add_image_requested {
                 self.import_images_dialog(ctx);
             }
+            if outcome.copy_requested {
+                let _ = self.copy_selection_to_clipboard();
+                action_repaint = true;
+            }
+            if outcome.paste_requested {
+                let _ = self.paste_from_clipboard();
+                action_repaint = true;
+            }
+            if outcome.duplicate_requested {
+                let _ = self.duplicate_selection_in_tab();
+                action_repaint = true;
+            }
+            if outcome.search_requested {
+                self.open_search();
+                action_repaint = true;
+            }
         }
-        if outcome.repaint {
+        if outcome.repaint || action_repaint {
             ctx.request_repaint();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Буфер обмена, поиск, экспорт, настройки и восстановление
+    // ------------------------------------------------------------------
+
+    /// Открывает палитру поиска по атласу (`Ctrl+F`, «Вид → Найти…»).
+    pub fn open_search(&mut self) {
+        self.ui.search_open = true;
+    }
+
+    /// Копирует текущее выделение активной вкладки во внутренний буфер обмена.
+    ///
+    /// Сбрасывает счётчик вставок, чтобы первая вставка шла со смещением +24 px.
+    pub fn copy_selection_to_clipboard(&mut self) -> bool {
+        let Some(tab) = self.tabs.active() else {
+            return false;
+        };
+        let Some(clipboard) = copy_selection(&tab.project, &tab.assets, &tab.selection) else {
+            return false;
+        };
+        self.clipboard = clipboard;
+        self.paste_seq = 0;
+        self.push_toast(Toast::info("Скопировано в буфер обмена"));
+        true
+    }
+
+    /// Вставляет содержимое внутреннего буфера обмена в активную вкладку со
+    /// смещением `24 * (paste_seq + 1)` мировых px; каждая следующая вставка
+    /// сдвигается ещё на 24 px.
+    pub fn paste_from_clipboard(&mut self) -> bool {
+        if self.clipboard.is_empty() {
+            self.push_toast(Toast::alert("Буфер обмена пуст"));
+            return false;
+        }
+        let clipboard = self.clipboard.clone();
+        let offset = 24.0 * (self.paste_seq as f32 + 1.0);
+        let result = {
+            let Self {
+                tabs,
+                worker_pool,
+                settings,
+                encoding,
+                ..
+            } = self;
+            let Some(tab) = tabs.active_mut() else {
+                return false;
+            };
+            match paste_clipboard(tab, &clipboard, (offset, offset)) {
+                Ok(selection) => {
+                    tab.selection = selection;
+                    enqueue_pasted_encodes(worker_pool, settings, encoding, tab);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.paste_seq = self.paste_seq.saturating_add(1);
+                self.push_toast(Toast::success("Вставлено из буфера обмена"));
+                true
+            }
+            Err(error) => {
+                self.push_toast(Toast::alert(format!(
+                    "Не удалось вставить из буфера обмена: {error}"
+                )));
+                false
+            }
+        }
+    }
+
+    /// Дублирует текущее выделение активной вкладки со смещением +24,+24.
+    pub fn duplicate_selection_in_tab(&mut self) -> bool {
+        let result = {
+            let Self {
+                tabs,
+                worker_pool,
+                settings,
+                encoding,
+                ..
+            } = self;
+            let Some(tab) = tabs.active_mut() else {
+                return false;
+            };
+            let selection = tab.selection.clone();
+            match duplicate_selection(tab, &selection) {
+                Ok(next) => {
+                    tab.selection = next;
+                    enqueue_pasted_encodes(worker_pool, settings, encoding, tab);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.paste_seq = 0;
+                self.push_toast(Toast::success("Выделение продублировано"));
+                true
+            }
+            Err(error) => {
+                self.push_toast(Toast::alert(format!(
+                    "Не удалось продублировать выделение: {error}"
+                )));
+                false
+            }
+        }
+    }
+
+    /// Переключает показ скрытых объектов («Вид → Показать скрытые»).
+    ///
+    /// При выключении эффективно скрытые объекты снимаются с выбора и
+    /// подсветки маршрута (они снова недоступны для выбора).
+    pub fn toggle_show_hidden(&mut self) {
+        self.ui.show_hidden = !self.ui.show_hidden;
+        self.canvas.show_hidden = self.ui.show_hidden;
+        if !self.ui.show_hidden {
+            // Черновик пути/якоря от скрытого объекта не должен пережить
+            // выключение ghost-режима.
+            self.canvas.clear_tool_transients();
+            self.pending_search_focus = None;
+            let tab_ids: Vec<TabId> = self.tabs.tabs().iter().map(|tab| tab.tab_id).collect();
+            for tab_id in tab_ids {
+                if let Some(tab) = self.tabs.get_mut(tab_id) {
+                    clear_hidden_from_tab(tab);
+                }
+            }
+        }
+    }
+
+    /// Переход к результату поиска: центрирует камеру на объекте, выделяет его,
+    /// открывает инспектор; для эффективно скрытого объекта включает показ скрытых.
+    pub fn jump_to_search_target(&mut self, ctx: &egui::Context, target: SearchTarget) {
+        let window_rect = ctx.content_rect();
+        let viewport = if window_rect.is_positive() {
+            // Инспектор открывается этим переходом — центрируем по итоговой
+            // области полотна с учётом его ширины.
+            canvas_viewport_rect(window_rect, true)
+        } else {
+            self.last_viewport
+        };
+        let mut deferred_focus = None;
+        let hidden = {
+            let Some(tab) = self.tabs.active_mut() else {
+                return;
+            };
+            let hidden = search_target_hidden(&tab.project, &target);
+            if let Some(center) = search_target_focus(ctx, &tab.project, &target) {
+                let width = viewport.width().max(1.0);
+                let height = viewport.height().max(1.0);
+                tab.camera.x = width * 0.5 - center[0] * tab.camera.zoom;
+                tab.camera.y = height * 0.5 - center[1] * tab.camera.zoom;
+                if !window_rect.is_positive() {
+                    // Без известного размера окна (headless) точно центрируем
+                    // на следующем кадре по фактическому viewport полотна.
+                    deferred_focus = Some(center);
+                }
+            }
+            tab.selection = match target {
+                SearchTarget::Location(id) => Selection::Location(id),
+                SearchTarget::Note(id) => Selection::Note(id),
+                SearchTarget::Path(id) => Selection::Path(id),
+                SearchTarget::Group(id) => Selection::Group(id),
+            };
+            hidden
+        };
+        if hidden {
+            self.ui.show_hidden = true;
+            self.canvas.show_hidden = true;
+        }
+        self.ui.inspector_open = true;
+        self.pending_search_focus = deferred_focus;
+        ctx.request_repaint();
+    }
+
+    /// Открывает диалог экспорта PNG («Файл → Экспорт PNG…»).
+    pub fn open_export_dialog(&mut self) {
+        self.ui.export_open = true;
+    }
+
+    /// Экспортирует видимое содержимое активной вкладки в PNG: системный диалог
+    /// выбора файла → `canvas::export_png` → запись. Ошибки показываются модально.
+    pub fn export_active_png(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.active() else {
+            self.push_toast(Toast::alert("Нет открытой вкладки для экспорта"));
+            return;
+        };
+        let default_name = export_default_file_name(tab.display_title());
+        let directory = tab
+            .current_path
+            .as_ref()
+            .and_then(|path| path.parent().map(FsPath::to_path_buf))
+            .filter(|dir| dir.is_dir());
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("PNG (*.png)", &["png"])
+            .set_title("Экспорт PNG")
+            .set_file_name(default_name);
+        if let Some(dir) = directory {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(mut path) = dialog.save_file() else {
+            return;
+        };
+        if !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        {
+            path.set_extension("png");
+        }
+        let scale = self.export_scale;
+        let exported = match self.tabs.active() {
+            Some(tab) => export_png(&tab.project, &tab.assets, ExportOptions { scale }),
+            None => return,
+        };
+        match exported {
+            Ok(bytes) => {
+                if let Err(error) = std::fs::write(&path, &bytes) {
+                    self.error = Some(
+                        ErrorDialog::new(
+                            "Не удалось сохранить PNG",
+                            format!("Не удалось записать файл «{}».", path.display()),
+                        )
+                        .with_details(error.to_string()),
+                    );
+                    ctx.request_repaint();
+                    return;
+                }
+                if let Some(folder) = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                {
+                    add_recent_folder(&mut self.recent_folders, folder.to_path_buf());
+                }
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.push_toast(Toast::success(format!("PNG сохранён: {name}")));
+            }
+            Err(error) => {
+                self.error = Some(
+                    ErrorDialog::new(
+                        "Не удалось экспортировать PNG",
+                        "Экспорт не выполнен: в атласе нет видимого содержимого или его не удалось отрисовать.",
+                    )
+                    .with_details(error.to_string()),
+                );
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Делает периодический снимок грязных вкладок по явному времени `now`
+    /// (не чаще раза в 20 с); возвращает число записанных снимков.
+    pub fn tick_recovery_at(&mut self, now: Instant) -> usize {
+        if self.recovery_prompt.is_some() {
+            return 0;
+        }
+        let written = self.recovery.tick(now, &self.tabs);
+        self.poll_recovery_errors();
+        written
+    }
+
+    /// Применяет решение диалога восстановления несохранённых атласов.
+    ///
+    /// `Restore` добавляет восстановленные вкладки грязными с прежним путём и
+    /// удаляет снимки; `Discard` удаляет снимки без восстановления. Файлы
+    /// пользователя не изменяются.
+    pub fn resolve_recovery_choice(&mut self, ctx: &egui::Context, choice: RecoveryChoice) {
+        if choice == RecoveryChoice::None {
+            return;
+        }
+        let Some(entries) = self.recovery_prompt.take() else {
+            return;
+        };
+        match choice {
+            RecoveryChoice::None => {}
+            RecoveryChoice::Discard => {
+                for entry in &entries {
+                    let _ = remove_recovery(self.recovery.dir(), &entry.id);
+                }
+                self.push_toast(Toast::info("Снимки несохранённых атласов удалены"));
+            }
+            RecoveryChoice::Restore => {
+                let mut restored_ids = Vec::new();
+                let mut failed = 0usize;
+                let mut transient_failed = Vec::new();
+                for entry in &entries {
+                    match restore_tab_from_entry(entry) {
+                        Ok(mut tab) => {
+                            let new_id = self.tabs.new_tab();
+                            tab.tab_id = new_id;
+                            if let Some(active) = self.tabs.active_mut() {
+                                *active = tab;
+                            }
+                            let _ = self.recovery.remove_entry(&entry.id);
+                            restored_ids.push(new_id);
+                        }
+                        Err(error) => {
+                            if error.is_transient() {
+                                // Транзиентная ошибка чтения: снимок оставляем
+                                // для повтора и возвращаем запись в диалог.
+                                transient_failed.push(entry.clone());
+                            } else {
+                                // Повреждённые данные можно чистить.
+                                let _ = self.recovery.remove_entry(&entry.id);
+                                failed += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(first) = restored_ids.first().copied() {
+                    let from = self.tabs.active_id();
+                    if self.tabs.activate(first) {
+                        self.reset_canvas();
+                        self.switch_route_dialog(from, Some(first));
+                    }
+                }
+                if !restored_ids.is_empty() {
+                    self.push_toast(Toast::success(format!(
+                        "Восстановлено вкладок: {}",
+                        restored_ids.len()
+                    )));
+                }
+                if failed > 0 {
+                    self.push_toast(Toast::alert(format!(
+                        "Не удалось восстановить снимков: {failed}"
+                    )));
+                }
+                if !transient_failed.is_empty() {
+                    self.push_toast(Toast::alert(format!(
+                        "Не удалось прочитать снимков: {}. Снимки сохранены для повтора.",
+                        transient_failed.len()
+                    )));
+                    self.recovery_prompt = Some(transient_failed);
+                }
+            }
+        }
+        self.recovery.reset_timer();
+        ctx.request_repaint();
+    }
+
+    /// Немедленно сохраняет настройки в `settings_path` (если путь задан).
+    /// Возвращает `true` при успешной записи или в headless-режиме без пути.
+    pub fn persist_settings_now(&mut self) -> bool {
+        let now = Instant::now();
+        match self.try_persist_settings(now) {
+            Ok(()) => true,
+            Err(message) => {
+                if !self.settings_error_reported {
+                    self.settings_error_reported = true;
+                    self.push_toast(Toast::alert(format!(
+                        "Не удалось сохранить настройки: {message}"
+                    )));
+                }
+                false
+            }
+        }
+    }
+
+    /// Пытается записать настройки; при ошибке выставляет `last_settings_save`
+    /// (троттлинг/backoff) и возвращает текст ошибки для тоста.
+    fn try_persist_settings(&mut self, now: Instant) -> Result<(), String> {
+        let Some(path) = self.settings_path.clone() else {
+            self.settings_dirty = false;
+            self.last_settings_save = Some(now);
+            self.settings_error_reported = false;
+            return Ok(());
+        };
+        self.settings.normalize();
+        self.last_settings_save = Some(now);
+        match save_settings_atomic(&path, &self.settings) {
+            Ok(()) => {
+                self.settings_dirty = false;
+                self.settings_save_backoff = SETTINGS_SAVE_INTERVAL;
+                self.settings_error_reported = false;
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -1504,11 +2080,19 @@ impl GridMapApp {
             || self.save_dialog.open
             || self.ui.shortcuts_open
             || self.ui.about_open
+            || self.ui.search_open
+            || self.ui.settings_open
+            || self.ui.export_open
+            || self.recovery_prompt.is_some()
     }
 
     fn begin_frame(&mut self, ctx: &egui::Context) {
         if let Some(maximized) = ctx.input(|input| input.viewport().maximized) {
             self.ui.maximized = maximized;
+        }
+        if !self.headless {
+            self.apply_pending_window_clamp(ctx);
+            self.capture_window_state(ctx);
         }
         if self.exit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1518,6 +2102,10 @@ impl GridMapApp {
         }
         self.poll_worker_events(ctx);
         self.handle_dropped_files(ctx);
+        if self.auto_recovery {
+            self.tick_recovery(ctx);
+        }
+        self.poll_recovery_errors();
         self.ui.encoding = self.active_encoding();
         let now = Instant::now();
         let toasts = std::mem::take(&mut self.toasts);
@@ -1531,6 +2119,9 @@ impl GridMapApp {
         if !self.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        if self.settings_path.is_some() {
+            self.save_settings_if_due(ctx);
+        }
         let title = window_title(&self.tabs);
         if title != self.last_window_title {
             self.last_window_title = title.clone();
@@ -1539,6 +2130,12 @@ impl GridMapApp {
     }
 
     fn show_modals(&mut self, ctx: &egui::Context) {
+        if let Some(entries) = self.recovery_prompt.clone() {
+            let choice = show_recovery_dialog(ctx, &entries);
+            if choice != RecoveryChoice::None {
+                self.resolve_recovery_choice(ctx, choice);
+            }
+        }
         let mut confirm_resolved = false;
         if let Some(dialog) = self.confirm.clone()
             && let Some(choice) = show_confirm_dialog(ctx, &dialog)
@@ -1605,6 +2202,223 @@ impl GridMapApp {
         if self.ui.about_open {
             let _ = show_about_dialog(ctx, &mut self.ui.about_open);
         }
+        if self.ui.settings_open {
+            let mut open = self.ui.settings_open;
+            let changed = show_settings_dialog(ctx, &mut open, &mut self.settings);
+            self.ui.settings_open = open;
+            if changed {
+                self.settings.normalize();
+                self.settings_dirty = true;
+            }
+            if !open && self.settings_dirty {
+                let _ = self.persist_settings_now();
+            }
+        }
+        if self.ui.export_open {
+            let action =
+                show_export_png_dialog(ctx, &mut self.ui.export_open, &mut self.export_scale);
+            match action {
+                ExportDialogAction::Export => {
+                    self.ui.export_open = false;
+                    self.export_active_png(ctx);
+                }
+                ExportDialogAction::Cancel => {
+                    self.ui.export_open = false;
+                }
+                ExportDialogAction::None => {}
+            }
+        }
+        // Запоминаем размеры растягиваемых модалок для settings.json.
+        let modal_sizes = capture_modal_sizes(ctx);
+        if modal_sizes != self.settings.modal_sizes {
+            self.settings.modal_sizes = modal_sizes;
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Применяет клампинг сохранённой геометрии окна к реальным рабочим областям
+    /// мониторов при первом кадре (Windows: Win32 `rcWork`; иначе fallback по
+    /// `monitor_size`).
+    fn apply_pending_window_clamp(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.window_clamp_pending else {
+            return;
+        };
+        if ctx.input(|input| input.viewport().minimized) == Some(true) {
+            return;
+        }
+        let mut monitors: Vec<crate::geometry::Rect> = monitor_work_areas();
+        if !monitors.is_empty() {
+            // Win32 отдаёт рабочие области в физических пикселях; сохранённая
+            // геометрия и `ViewportInfo` — в egui points (делим на pixels_per_point).
+            let scale = ctx.pixels_per_point();
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+            monitors = monitors
+                .into_iter()
+                .map(|rect| {
+                    crate::geometry::Rect::new(
+                        rect.x / scale,
+                        rect.y / scale,
+                        rect.width / scale,
+                        rect.height / scale,
+                    )
+                })
+                .collect();
+        } else if let Some(monitor) = ctx.input(|input| input.viewport().monitor_size)
+            && monitor.x.is_finite()
+            && monitor.y.is_finite()
+            && monitor.x > 0.0
+            && monitor.y > 0.0
+        {
+            monitors.push(crate::geometry::Rect::new(0.0, 0.0, monitor.x, monitor.y));
+        }
+        if monitors.is_empty() {
+            // Размеры мониторов ещё неизвестны — попробуем в следующем кадре.
+            return;
+        }
+        let clamped = clamp_window_state_with_monitors(&pending, &monitors);
+        self.window_clamp_pending = None;
+        if !pending.maximized && !self.ui.maximized {
+            if (clamped.x - pending.x).abs() > 0.5 || (clamped.y - pending.y).abs() > 0.5 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(
+                    clamped.x, clamped.y,
+                )));
+            }
+            if (clamped.width - pending.width).abs() > 0.5
+                || (clamped.height - pending.height).abs() > 0.5
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(
+                    clamped.width,
+                    clamped.height,
+                )));
+            }
+        }
+        if clamped != pending {
+            self.settings.window = Some(clamped);
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Снимает текущую геометрию главного окна из `ViewportInfo` в настройки.
+    fn capture_window_state(&mut self, ctx: &egui::Context) {
+        let viewport = ctx.input(|input| input.viewport().clone());
+        // Свёрнутое окно не даёт достоверной геометрии и может не сообщать
+        // maximized; ничего не трогаем, чтобы не потерять координаты/флаг.
+        if viewport.minimized == Some(true) {
+            return;
+        }
+        let maximized = viewport.maximized.unwrap_or(self.ui.maximized);
+        if let Some(value) = viewport.maximized {
+            self.ui.maximized = value;
+        }
+        let mut window = self
+            .settings
+            .window
+            .unwrap_or_else(WindowState::default_window);
+        let mut changed = false;
+        if !maximized {
+            let position = viewport
+                .outer_rect
+                .map(|rect| rect.min)
+                .or_else(|| viewport.inner_rect.map(|rect| rect.min));
+            let size = viewport
+                .inner_rect
+                .map(|rect| rect.size())
+                .or_else(|| viewport.outer_rect.map(|rect| rect.size()));
+            if let (Some(position), Some(size)) = (position, size)
+                && position.x.is_finite()
+                && position.y.is_finite()
+                && size.x.is_finite()
+                && size.y.is_finite()
+                && size.x >= 1.0
+                && size.y >= 1.0
+            {
+                let x = position.x.round();
+                let y = position.y.round();
+                let width = size.x.round();
+                let height = size.y.round();
+                if window.x != x
+                    || window.y != y
+                    || window.width != width
+                    || window.height != height
+                {
+                    window.x = x;
+                    window.y = y;
+                    window.width = width;
+                    window.height = height;
+                    changed = true;
+                }
+            }
+        }
+        if window.maximized != maximized {
+            window.maximized = maximized;
+            changed = true;
+        }
+        if changed {
+            self.settings.window = Some(window);
+            self.settings_dirty = true;
+        }
+    }
+
+    /// Автосохранение снимков грязных вкладок раз в 20 с и планирование
+    /// следующего пробуждения кадра, чтобы снимок случался и в простое.
+    fn tick_recovery(&mut self, ctx: &egui::Context) {
+        if self.recovery_prompt.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        // Запись снимков — в фоновом потоке (коалесинг по вкладке), UI не блокируется.
+        let _ = self.recovery.tick_async(now, &self.tabs);
+        if let Some(due) = self.recovery.next_due() {
+            ctx.request_repaint_after(due.saturating_duration_since(now).min(RECOVERY_INTERVAL));
+        }
+    }
+
+    /// Периодически (троттлинг с backoff при ошибке) пишет изменённые настройки
+    /// на диск и планирует следующее пробуждение кадра.
+    fn save_settings_if_due(&mut self, ctx: &egui::Context) {
+        if !self.settings_dirty || self.settings_path.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .last_settings_save
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.settings_save_backoff);
+        if due {
+            match self.try_persist_settings(now) {
+                Ok(()) => {}
+                Err(message) => {
+                    self.settings_save_backoff =
+                        (self.settings_save_backoff * 2).min(SETTINGS_SAVE_MAX_BACKOFF);
+                    if !self.settings_error_reported {
+                        self.settings_error_reported = true;
+                        self.push_toast(Toast::alert(format!(
+                            "Не удалось сохранить настройки: {message}"
+                        )));
+                    }
+                }
+            }
+        }
+        self.schedule_settings_save(ctx);
+    }
+
+    /// Планирует пробуждение кадра к моменту следующей попытки записи настроек.
+    fn schedule_settings_save(&mut self, ctx: &egui::Context) {
+        if !self.settings_dirty || self.settings_path.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let wait = self
+            .last_settings_save
+            .map(|last| {
+                self.settings_save_backoff
+                    .saturating_sub(now.saturating_duration_since(last))
+            })
+            .unwrap_or(Duration::ZERO);
+        ctx.request_repaint_after(wait.max(Duration::from_millis(50)));
     }
 }
 
@@ -1782,12 +2596,16 @@ impl eframe::App for GridMapApp {
         // модалки изолируют клавиатуру (Delete, Ctrl+Z/Y/G, инструменты, зум и т.д.).
         let modal_open = self.any_modal_open();
         let mut canvas_outcome = InputOutcome::default();
+        let mut templates_changed = false;
         {
             let Self {
                 tabs,
                 textures,
                 canvas,
                 last_viewport,
+                settings,
+                ui: app_ui,
+                pending_search_focus,
                 ..
             } = self;
             egui::CentralPanel::default()
@@ -1802,7 +2620,21 @@ impl eframe::App for GridMapApp {
                     let Some(tab) = tabs.active_mut() else {
                         return;
                     };
+                    // Runtime-зеркало настроек и UI-флагов перед обработкой ввода.
+                    canvas.show_hidden = app_ui.show_hidden;
+                    canvas.path_templates = settings.path_templates;
+                    canvas.selected_path_template = settings.selected_template_index();
+                    let templates_before = (canvas.path_templates, canvas.selected_path_template);
                     let mut outcome = InputOutcome::default();
+                    // Отложенный переход из поиска: центрируем по фактическому
+                    // viewport кадра (уже с открытым инспектором).
+                    if let Some(focus) = pending_search_focus.take() {
+                        let width = viewport.width().max(1.0);
+                        let height = viewport.height().max(1.0);
+                        tab.camera.x = width * 0.5 - focus[0] * tab.camera.zoom;
+                        tab.camera.y = height * 0.5 - focus[1] * tab.camera.zoom;
+                        outcome.repaint = true;
+                    }
                     if let Some(request) = inspector_delete.take()
                         && canvas.pending_delete.is_none()
                     {
@@ -1811,7 +2643,6 @@ impl eframe::App for GridMapApp {
                     if !modal_open && canvas.pending_delete.is_none() && tab.inline_edit.is_none() {
                         outcome.merge(handle_canvas_input_egui(&ctx, viewport, tab, canvas));
                     }
-
                     let painter = ui.painter().clone();
                     let mut overlay = CanvasOverlay::new();
                     overlay.apply_selection(&tab.selection, &tab.project);
@@ -1825,10 +2656,15 @@ impl eframe::App for GridMapApp {
                         tab_id: tab.tab_id,
                         overlay: &overlay,
                         route_highlight: tab.route_highlight.as_ref(),
+                        show_hidden: canvas.show_hidden,
                     };
                     let _frame_info = render_canvas(&painter, viewport, &render_state, textures);
                     if let Some(ghost) = &canvas.ghost {
                         paint_anchor_ghost(&painter, viewport, tab.camera, ghost);
+                    }
+                    // Компактная панель шаблонов пути при активном инструменте R.
+                    if tab.tool == Tool::Road && !modal_open && canvas.pending_delete.is_none() {
+                        outcome.merge(show_path_template_panel(&ctx, viewport, canvas));
                     }
                     show_empty_state(ui, &tab.project);
                     let inline = show_inline_editor(&ctx, viewport, tab);
@@ -1837,26 +2673,45 @@ impl eframe::App for GridMapApp {
                     if !modal_open {
                         outcome.merge(show_delete_confirmation(&ctx, tab, canvas));
                     }
+                    if (canvas.path_templates, canvas.selected_path_template) != templates_before {
+                        settings.path_templates = canvas.path_templates;
+                        settings.selected_path_template =
+                            canvas.selected_path_template.min(PATH_TEMPLATE_COUNT - 1);
+                        templates_changed = true;
+                    }
                     canvas_outcome = outcome;
                 });
+        }
+        if templates_changed {
+            self.settings_dirty = true;
         }
         panel_outcome.merge(canvas_outcome);
         self.handle_input_outcome(&ctx, panel_outcome);
 
         // 7. Калькулятор маршрутов (плавающее окно).
         let mut route_window_closed = false;
+        let mut route_rect: Option<Rect> = None;
         if self.ui.route_calculator_open && self.canvas.pending_delete.is_none() {
             let Self {
                 tabs,
                 route_dialog,
                 ui: ui_state,
+                settings,
                 ..
             } = self;
-            let state = route_dialog.get_or_insert_with(RouteDialogState::default);
+            let state = route_dialog.get_or_insert_with(|| {
+                let mut state = RouteDialogState::default();
+                if let Some(rect) = settings.calculator {
+                    state.restore_pos = Some([rect.x, rect.y]);
+                    state.restore_size = Some([rect.width, rect.height]);
+                }
+                state
+            });
             state.open = true;
             if let Some(tab) = tabs.active_mut() {
                 show_route_calculator(&ctx, state, tab);
             }
+            route_rect = state.last_rect;
             let closed = !state.open;
             if closed {
                 *route_dialog = None;
@@ -1864,11 +2719,60 @@ impl eframe::App for GridMapApp {
                 route_window_closed = true;
             }
         }
+        if let Some(rect) = route_rect
+            && rect.is_positive()
+            && rect.min.x.is_finite()
+            && rect.min.y.is_finite()
+            && rect.width().is_finite()
+            && rect.height().is_finite()
+        {
+            let next = RectState {
+                x: rect.min.x.round(),
+                y: rect.min.y.round(),
+                width: rect.width().round(),
+                height: rect.height().round(),
+            };
+            if sanitize_rect_state(&next).is_some() && self.settings.calculator != Some(next) {
+                self.settings.calculator = Some(next);
+                self.settings_dirty = true;
+            }
+        }
         if route_window_closed {
             // Закрытие окна калькулятора завершает сессии маршрутов на всех вкладках:
             // сохранённые состояния удаляются, подсветка снимается.
             self.route_dialogs.clear();
             self.clear_all_route_highlights();
+            if self.settings_dirty {
+                let _ = self.persist_settings_now();
+            }
+        }
+
+        // 7b. Палитра поиска по атласу (overlay поверх полотна).
+        if self.ui.search_open {
+            let mut search_action = SearchAction::None;
+            {
+                let Self {
+                    tabs,
+                    search_ui,
+                    ui: ui_state,
+                    ..
+                } = self;
+                if let Some(tab) = tabs.active() {
+                    search_action = show_search_palette(
+                        &ctx,
+                        &tab.project,
+                        search_ui,
+                        &mut ui_state.search_open,
+                    );
+                } else {
+                    ui_state.search_open = false;
+                }
+            }
+            match search_action {
+                SearchAction::Jump(target) => self.jump_to_search_target(&ctx, target),
+                SearchAction::Close => self.ui.search_open = false,
+                SearchAction::None => {}
+            }
         }
 
         // 8. Модальные и справочные окна, тосты.
@@ -1881,6 +2785,7 @@ impl eframe::App for GridMapApp {
 
         show_toasts(&ctx, &self.toasts);
         show_drop_overlay(&ctx);
+        self.schedule_settings_save(&ctx);
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
@@ -1890,12 +2795,25 @@ impl eframe::App for GridMapApp {
 
 /// Запускает нативное окно приложения без системных украшений.
 pub fn run() -> eframe::Result {
+    // Настройки читаются до создания окна, чтобы сразу применить его геометрию.
+    let settings = load_settings(settings_path());
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("GridMapHelper")
-        .with_inner_size([1440.0, 900.0])
-        .with_min_inner_size([1100.0, 700.0])
+        .with_inner_size([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT])
+        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
         .with_decorations(false)
         .with_drag_and_drop(true);
+    if let Some(window) = settings
+        .window
+        .and_then(|window| sanitize_window_state(&window))
+    {
+        viewport = viewport
+            .with_inner_size([window.width, window.height])
+            .with_position([window.x, window.y]);
+        if window.maximized {
+            viewport = viewport.with_maximized(true);
+        }
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -1907,7 +2825,7 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         "GridMapHelper",
         options,
-        Box::new(|cc| Ok(Box::new(GridMapApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(GridMapApp::new(cc, settings)))),
     )
 }
 
@@ -2039,6 +2957,154 @@ pub fn encoding_status_for(
         return None;
     }
     Some((stored.completed.min(stored.total), stored.total))
+}
+
+/// Эффективно скрыт ли блок (локация или заметка) с учётом наследования групп.
+fn block_effectively_hidden(project: &Project, block: &BlockRef) -> bool {
+    match block {
+        BlockRef::Location(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .is_some_and(|location| effective_location_hidden(project, location)),
+        BlockRef::Note(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .is_some_and(|note| effective_note_hidden(project, note)),
+    }
+}
+
+/// Снимает эффективно скрытые объекты с выбора вкладки и чистит подсветку
+/// скрытых путей (при выключении режима «Показать скрытые»).
+fn clear_hidden_from_tab(tab: &mut AtlasTab) {
+    let (selection_hidden, anchor_hidden, visible_blocks) = {
+        let project = &tab.project;
+        let selection_hidden = match &tab.selection {
+            Selection::None | Selection::Anchor(_) => false,
+            Selection::Location(id) => project
+                .locations
+                .iter()
+                .find(|location| &location.id == id)
+                .is_some_and(|location| effective_location_hidden(project, location)),
+            Selection::Note(id) => project
+                .notes
+                .iter()
+                .find(|note| &note.id == id)
+                .is_some_and(|note| effective_note_hidden(project, note)),
+            Selection::Path(id) => project
+                .paths
+                .iter()
+                .find(|path| &path.id == id)
+                .is_some_and(|path| effective_path_hidden(project, path)),
+            Selection::Group(id) => effective_group_hidden(project, id),
+            Selection::Multi(blocks) => blocks
+                .iter()
+                .any(|block| block_effectively_hidden(project, block)),
+        };
+        let anchor_hidden = match &tab.selection {
+            Selection::Anchor(anchor_id) => project.locations.iter().any(|location| {
+                effective_location_hidden(project, location)
+                    && location
+                        .anchors
+                        .iter()
+                        .any(|anchor| &anchor.id == anchor_id)
+            }),
+            _ => false,
+        };
+        let visible_blocks = match &tab.selection {
+            Selection::Multi(blocks) => blocks
+                .iter()
+                .filter(|block| !block_effectively_hidden(project, block))
+                .cloned()
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        (selection_hidden, anchor_hidden, visible_blocks)
+    };
+    if anchor_hidden {
+        tab.selection = Selection::None;
+    } else if selection_hidden {
+        if matches!(tab.selection, Selection::Multi(_)) {
+            tab.selection = Selection::from_blocks(visible_blocks);
+        } else {
+            tab.selection = Selection::None;
+        }
+    }
+    tab.prune_route_highlight();
+}
+
+/// Эффективно скрыта ли цель поиска (для включения показа скрытых при переходе).
+fn search_target_hidden(project: &Project, target: &SearchTarget) -> bool {
+    match target {
+        SearchTarget::Location(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .is_some_and(|location| effective_location_hidden(project, location)),
+        SearchTarget::Note(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .is_some_and(|note| effective_note_hidden(project, note)),
+        SearchTarget::Path(id) => project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .is_some_and(|path| effective_path_hidden(project, path)),
+        SearchTarget::Group(id) => effective_group_hidden(project, id),
+    }
+}
+
+/// Мировая точка фокуса цели поиска: для заметки — с измеренной высотой текста
+/// (если layout доступен), иначе — `search::target_focus`.
+fn search_target_focus(
+    ctx: &egui::Context,
+    project: &Project,
+    target: &SearchTarget,
+) -> Option<[f32; 2]> {
+    if let SearchTarget::Note(id) = target
+        && let Some(note) = project.notes.iter().find(|note| &note.id == id)
+    {
+        let width = crate::geometry::note_width(note);
+        let height = crate::canvas::layout::note_effective_height_world(ctx, note);
+        return Some([note.x + width * 0.5, note.y + height * 0.5]);
+    }
+    target_focus(project, target)
+}
+
+/// После успешной вставки/дублирования ставит в очередь AVIF-кодирование новых
+/// `Pending`-ассетов целевой вкладки и учитывает токены в прогрессе кодирования.
+///
+/// Уже готовые (дедуплицированные) ассеты `enqueue_pending` пропускает, поэтому
+/// лишних задач для них не возникает.
+fn enqueue_pasted_encodes(
+    worker_pool: &WorkerPool,
+    settings: &AppSettings,
+    encoding: &mut HashMap<TabId, EncodingProgress>,
+    tab: &mut AtlasTab,
+) {
+    let tokens =
+        worker_pool.enqueue_pending(tab.tab_id, &mut tab.assets, settings.avif_quality_f32());
+    if !tokens.is_empty() {
+        encoding.entry(tab.tab_id).or_default().total += tokens.len();
+    }
+}
+
+/// Имя файла PNG по умолчанию для экспорта: заголовок атласа без запрещённых
+/// символов с расширением `.png`.
+fn export_default_file_name(title: &str) -> String {
+    let mut name = String::new();
+    for ch in title.trim().chars() {
+        if ch.is_control() || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            name.push('_');
+        } else {
+            name.push(ch);
+        }
+    }
+    let trimmed = name.trim().trim_matches('.').trim();
+    let base = if trimmed.is_empty() { "atlas" } else { trimmed };
+    format!("{base}.png")
 }
 
 #[cfg(test)]

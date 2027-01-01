@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 
 use crate::model::{
-    AnchorId, MAX_WAYPOINTS, Path, PathId, PathRouting, PathShape, PathWaypoint, Project,
+    AnchorId, MAX_WAYPOINTS, NoteId, Path, PathId, PathRouting, PathShape, PathWaypoint, Project,
+    effective_location_hidden, effective_note_hidden,
 };
 
 use super::base::{
     ARROW_GAP, CubicCurve, EPSILON, Rect, add, anchor_world_pos_by_id, arrow_casing, arrow_core,
     cross, cubic_point, curved_arrow, distance, dot, length, lerp, location_frame_rect,
-    normalize_or_zero, scale, sub,
+    normalize_or_zero, note_rect_measured, scale, sub,
 };
 
 /// Зазор обхода чужих локаций сверх рамки изображения (мировые px).
@@ -362,8 +363,16 @@ pub fn resolved_waypoint_positions(
 }
 
 /// Геометрия пути по проекту: находит якоря A/B и препятствия `Around`
-/// (рамки всех локаций, кроме локаций source и target). `None`, если якорь не найден.
-pub fn path_geometry(project: &Project, path: &Path) -> Option<PathGeometry> {
+/// (рамки эффективно видимых чужих локаций и прямоугольники эффективно видимых
+/// заметок с высотой из `note_heights` или оценкой [`super::base::note_rect`]).
+/// `None`, если якорь не найден.
+///
+/// `note_heights = None` использует оценку высоты заметок.
+pub fn path_geometry_with_note_heights(
+    project: &Project,
+    path: &Path,
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> Option<PathGeometry> {
     let a = anchor_world_pos_by_id(project, &path.from)?;
     let b = anchor_world_pos_by_id(project, &path.to)?;
     if path.routing == PathRouting::Over {
@@ -371,31 +380,59 @@ pub fn path_geometry(project: &Project, path: &Path) -> Option<PathGeometry> {
     }
     let from_index = location_index_of_anchor(project, &path.from)?;
     let to_index = location_index_of_anchor(project, &path.to)?;
-    let obstacles: Vec<Rect> = project
+    let mut obstacles: Vec<Rect> = project
         .locations
         .iter()
         .enumerate()
-        .filter(|(index, _)| *index != from_index && *index != to_index)
+        .filter(|(index, location)| {
+            *index != from_index
+                && *index != to_index
+                && !effective_location_hidden(project, location)
+        })
         .map(|(_, location)| location_frame_rect(location))
         .collect();
+    obstacles.extend(
+        project
+            .notes
+            .iter()
+            .filter(|note| !effective_note_hidden(project, note))
+            .map(|note| note_rect_measured(note, note_heights)),
+    );
     Some(path_geometry_with_obstacles(a, b, path, &obstacles))
+}
+
+/// Геометрия пути по проекту без измеренных высот заметок (оценка [`super::base::note_rect`]).
+pub fn path_geometry(project: &Project, path: &Path) -> Option<PathGeometry> {
+    path_geometry_with_note_heights(project, path, None)
+}
+
+/// Геометрии всех путей проекта с измеренными высотами заметок (пути с
+/// несуществующими якорями пропускаются).
+pub(crate) fn all_path_geometries_with_note_heights(
+    project: &Project,
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> HashMap<PathId, PathGeometry> {
+    project
+        .paths
+        .iter()
+        .filter_map(|path| {
+            path_geometry_with_note_heights(project, path, note_heights)
+                .map(|geometry| (path.id.clone(), geometry))
+        })
+        .collect()
 }
 
 /// Геометрии всех путей проекта (пути с несуществующими якорями пропускаются).
 pub(crate) fn all_path_geometries(project: &Project) -> HashMap<PathId, PathGeometry> {
-    project
-        .paths
-        .iter()
-        .filter_map(|path| path_geometry(project, path).map(|geometry| (path.id.clone(), geometry)))
-        .collect()
+    all_path_geometries_with_note_heights(project, None)
 }
 
 /// Геометрия пути между мировыми точками `a` и `b` с явными препятствиями.
 ///
-/// `obstacles` — рамки чужих локаций в мире (изображение + `FRAME_PAD`, например
-/// [`location_frame_rect`]); для `Around` они расширяются на `ROUTE_CLEARANCE` и
-/// радиус сглаживания формы. Локации source/target вызывающий код исключает сам
-/// (это делает [`path_geometry`]).
+/// `obstacles` — прямоугольники чужих локаций (изображение + `FRAME_PAD`, например
+/// [`location_frame_rect`]) и заметок в мире; для `Around` они расширяются на
+/// `ROUTE_CLEARANCE` и радиус сглаживания формы. Локации source/target вызывающий
+/// код исключает сам (это делает [`path_geometry_with_note_heights`]).
 pub fn path_geometry_with_obstacles(
     a: [f32; 2],
     b: [f32; 2],

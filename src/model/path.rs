@@ -62,6 +62,12 @@ pub struct Path {
     pub description: String,
     #[serde(default = "default_path_z")]
     pub z_index: i32,
+    /// Путь скрыт (наследуется от скрытых локаций концов).
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub hidden: bool,
+    /// Путь заблокирован для изменений.
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub locked: bool,
 }
 
 /// Точка-изгиб пути в координатах относительно хорды A→B.

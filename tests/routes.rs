@@ -518,3 +518,95 @@ fn large_graph_routes_and_matrix_are_fast_and_correct() {
         "150 locations / 400 paths took {elapsed:?}"
     );
 }
+
+#[test]
+fn parallel_paths_and_visible_project_filtering_work_end_to_end() {
+    let mut bidi = path("way-bidi", "pin-a", "pin-b", 12.0);
+    bidi.bidirectional = true;
+    let atlas = project(
+        "Параллельные и скрытые",
+        vec![
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-a", 0.3, 0.3), anchor("pin-a2", 0.7, 0.7)],
+            ),
+            location(
+                "loc-b",
+                200.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-b", 0.3, 0.3), anchor("pin-b2", 0.7, 0.7)],
+            ),
+        ],
+        vec![
+            path("way-fast", "pin-a", "pin-b", 5.0),
+            path("way-alt-anchor", "pin-a2", "pin-b2", 8.0),
+            bidi,
+            path("way-slow", "pin-a", "pin-b", 30.0),
+        ],
+        Vec::new(),
+    );
+
+    let graph = RouteGraph::from_project(&atlas);
+    assert_eq!(graph.edges.len(), 5, "four parallel + one reverse edge");
+    let routes = alternative_routes(&graph, &loc("loc-a"), &loc("loc-b")).expect("routes exist");
+    assert_eq!(
+        routes
+            .iter()
+            .map(|route| (route.path_ids(), route.total_hours))
+            .collect::<Vec<_>>(),
+        vec![
+            (vec![way("way-fast")], 5.0),
+            (vec![way("way-alt-anchor")], 8.0),
+            (vec![way("way-bidi")], 12.0),
+            (vec![way("way-slow")], 30.0),
+        ]
+    );
+    assert_eq!(
+        shortest_route(&graph, &loc("loc-a"), &loc("loc-b"))
+            .expect("shortest exists")
+            .path_ids(),
+        vec![way("way-fast")]
+    );
+    let matrix = CostMatrix::from_project(&atlas);
+    assert_eq!(matrix.cost(&loc("loc-a"), &loc("loc-b")), Some(5.0));
+    assert_eq!(
+        matrix.cost(&loc("loc-b"), &loc("loc-a")),
+        Some(12.0),
+        "reverse edge comes from the bidirectional parallel path"
+    );
+
+    // Скрытый путь быстрее видимого, но калькулятор/матрица получают visible_project.
+    let mut hidden = path("way-hidden", "pin-a", "pin-b", 0.5);
+    hidden.hidden = true;
+    let mut with_hidden = atlas.clone();
+    with_hidden.paths.push(hidden);
+    assert_eq!(
+        CostMatrix::from_project(&with_hidden).cost(&loc("loc-a"), &loc("loc-b")),
+        Some(0.5),
+        "unfiltered graph would use the hidden path"
+    );
+    let visible = visible_project(&with_hidden);
+    assert!(
+        visible
+            .paths
+            .iter()
+            .all(|path| path.id != way("way-hidden"))
+    );
+    let visible_graph = RouteGraph::from_project(&visible);
+    assert_eq!(
+        alternative_routes(&visible_graph, &loc("loc-a"), &loc("loc-b"))
+            .expect("visible routes exist")[0]
+            .path_ids(),
+        vec![way("way-fast")]
+    );
+    assert_eq!(
+        CostMatrix::from_project(&visible).cost(&loc("loc-a"), &loc("loc-b")),
+        Some(5.0)
+    );
+}

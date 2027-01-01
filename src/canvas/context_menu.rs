@@ -24,12 +24,14 @@ use crate::app::state::{
     BlockRef, InlineTarget, SelectModifiers, Selection, Toast, Tool, group_of_block,
 };
 use crate::app::tab::AtlasTab;
-use crate::geometry::hit_test::{HitTarget, hit_test_with_labels_and_note_heights};
+use crate::geometry::hit_test::{HitTarget, hit_test_with_labels_note_heights_and_hidden};
 use crate::geometry::labels::PathLabel;
 use crate::geometry::{anchor_world_pos_by_id, default_waypoints};
 use crate::model::{
     AnchorId, GroupId, LocationId, MAX_GROUPS, MAX_WAYPOINTS, NoteId, NoteTone, PathId,
-    PathRouting, PathShape, Project,
+    PathRouting, PathShape, Project, effective_group_hidden, effective_group_locked,
+    effective_location_hidden, effective_location_locked, effective_note_hidden,
+    effective_note_locked, effective_path_hidden, effective_path_locked,
 };
 use crate::theme::FontRole;
 use crate::theme::palette::ATLAS_MASTER;
@@ -145,6 +147,22 @@ pub enum ContextCommand {
     DeletePath(PathId),
     /// «Удалить заметку».
     DeleteNote(NoteId),
+    /// «Скрыть»/«Показать» локацию → `set_location_hidden`.
+    SetLocationHidden(LocationId, bool),
+    /// «Заблокировать»/«Разблокировать» локацию → `set_location_locked`.
+    SetLocationLocked(LocationId, bool),
+    /// «Скрыть»/«Показать» путь → `set_path_hidden`.
+    SetPathHidden(PathId, bool),
+    /// «Заблокировать»/«Разблокировать» путь → `set_path_locked`.
+    SetPathLocked(PathId, bool),
+    /// «Скрыть»/«Показать» заметку → `set_note_hidden`.
+    SetNoteHidden(NoteId, bool),
+    /// «Заблокировать»/«Разблокировать» заметку → `set_note_locked`.
+    SetNoteLocked(NoteId, bool),
+    /// «Скрыть»/«Показать» группу → `set_group_hidden`.
+    SetGroupHidden(GroupId, bool),
+    /// «Заблокировать»/«Разблокировать» группу → `set_group_locked`.
+    SetGroupLocked(GroupId, bool),
     /// «Создать заметку здесь» — мировая точка правого клика.
     CreateNoteAt {
         /// Мировые координаты левого верхнего угла новой заметки.
@@ -645,6 +663,69 @@ fn layer_items() -> Vec<ContextMenuItem> {
     ]
 }
 
+/// Пункты «Скрыть/Показать» и «Заблокировать/Разблокировать» для одиночных целей
+/// и групп по ЭФФЕКТИВНЫМ флагам (с учётом групп-предков). Если `hidden_hint`
+/// задан, пункт скрытия отключается с этой подсказкой (путь скрыт локацией-концом).
+fn visibility_lock_items(
+    effective_hidden: bool,
+    effective_locked: bool,
+    hidden_command: ContextCommand,
+    locked_command: ContextCommand,
+    hidden_hint: Option<&str>,
+) -> [ContextMenuItem; 2] {
+    let mut hide = ContextMenuItem::action(
+        if effective_hidden {
+            "Показать"
+        } else {
+            "Скрыть"
+        },
+        hidden_command,
+    );
+    if let Some(hint) = hidden_hint {
+        hide = hide.enabled(false).hint(hint);
+    }
+    let lock = ContextMenuItem::action(
+        if effective_locked {
+            "Разблокировать"
+        } else {
+            "Заблокировать"
+        },
+        locked_command,
+    );
+    [hide, lock]
+}
+
+/// Есть ли в наборе блоков эффективно заблокированный (для мультивыделения/меню полотна).
+fn blocks_any_locked(project: &Project, blocks: &[BlockRef]) -> bool {
+    blocks.iter().any(|block| match block {
+        BlockRef::Location(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .is_some_and(|location| effective_location_locked(project, location)),
+        BlockRef::Note(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .is_some_and(|note| effective_note_locked(project, note)),
+    })
+}
+
+/// Отключает все пункты-действия/переключатели при эффективной блокировке объекта.
+fn lock_items(items: &mut [ContextMenuItem], locked: bool) {
+    if !locked {
+        return;
+    }
+    for item in items {
+        if matches!(
+            item.kind,
+            ContextMenuItemKind::Action | ContextMenuItemKind::Choice
+        ) {
+            item.enabled = false;
+        }
+    }
+}
+
 /// Общая группа всех перечисленных блоков (если она одна и существует).
 fn common_group_of_blocks(project: &Project, blocks: &[BlockRef]) -> Option<GroupId> {
     let mut common: Option<GroupId> = None;
@@ -713,27 +794,45 @@ fn location_menu(project: &Project, id: &LocationId, selection: &Selection) -> C
     let Some(location) = project.locations.iter().find(|item| &item.id == id) else {
         return canvas_menu(project, [0.0, 0.0], selection);
     };
-    let mut items = vec![
-        ContextMenuItem::action("Открыть свойства", ContextCommand::OpenProperties),
-        ContextMenuItem::action("Переименовать", ContextCommand::RenameLocation(id.clone()))
-            .hint("табличка"),
-        ContextMenuItem::action(
-            "Добавить точку привязки",
-            ContextCommand::AddAnchorMode(id.clone()),
-        ),
-        ContextMenuItem::separator(),
-    ];
-    items.extend(layer_items());
-    let member_group = group_of_block(project, &BlockRef::Location(id.clone()));
-    items.extend(block_group_items(project, member_group, selection));
+    let effective_hidden = effective_location_hidden(project, location);
+    let locked = effective_location_locked(project, location);
+    let mut items = vec![ContextMenuItem::action(
+        "Открыть свойства",
+        ContextCommand::OpenProperties,
+    )];
+    items.extend(visibility_lock_items(
+        effective_hidden,
+        locked,
+        ContextCommand::SetLocationHidden(id.clone(), !effective_hidden),
+        ContextCommand::SetLocationLocked(id.clone(), !locked),
+        None,
+    ));
     items.push(ContextMenuItem::separator());
-    items.push(
+    let mut rename =
+        ContextMenuItem::action("Переименовать", ContextCommand::RenameLocation(id.clone()))
+            .hint("табличка");
+    let mut add_anchor = ContextMenuItem::action(
+        "Добавить точку привязки",
+        ContextCommand::AddAnchorMode(id.clone()),
+    );
+    if effective_hidden {
+        rename = rename.enabled(false).hint("Сначала покажите объект");
+        add_anchor = add_anchor.enabled(false).hint("Сначала покажите объект");
+    }
+    let mut editing = vec![rename, add_anchor, ContextMenuItem::separator()];
+    editing.extend(layer_items());
+    let member_group = group_of_block(project, &BlockRef::Location(id.clone()));
+    editing.extend(block_group_items(project, member_group, selection));
+    editing.push(ContextMenuItem::separator());
+    editing.push(
         ContextMenuItem::action(
             "Удалить локацию",
             ContextCommand::DeleteLocation(id.clone()),
         )
         .danger(),
     );
+    lock_items(&mut editing, locked);
+    items.extend(editing);
     ContextMenuModel {
         target: ContextTarget::Location(id.clone()),
         name: display_name(&location.title, "Без названия"),
@@ -742,17 +841,26 @@ fn location_menu(project: &Project, id: &LocationId, selection: &Selection) -> C
 }
 
 fn anchor_menu(project: &Project, id: &AnchorId) -> ContextMenuModel {
-    let Some((_, anchor)) = crate::geometry::find_anchor(project, id) else {
+    let Some((location, anchor)) = crate::geometry::find_anchor(project, id) else {
         return canvas_menu(project, [0.0, 0.0], &Selection::None);
     };
+    let locked = effective_location_locked(project, location);
+    let hidden = effective_location_hidden(project, location);
+    let delete_enabled = !locked;
+    let mut start_path = ContextMenuItem::action(
+        "Провести путь отсюда",
+        ContextCommand::StartPathFrom(id.clone()),
+    );
+    if hidden {
+        start_path = start_path.enabled(false).hint("Сначала покажите объект");
+    }
     let items = vec![
         ContextMenuItem::action("Открыть свойства", ContextCommand::OpenProperties),
-        ContextMenuItem::action(
-            "Провести путь отсюда",
-            ContextCommand::StartPathFrom(id.clone()),
-        ),
+        start_path,
         ContextMenuItem::separator(),
-        ContextMenuItem::action("Удалить точку", ContextCommand::DeleteAnchor(id.clone())).danger(),
+        ContextMenuItem::action("Удалить точку", ContextCommand::DeleteAnchor(id.clone()))
+            .enabled(delete_enabled)
+            .danger(),
     ];
     ContextMenuModel {
         target: ContextTarget::Anchor(id.clone()),
@@ -765,8 +873,37 @@ fn path_menu(project: &Project, id: &PathId) -> ContextMenuModel {
     let Some(path) = project.paths.iter().find(|item| &item.id == id) else {
         return canvas_menu(project, [0.0, 0.0], &Selection::None);
     };
-    let mut items = vec![
-        ContextMenuItem::action("Открыть свойства", ContextCommand::OpenProperties),
+    let effective_hidden = effective_path_hidden(project, path);
+    let locked = effective_path_locked(project, path);
+    let endpoint_hint = actions::path_hidden_endpoint(project, path).map(|location_id| {
+        let title = project
+            .locations
+            .iter()
+            .find(|location| location.id == location_id)
+            .map(|location| {
+                let trimmed = location.title.trim();
+                if trimmed.is_empty() {
+                    "Без названия"
+                } else {
+                    trimmed
+                }
+            })
+            .unwrap_or("Без названия");
+        format!("Скрыт вместе с локацией «{title}»")
+    });
+    let mut items = vec![ContextMenuItem::action(
+        "Открыть свойства",
+        ContextCommand::OpenProperties,
+    )];
+    items.extend(visibility_lock_items(
+        effective_hidden,
+        locked,
+        ContextCommand::SetPathHidden(id.clone(), !effective_hidden),
+        ContextCommand::SetPathLocked(id.clone(), !locked),
+        endpoint_hint.as_deref(),
+    ));
+    items.push(ContextMenuItem::separator());
+    let mut editing = vec![
         ContextMenuItem::section("Форма линии"),
         ContextMenuItem::choice(
             "Изгибистая",
@@ -823,21 +960,23 @@ fn path_menu(project: &Project, id: &PathId) -> ContextMenuModel {
         } else {
             path.waypoints.len()
         };
-        items.push(
+        editing.push(
             ContextMenuItem::action("Добавить изгиб", ContextCommand::AddWaypoint(id.clone()))
                 .enabled(effective_waypoints < MAX_WAYPOINTS),
         );
-        items.push(
+        editing.push(
             ContextMenuItem::action("Сбросить изгиб", ContextCommand::ResetWaypoints(id.clone()))
                 .enabled(!path.waypoints.is_empty()),
         );
     }
-    items.push(ContextMenuItem::separator());
-    items.extend(layer_items());
-    items.push(ContextMenuItem::separator());
-    items.push(
+    editing.push(ContextMenuItem::separator());
+    editing.extend(layer_items());
+    editing.push(ContextMenuItem::separator());
+    editing.push(
         ContextMenuItem::action("Удалить путь", ContextCommand::DeletePath(id.clone())).danger(),
     );
+    lock_items(&mut editing, locked);
+    items.extend(editing);
     let name = display_name(&path.name, "Без названия");
     let label = if path.duration.trim().is_empty() {
         name
@@ -855,12 +994,29 @@ fn note_menu(project: &Project, id: &NoteId, selection: &Selection) -> ContextMe
     let Some(note) = project.notes.iter().find(|item| &item.id == id) else {
         return canvas_menu(project, [0.0, 0.0], selection);
     };
-    let mut items = vec![
-        ContextMenuItem::action("Открыть свойства", ContextCommand::OpenProperties),
-        ContextMenuItem::action(
-            "Редактировать заголовок",
-            ContextCommand::EditNoteTitle(id.clone()),
-        ),
+    let effective_hidden = effective_note_hidden(project, note);
+    let locked = effective_note_locked(project, note);
+    let mut items = vec![ContextMenuItem::action(
+        "Открыть свойства",
+        ContextCommand::OpenProperties,
+    )];
+    items.extend(visibility_lock_items(
+        effective_hidden,
+        locked,
+        ContextCommand::SetNoteHidden(id.clone(), !effective_hidden),
+        ContextCommand::SetNoteLocked(id.clone(), !locked),
+        None,
+    ));
+    items.push(ContextMenuItem::separator());
+    let mut edit_title = ContextMenuItem::action(
+        "Редактировать заголовок",
+        ContextCommand::EditNoteTitle(id.clone()),
+    );
+    if effective_hidden {
+        edit_title = edit_title.enabled(false).hint("Сначала покажите объект");
+    }
+    let mut editing = vec![
+        edit_title,
         ContextMenuItem::section("Тон заметки"),
         ContextMenuItem::choice(
             "Пергамент",
@@ -880,20 +1036,20 @@ fn note_menu(project: &Project, id: &NoteId, selection: &Selection) -> ContextMe
         ContextMenuItem::separator(),
     ];
     if note.attachment.is_some() {
-        items.push(ContextMenuItem::action(
+        editing.push(ContextMenuItem::action(
             "Открепить",
             ContextCommand::DetachNote(id.clone()),
         ));
     }
     if !project.locations.is_empty() {
-        items.push(ContextMenuItem::section("Прикрепить к…"));
+        editing.push(ContextMenuItem::section("Прикрепить к…"));
         let attached_to = note
             .attachment
             .as_ref()
             .map(|attachment| &attachment.location_id);
         for location in &project.locations {
             let active = attached_to == Some(&location.id);
-            items.push(
+            editing.push(
                 ContextMenuItem::choice(
                     display_name(&location.title, "Без названия"),
                     ContextCommand::AttachNote {
@@ -906,14 +1062,16 @@ fn note_menu(project: &Project, id: &NoteId, selection: &Selection) -> ContextMe
             );
         }
     }
-    items.push(ContextMenuItem::separator());
-    items.extend(layer_items());
+    editing.push(ContextMenuItem::separator());
+    editing.extend(layer_items());
     let member_group = group_of_block(project, &BlockRef::Note(id.clone()));
-    items.extend(block_group_items(project, member_group, selection));
-    items.push(ContextMenuItem::separator());
-    items.push(
+    editing.extend(block_group_items(project, member_group, selection));
+    editing.push(ContextMenuItem::separator());
+    editing.push(
         ContextMenuItem::action("Удалить заметку", ContextCommand::DeleteNote(id.clone())).danger(),
     );
+    lock_items(&mut editing, locked);
+    items.extend(editing);
     ContextMenuModel {
         target: ContextTarget::Note(id.clone()),
         name: display_name(&note.title, "Без названия"),
@@ -925,17 +1083,32 @@ fn group_menu(project: &Project, id: &GroupId) -> ContextMenuModel {
     let Some(group) = project.groups.iter().find(|item| &item.id == id) else {
         return canvas_menu(project, [0.0, 0.0], &Selection::None);
     };
-    let mut items = vec![
-        ContextMenuItem::action("Свойства группы", ContextCommand::OpenProperties),
+    let effective_hidden = effective_group_hidden(project, id);
+    let locked = effective_group_locked(project, id);
+    let mut items = vec![ContextMenuItem::action(
+        "Свойства группы",
+        ContextCommand::OpenProperties,
+    )];
+    items.extend(visibility_lock_items(
+        effective_hidden,
+        locked,
+        ContextCommand::SetGroupHidden(id.clone(), !effective_hidden),
+        ContextCommand::SetGroupLocked(id.clone(), !locked),
+        None,
+    ));
+    items.push(ContextMenuItem::separator());
+    let mut editing = vec![
         ContextMenuItem::action("Переименовать", ContextCommand::RenameGroup(id.clone())),
         ContextMenuItem::separator(),
     ];
-    items.extend(layer_items());
-    items.push(ContextMenuItem::separator());
-    items.push(ContextMenuItem::action(
+    editing.extend(layer_items());
+    editing.push(ContextMenuItem::separator());
+    editing.push(ContextMenuItem::action(
         "Разгруппировать",
         ContextCommand::Ungroup(id.clone()),
     ));
+    lock_items(&mut editing, locked);
+    items.extend(editing);
     ContextMenuModel {
         target: ContextTarget::Group(id.clone()),
         name: display_name(&group.name, "Группа"),
@@ -947,22 +1120,26 @@ fn multi_menu(project: &Project, blocks: &[BlockRef]) -> ContextMenuModel {
     let mut unique = blocks.to_vec();
     unique.sort();
     unique.dedup();
+    let any_locked = blocks_any_locked(project, &unique);
     let mut items = vec![
         ContextMenuItem::action("Открыть свойства", ContextCommand::OpenProperties),
         ContextMenuItem::separator(),
     ];
-    items.extend(layer_items());
-    items.push(ContextMenuItem::separator());
+    let mut editing = Vec::new();
+    editing.extend(layer_items());
+    editing.push(ContextMenuItem::separator());
     if let Some(group_id) = common_group_of_blocks(project, &unique) {
-        items.push(ContextMenuItem::action(
+        editing.push(ContextMenuItem::action(
             "Разгруппировать",
             ContextCommand::Ungroup(group_id),
         ));
     }
-    items.push(
+    editing.push(
         ContextMenuItem::action("Сгруппировать", ContextCommand::GroupSelection)
             .enabled(project.groups.len() < MAX_GROUPS),
     );
+    lock_items(&mut editing, any_locked);
+    items.extend(editing);
     ContextMenuModel {
         target: ContextTarget::Multi(unique.clone()),
         name: blocks_count_label(unique.len()),
@@ -988,9 +1165,26 @@ fn canvas_menu(project: &Project, world: [f32; 2], selection: &Selection) -> Con
             | Selection::Group(_)
             | Selection::Multi(_)
     );
+    let selection_blocks = selection.blocks(project);
+    let mut any_locked = blocks_any_locked(project, &selection_blocks);
+    match selection {
+        Selection::Path(id) => {
+            any_locked |= project
+                .paths
+                .iter()
+                .find(|path| &path.id == id)
+                .is_some_and(|path| effective_path_locked(project, path));
+        }
+        Selection::Group(id) => {
+            any_locked |= effective_group_locked(project, id);
+        }
+        _ => {}
+    }
     if has_layer_target {
         items.push(ContextMenuItem::separator());
-        items.extend(layer_items());
+        let mut layer = layer_items();
+        lock_items(&mut layer, any_locked);
+        items.extend(layer);
     }
     let mut group_actions = Vec::new();
     if let Some(group_id) = selection_group_id(project, selection) {
@@ -999,13 +1193,14 @@ fn canvas_menu(project: &Project, world: [f32; 2], selection: &Selection) -> Con
             ContextCommand::Ungroup(group_id),
         ));
     }
-    if matches!(selection, Selection::Multi(_)) && selection.blocks(project).len() >= 2 {
+    if matches!(selection, Selection::Multi(_)) && selection_blocks.len() >= 2 {
         group_actions.push(
             ContextMenuItem::action("Сгруппировать", ContextCommand::GroupSelection)
                 .enabled(project.groups.len() < MAX_GROUPS),
         );
     }
     if !group_actions.is_empty() {
+        lock_items(&mut group_actions, any_locked);
         items.push(ContextMenuItem::separator());
         items.push(ContextMenuItem::section("Группа"));
         items.extend(group_actions);
@@ -1093,6 +1288,20 @@ pub fn context_target_for_click_with_note_heights(
     labels: &[PathLabel],
     note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> ContextTarget {
+    context_target_for_click_with_metrics(tab, world, modifiers, labels, note_heights, false)
+}
+
+/// То же, что [`context_target_for_click_with_note_heights`], с учётом режима
+/// показа скрытых объектов `show_hidden`.
+#[must_use]
+pub fn context_target_for_click_with_metrics(
+    tab: &mut AtlasTab,
+    world: [f32; 2],
+    modifiers: SelectModifiers,
+    labels: &[PathLabel],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+    show_hidden: bool,
+) -> ContextTarget {
     let selected_location = match &tab.selection {
         Selection::Location(id) => Some(id.clone()),
         _ => None,
@@ -1101,13 +1310,14 @@ pub fn context_target_for_click_with_note_heights(
         Selection::Path(id) => Some(id.clone()),
         _ => None,
     };
-    let hit = hit_test_with_labels_and_note_heights(
+    let hit = hit_test_with_labels_note_heights_and_hidden(
         &tab.project,
         world,
         selected_location.as_ref(),
         selected_path.as_ref(),
         labels,
         note_heights,
+        show_hidden,
     );
     let block = match hit {
         Some(HitTarget::ResizeHandle { location_id }) => Some(BlockRef::Location(location_id)),
@@ -1192,22 +1402,28 @@ pub fn apply_context_command(
             }
         }
         ContextCommand::StartPathFrom(anchor_id) => {
-            let exists = tab
+            let location = tab
                 .project
                 .locations
                 .iter()
-                .any(|location| location.anchors.iter().any(|anchor| anchor.id == anchor_id));
-            if exists {
-                tab.click_anchor(anchor_id.clone());
-                tab.tool = Tool::Road;
-                state.clear_tool_transients();
-                state.draft = Some(DraftPath {
-                    from: anchor_id,
-                    to_anchor: None,
-                    cursor_world: None,
-                });
+                .find(|location| location.anchors.iter().any(|anchor| anchor.id == anchor_id));
+            let Some(location) = location else {
+                return outcome;
+            };
+            if effective_location_hidden(&tab.project, location) {
+                outcome.toast = Some(Toast::alert("Сначала покажите объект"));
                 outcome.repaint = true;
+                return outcome;
             }
+            tab.click_anchor(anchor_id.clone());
+            tab.tool = Tool::Road;
+            state.clear_tool_transients();
+            state.draft = Some(DraftPath {
+                from: anchor_id,
+                to_anchor: None,
+                cursor_world: None,
+            });
+            outcome.repaint = true;
         }
         ContextCommand::SetPathShape(path_id, shape) => {
             outcome.repaint = actions::set_path_shape(tab, &path_id, shape);
@@ -1289,6 +1505,30 @@ pub fn apply_context_command(
                 outcome.repaint = true;
                 outcome.toast = Some(Toast::success("Заметка удалена"));
             }
+        }
+        ContextCommand::SetLocationHidden(location_id, hidden) => {
+            outcome.repaint = actions::set_location_hidden_effective(tab, &location_id, hidden);
+        }
+        ContextCommand::SetLocationLocked(location_id, locked) => {
+            outcome.repaint = actions::set_location_locked_effective(tab, &location_id, locked);
+        }
+        ContextCommand::SetPathHidden(path_id, hidden) => {
+            outcome.repaint = actions::set_path_hidden_effective(tab, &path_id, hidden);
+        }
+        ContextCommand::SetPathLocked(path_id, locked) => {
+            outcome.repaint = actions::set_path_locked_effective(tab, &path_id, locked);
+        }
+        ContextCommand::SetNoteHidden(note_id, hidden) => {
+            outcome.repaint = actions::set_note_hidden_effective(tab, &note_id, hidden);
+        }
+        ContextCommand::SetNoteLocked(note_id, locked) => {
+            outcome.repaint = actions::set_note_locked_effective(tab, &note_id, locked);
+        }
+        ContextCommand::SetGroupHidden(group_id, hidden) => {
+            outcome.repaint = actions::set_group_hidden_effective(tab, &group_id, hidden);
+        }
+        ContextCommand::SetGroupLocked(group_id, locked) => {
+            outcome.repaint = actions::set_group_locked_effective(tab, &group_id, locked);
         }
         ContextCommand::CreateNoteAt { world } => {
             if let Some(note_id) = actions::add_note(tab, world[0], world[1]) {

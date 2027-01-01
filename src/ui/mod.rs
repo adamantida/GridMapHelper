@@ -9,6 +9,8 @@ pub mod inspector;
 pub mod modals;
 pub mod route_calculator;
 pub mod save_dialog;
+pub mod search;
+pub mod settings_dialog;
 pub mod top_bar;
 pub(crate) mod widgets;
 pub mod window_chrome;
@@ -18,9 +20,10 @@ pub use inspector::{
     ledger_stats, show_inspector, show_inspector_panel,
 };
 pub use modals::{
-    ConfirmChoice, EMPTY_ATLAS_HINT, EMPTY_ATLAS_TITLE, EmptyState, ErrorDialog, empty_state,
-    show_about_dialog, show_confirm_dialog, show_drop_overlay, show_empty_state, show_error_dialog,
-    show_shortcuts_dialog, show_toasts,
+    ConfirmChoice, EMPTY_ATLAS_HINT, EMPTY_ATLAS_TITLE, EmptyState, ErrorDialog,
+    ExportDialogAction, capture_modal_sizes, empty_state, restore_modal_sizes, show_about_dialog,
+    show_confirm_dialog, show_drop_overlay, show_empty_state, show_error_dialog,
+    show_export_png_dialog, show_recovery_dialog, show_shortcuts_dialog, show_toasts,
 };
 pub use route_calculator::{
     RouteDialogState, RouteTab, RoutesEmptyState, format_hours, format_hours_days,
@@ -34,6 +37,8 @@ pub use save_dialog::{
     plan_save_for_tabs, save_path_preview, save_tab_to, shorten_path, show_save_dialog,
     validate_save_folder, validate_save_name,
 };
+pub use search::*;
+pub use settings_dialog::show_settings_dialog;
 pub use top_bar::{TOP_BAR_HEIGHT, save_state_label, show_top_bar, status_kind, status_text};
 pub use window_chrome::{
     CHROME_HEIGHT, ChromeAction, projects_dir, show_resize_borders, window_chrome, window_title,

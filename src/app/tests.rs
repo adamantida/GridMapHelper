@@ -62,6 +62,8 @@ fn sample_project() -> Project {
                 ],
                 z_index: 0,
                 group_id: None,
+                hidden: false,
+                locked: false,
             },
             Location {
                 id: loc_id("loc-b"),
@@ -80,6 +82,8 @@ fn sample_project() -> Project {
                 }],
                 z_index: 0,
                 group_id: None,
+                hidden: false,
+                locked: false,
             },
         ],
         paths: vec![Path {
@@ -97,6 +101,8 @@ fn sample_project() -> Project {
             waypoints: Vec::new(),
             description: "Караванная дорога.".to_owned(),
             z_index: DEFAULT_PATH_Z,
+            hidden: false,
+            locked: false,
         }],
         notes: vec![
             Note {
@@ -111,6 +117,8 @@ fn sample_project() -> Project {
                 z_index: 0,
                 group_id: None,
                 attachment: None,
+                hidden: false,
+                locked: false,
             },
             Note {
                 id: note_id("note-2"),
@@ -124,6 +132,8 @@ fn sample_project() -> Project {
                 z_index: 0,
                 group_id: None,
                 attachment: None,
+                hidden: false,
+                locked: false,
             },
         ],
         groups: Vec::new(),
@@ -232,6 +242,8 @@ fn max_locations_project() -> Project {
             anchors: Vec::new(),
             z_index: DEFAULT_BLOCK_Z,
             group_id: None,
+            hidden: false,
+            locked: false,
         });
     }
     Project {
@@ -258,6 +270,8 @@ fn max_notes_project() -> Project {
             z_index: DEFAULT_BLOCK_Z,
             group_id: None,
             attachment: None,
+            hidden: false,
+            locked: false,
         });
     }
     Project {
@@ -291,6 +305,8 @@ fn max_anchors_and_paths_project() -> Project {
         anchors,
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
+        hidden: false,
+        locked: false,
     };
     let mut paths = Vec::with_capacity(MAX_PATHS);
     'outer: for from in 0..MAX_ANCHORS_PER_LOCATION {
@@ -314,6 +330,8 @@ fn max_anchors_and_paths_project() -> Project {
                 waypoints: Vec::new(),
                 description: String::new(),
                 z_index: DEFAULT_PATH_Z,
+                hidden: false,
+                locked: false,
             });
         }
     }
@@ -334,6 +352,9 @@ fn max_groups_project() -> Project {
             id: GroupId::from(format!("grp-max-{index}")),
             name: format!("Группа {index}"),
             color: GROUP_COLOR_CYCLE[index % GROUP_COLOR_CYCLE.len()],
+            parent_id: None,
+            hidden: false,
+            locked: false,
         });
     }
     project.groups = groups;
@@ -546,6 +567,8 @@ fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
         dy: 2.0,
         moved: true,
         start_height: 0.0,
+        start_u: 0.0,
+        start_v: 0.0,
     });
     tab.inline_edit = Some(InlineEdit {
         target: InlineTarget::PathName(path_id("way-1")),
@@ -559,7 +582,7 @@ fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
     assert!(tab.undo());
     assert!(tab.drag.is_none());
     assert!(tab.inline_edit.is_none());
-    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(tab.tool, Tool::Road, "undo must not reset the active tool");
     assert_eq!(tab.selection, Selection::Path(way_2.clone()));
     assert!(path_opt(&tab, way_2.as_str()).is_some());
     let highlight = tab.route_highlight.as_ref().expect("highlight must stay");
@@ -573,6 +596,8 @@ fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
         dy: 0.0,
         moved: false,
         start_height: 0.0,
+        start_u: 0.0,
+        start_v: 0.0,
     });
     tab.inline_edit = Some(InlineEdit {
         target: InlineTarget::NoteTitle(note_id("note-1")),
@@ -582,7 +607,7 @@ fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
     assert!(tab.redo());
     assert!(tab.drag.is_none());
     assert!(tab.inline_edit.is_none());
-    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(tab.tool, Tool::Road, "redo must not reset the active tool");
     assert_eq!(tab.selection, Selection::None);
     assert!(path_opt(&tab, way_2.as_str()).is_none());
     assert_eq!(tab.route_highlight, Some(HashSet::from([path_id("way-1")])));
@@ -1071,7 +1096,7 @@ fn add_delete_anchor_clamps_coordinates_and_cascades_paths() {
 }
 
 #[test]
-fn add_path_validates_anchors_duplicates_and_defaults() {
+fn add_path_validates_anchors_allows_parallel_paths_and_defaults() {
     let mut tab = self::tab();
     tab.tool = Tool::Road;
     let undo_before = tab.history.undo_len();
@@ -1090,7 +1115,11 @@ fn add_path_validates_anchors_duplicates_and_defaults() {
     assert_eq!(path.description, "");
     assert_eq!(path.z_index, DEFAULT_PATH_Z);
     assert_eq!(tab.selection, Selection::Path(new_id.clone()));
-    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(tab.tool, Tool::Road, "add_path must keep the active tool");
+    assert!(
+        tab.inline_edit.is_none(),
+        "add_path must not open inline editing"
+    );
     assert_eq!(tab.history.undo_len(), undo_before + 1);
 
     let undo_after = tab.history.undo_len();
@@ -1106,16 +1135,22 @@ fn add_path_validates_anchors_duplicates_and_defaults() {
         add_path(&mut tab, &pin("pin-a"), &pin("pin-a")),
         Err(PathError::SameAnchor)
     );
-    assert_eq!(
-        add_path(&mut tab, &pin("pin-a"), &pin("pin-c")),
-        Err(PathError::Duplicate)
-    );
-    assert_eq!(
-        add_path(&mut tab, &pin("pin-c"), &pin("pin-a")),
-        Err(PathError::Duplicate)
-    );
-    assert_eq!(tab.history.undo_len(), undo_after);
-    assert_eq!(tab.project.paths.len(), 2);
+    let parallel =
+        add_path(&mut tab, &pin("pin-a"), &pin("pin-c")).expect("parallel path must be added");
+    assert_ne!(parallel, path_id("way-1"));
+    let parallel_path = find_path(&tab, parallel.as_str());
+    assert_eq!(parallel_path.from, pin("pin-a"));
+    assert_eq!(parallel_path.to, pin("pin-c"));
+    let reverse = add_path(&mut tab, &pin("pin-c"), &pin("pin-a"))
+        .expect("reverse parallel path must be added");
+    assert_ne!(reverse, parallel);
+    let reverse_path = find_path(&tab, reverse.as_str());
+    assert_eq!(reverse_path.from, pin("pin-c"));
+    assert_eq!(reverse_path.to, pin("pin-a"));
+    assert_eq!(tab.history.undo_len(), undo_after + 2);
+    assert_eq!(tab.project.paths.len(), 4);
+    assert_eq!(tab.tool, Tool::Road);
+    assert!(tab.inline_edit.is_none());
 }
 
 #[test]
@@ -2852,7 +2887,11 @@ fn add_anchor_add_path_and_group_blocks_respect_count_limits() {
         Err(PathError::AnchorNotFound(missing.clone()))
     );
     assert_eq!(add_path(&mut tab, &pin0, &pin0), Err(PathError::SameAnchor));
-    assert_eq!(add_path(&mut tab, &pin0, &pin1), Err(PathError::Duplicate));
+    assert_eq!(
+        add_path(&mut tab, &pin0, &pin1),
+        Err(PathError::TooManyPaths),
+        "parallel paths are allowed, so the count limit is the only error here"
+    );
     assert_eq!(
         add_path(&mut tab, &pin62, &pin63),
         Err(PathError::TooManyPaths)
@@ -3241,6 +3280,8 @@ fn begin_drag_waypoint_requires_over_and_non_curved_shape() {
         dy: 0.0,
         moved: false,
         start_height: 0.0,
+        start_u: 0.0,
+        start_v: 0.0,
     });
     let before = tab.project.clone();
     assert!(!update_drag(&mut tab, 10.0, 5.0));
@@ -3454,7 +3495,8 @@ fn canvas_input_point_and_path_creation_drive_app_history() {
     assert_eq!(tab.project.paths.len(), 1);
     assert_eq!(tab.history.undo_len(), 1);
 
-    // Source -> preview -> target creates the path and focuses its name inline.
+    // Source -> preview -> target creates the path; R stays active, draft resets,
+    // and inline rename is not opened automatically.
     canvas_click(
         &mut tab,
         &mut state,
@@ -3474,21 +3516,35 @@ fn canvas_input_point_and_path_creation_drive_app_history() {
     );
     assert!(outcome.repaint);
     assert!(state.draft.is_none());
-    assert_eq!(tab.tool, Tool::Select);
+    assert_eq!(
+        tab.tool,
+        Tool::Road,
+        "placing a path must keep the Road tool active"
+    );
     assert_eq!(tab.project.paths.len(), 2);
-    let edit = tab.inline_edit.clone().expect("autofocus on path name");
-    let InlineTarget::PathName(new_id) = edit.target.clone() else {
-        panic!("expected PathName, got {:?}", edit.target);
+    assert!(
+        tab.inline_edit.is_none(),
+        "placing a path must not open inline editing"
+    );
+    let Selection::Path(new_id) = tab.selection.clone() else {
+        panic!("expected new path selection, got {:?}", tab.selection);
     };
-    assert_eq!(edit.original, "Новый путь");
-    assert_eq!(tab.selection, Selection::Path(new_id.clone()));
     let created = find_path(&tab, new_id.as_str());
     assert_eq!(created.from, pin("pin-b"));
     assert_eq!(created.to, pin("pin-c"));
     assert_eq!(created.name, "Новый путь");
     assert_eq!(created.shape, PathShape::Curved);
-    assert!(tab.history.in_transaction());
     assert_eq!(tab.history.undo_len(), 2);
+    assert!(!tab.history.in_transaction());
+
+    // An explicit inline rename still opens its own transaction and commits on Enter.
+    assert!(begin_inline_edit(
+        &mut tab,
+        InlineTarget::PathName(new_id.clone())
+    ));
+    let edit = tab.inline_edit.clone().expect("explicit inline edit");
+    assert_eq!(edit.original, "Новый путь");
+    assert!(tab.history.in_transaction());
 
     // Typing and Enter commit the inline rename as one more history entry.
     assert!(update_inline_edit(&mut tab, "Тропа вдоль реки"));
@@ -4098,7 +4154,18 @@ fn canvas_input_context_menu_keyboard_executes_shape_and_tone_commands() {
     let menu = state.context_menu.clone().expect("path menu");
     assert_eq!(menu.highlighted, Some(0));
 
-    // Down, Down reaches «Гибкая»; Enter applies the shape command and closes the menu.
+    // The path menu now starts with «Открыть свойства», «Скрыть», «Заблокировать»,
+    // then the shape section: four downs reach «Гибкая».
+    canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
+    canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
+    assert_eq!(
+        state
+            .context_menu
+            .clone()
+            .expect("path menu")
+            .highlighted_command(),
+        Some(&ContextCommand::SetPathLocked(way.clone(), true))
+    );
     canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
     canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
     let menu = state.context_menu.clone().expect("path menu");
@@ -4118,7 +4185,8 @@ fn canvas_input_context_menu_keyboard_executes_shape_and_tone_commands() {
     );
     assert_eq!(tab.history.undo_len(), 1);
 
-    // Right-click on the free note opens its menu; four downs reach «Печать».
+    // Right-click on the free note opens its menu; six downs (after the two
+    // visibility/lock entries) reach «Печать».
     let outcome = handle_canvas_input(
         &mut tab,
         &mut state,
@@ -4128,7 +4196,7 @@ fn canvas_input_context_menu_keyboard_executes_shape_and_tone_commands() {
     assert!(outcome.repaint);
     assert_eq!(tab.selection, Selection::Note(note_id("note-2")));
     assert!(state.context_menu.is_some());
-    for _ in 0..4 {
+    for _ in 0..6 {
         canvas_key(&mut tab, &mut state, egui::Key::ArrowDown);
     }
     let menu = state.context_menu.clone().expect("note menu");
@@ -4240,9 +4308,9 @@ mod task11_app_tests {
         set_location_title, set_project_title, take_global_shortcuts, update_inline_edit,
     };
     use crate::assets::{
-        AssetStatus, AssetStore, DecodeError, asset_id_for_bytes, content_hash, encode_avif_rgba,
-        encode_data_url, insert_image_from_bytes, register_pending_image_from_bytes,
-        sniff_image_media_type,
+        AVIF_QUALITY, AssetStatus, AssetStore, DecodeError, asset_id_for_bytes, content_hash,
+        encode_avif_rgba, encode_data_url, insert_image_from_bytes,
+        register_pending_image_from_bytes, sniff_image_media_type,
     };
     use crate::canvas::{
         CanvasState, DeleteAction, InputOutcome, ZOOM_BUTTON_FACTOR, cancel_pending_delete,
@@ -4315,6 +4383,8 @@ mod task11_app_tests {
                 }],
                 z_index: 0,
                 group_id: None,
+                hidden: false,
+                locked: false,
             }],
             paths: Vec::new(),
             notes: Vec::new(),
@@ -5943,6 +6013,8 @@ mod task11_app_tests {
                     anchors: Vec::new(),
                     z_index: 0,
                     group_id: None,
+                    hidden: false,
+                    locked: false,
                 })
                 .collect(),
             paths: Vec::new(),
@@ -5988,7 +6060,12 @@ mod task11_app_tests {
         let token = {
             let tab = app.tabs.active_mut().expect("demo tab");
             app.worker_pool
-                .enqueue_encode_asset(first_id, &asset_id, &mut tab.assets)
+                .enqueue_encode_asset(
+                    first_id,
+                    &asset_id,
+                    &mut tab.assets,
+                    app.settings.avif_quality_f32(),
+                )
                 .expect("pending asset must be enqueued")
         };
         assert_eq!(token.tab_id, first_id);
@@ -6047,9 +6124,12 @@ mod task11_app_tests {
             asset.avif_data_url = None;
             (id.clone(), asset.original_data_url.clone())
         };
-        let job =
-            app.worker_pool
-                .enqueue_encode(tab_id, asset_id.clone(), "data:image/png;base64,AAAA");
+        let job = app.worker_pool.enqueue_encode(
+            tab_id,
+            asset_id.clone(),
+            "data:image/png;base64,AAAA",
+            app.settings.avif_quality_f32(),
+        );
         assert_eq!(job.tab_id, tab_id);
         app.encoding.insert(
             tab_id,
@@ -6099,7 +6179,12 @@ mod task11_app_tests {
         {
             let tab = app.tabs.active_mut().expect("demo tab");
             app.worker_pool
-                .enqueue_encode_asset(tab_id, &asset_id, &mut tab.assets)
+                .enqueue_encode_asset(
+                    tab_id,
+                    &asset_id,
+                    &mut tab.assets,
+                    app.settings.avif_quality_f32(),
+                )
                 .expect("pending asset must be enqueued");
         }
         let new_generation = app.worker_pool.cancel_tab(tab_id);
@@ -6614,7 +6699,8 @@ mod task11_app_tests {
     }
 
     fn task11_avif_bytes() -> Vec<u8> {
-        encode_avif_rgba(&[180u8; 8 * 8 * 4], 8, 8).expect("AVIF encoding must succeed in tests")
+        encode_avif_rgba(&[180u8; 8 * 8 * 4], 8, 8, AVIF_QUALITY)
+            .expect("AVIF encoding must succeed in tests")
     }
 
     // ------------------------------------------------------------------
@@ -8611,6 +8697,8 @@ mod task11_app_tests {
             anchors: Vec::new(),
             z_index: 0,
             group_id: None,
+            hidden: false,
+            locked: false,
         }
     }
 
@@ -10340,5 +10428,3829 @@ mod note_resize_qa_tests {
         assert!(cancel_drag(&mut tab));
         assert_eq!(tab.project, project_before);
         assert_eq!(tab.history.undo_len(), 0);
+    }
+}
+
+mod qa_templates_and_anchor_drag_tests {
+    use super::*;
+
+    use crate::canvas::CanvasState;
+
+    #[test]
+    fn qa_default_path_templates_names_and_canvas_state_match_contract() {
+        let templates = default_path_templates();
+        assert_eq!(PATH_TEMPLATE_NAMES, ["Дорога", "Тропа", "Тайная тропа"]);
+        assert_eq!(templates[0], PathTemplate::default());
+        assert_eq!(
+            templates[0],
+            PathTemplate {
+                kind: PathKind::Road,
+                shape: PathShape::Curved,
+                routing: PathRouting::Over,
+                bidirectional: false,
+            }
+        );
+        assert_eq!(
+            templates[1],
+            PathTemplate {
+                kind: PathKind::Trail,
+                shape: PathShape::Flex,
+                routing: PathRouting::Over,
+                bidirectional: false,
+            }
+        );
+        assert_eq!(
+            templates[2],
+            PathTemplate {
+                kind: PathKind::Secret,
+                shape: PathShape::Angular,
+                routing: PathRouting::Over,
+                bidirectional: false,
+            }
+        );
+        let state = CanvasState::new();
+        assert_eq!(state.path_templates, templates);
+        assert_eq!(state.selected_path_template, 0);
+        assert!(!state.show_hidden);
+        assert_eq!(*state.active_path_template(), templates[0]);
+    }
+
+    #[test]
+    fn qa_add_path_with_template_applies_all_fields_and_keeps_tool_and_edit_state() {
+        let mut tab = self::tab();
+        tab.tool = Tool::Road;
+        let template = PathTemplate {
+            kind: PathKind::Secret,
+            shape: PathShape::Angular,
+            routing: PathRouting::Around,
+            bidirectional: true,
+        };
+        let id = add_path_with_template(&mut tab, &pin("pin-b"), &pin("pin-c"), &template)
+            .expect("templated path must be added");
+        let path = find_path(&tab, id.as_str());
+        assert_eq!(path.from, pin("pin-b"));
+        assert_eq!(path.to, pin("pin-c"));
+        assert_eq!(path.kind, PathKind::Secret);
+        assert_eq!(path.shape, PathShape::Angular);
+        assert_eq!(path.routing, PathRouting::Around);
+        assert!(path.bidirectional);
+        assert_eq!(path.name, "Новый путь");
+        assert_eq!(path.duration, "");
+        assert_eq!(path.travel_hours, DEFAULT_TRAVEL_HOURS);
+        assert_eq!(path.bend, DEFAULT_BEND);
+        assert!(path.waypoints.is_empty());
+        assert_eq!(path.description, "");
+        assert_eq!(path.z_index, DEFAULT_PATH_Z);
+        assert!(!path.hidden);
+        assert!(!path.locked);
+        assert_eq!(tab.selection, Selection::Path(id.clone()));
+        assert_eq!(
+            tab.tool,
+            Tool::Road,
+            "templated add must keep the Road tool"
+        );
+        assert!(
+            tab.inline_edit.is_none(),
+            "templated add must not open inline editing"
+        );
+        assert_eq!(tab.history.undo_len(), 1);
+
+        let parallel = add_path(&mut tab, &pin("pin-b"), &pin("pin-c"))
+            .expect("parallel default path must be added");
+        assert_ne!(parallel, id);
+        let default_path = find_path(&tab, parallel.as_str());
+        assert_eq!(default_path.kind, PathKind::Road);
+        assert_eq!(default_path.shape, PathShape::Curved);
+        assert_eq!(default_path.routing, PathRouting::Over);
+        assert!(!default_path.bidirectional);
+        assert_eq!(default_path.from, pin("pin-b"));
+        assert_eq!(default_path.to, pin("pin-c"));
+        assert_eq!(tab.tool, Tool::Road);
+        assert!(tab.inline_edit.is_none());
+        assert_eq!(tab.project.paths.len(), 3);
+
+        tab.tool = Tool::Select;
+        let flex = PathTemplate {
+            kind: PathKind::Trail,
+            shape: PathShape::Flex,
+            ..PathTemplate::default()
+        };
+        let third = add_path_with_template(&mut tab, &pin("pin-a"), &pin("pin-b"), &flex)
+            .expect("third path must be added");
+        assert_eq!(find_path(&tab, third.as_str()).shape, PathShape::Flex);
+        assert_eq!(tab.tool, Tool::Select);
+        assert!(tab.inline_edit.is_none());
+    }
+
+    #[test]
+    fn qa_add_path_with_template_errors_are_atomic_and_keep_history() {
+        let mut tab = self::tab();
+        tab.tool = Tool::Road;
+        tab.selection = Selection::Location(loc_id("loc-a"));
+        let before = tab.project.clone();
+        let undo_before = tab.history.undo_len();
+        let template = PathTemplate {
+            kind: PathKind::Trail,
+            shape: PathShape::Flex,
+            routing: PathRouting::Around,
+            bidirectional: true,
+        };
+        assert_eq!(
+            add_path_with_template(&mut tab, &pin("pin-missing"), &pin("pin-c"), &template),
+            Err(PathError::AnchorNotFound(pin("pin-missing")))
+        );
+        assert_eq!(
+            add_path_with_template(&mut tab, &pin("pin-a"), &pin("pin-missing"), &template),
+            Err(PathError::AnchorNotFound(pin("pin-missing")))
+        );
+        assert_eq!(
+            add_path_with_template(&mut tab, &pin("pin-a"), &pin("pin-a"), &template),
+            Err(PathError::SameAnchor)
+        );
+        assert_eq!(tab.project, before);
+        assert_eq!(tab.selection, Selection::Location(loc_id("loc-a")));
+        assert_eq!(tab.tool, Tool::Road);
+        assert!(tab.inline_edit.is_none());
+        assert_eq!(tab.history.undo_len(), undo_before);
+        assert!(!tab.history.in_transaction());
+
+        let project = max_anchors_and_paths_project();
+        let mut limited = AtlasTab::with_project(TabId::new(9), project);
+        limited.tool = Tool::Road;
+        let before = limited.project.clone();
+        let from = AnchorId::from("pin-max-0");
+        let to = AnchorId::from("pin-max-1");
+        assert_eq!(
+            add_path_with_template(&mut limited, &from, &to, &template),
+            Err(PathError::TooManyPaths)
+        );
+        assert_eq!(
+            add_path(&mut limited, &from, &to),
+            Err(PathError::TooManyPaths)
+        );
+        assert_eq!(limited.project, before);
+        assert_eq!(limited.history.undo_len(), 0);
+        assert_eq!(limited.tool, Tool::Road);
+        assert!(limited.inline_edit.is_none());
+    }
+
+    #[test]
+    fn qa_anchor_drag_moves_uv_from_start_clamps_and_is_one_undo_transaction() {
+        let mut tab = self::tab();
+        let before = tab.project.clone();
+        let location = loc_id("loc-a");
+        let anchor = pin("pin-a");
+        assert!(begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: anchor.clone(),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(tab.history.in_transaction());
+        let session = tab.drag.as_ref().expect("anchor drag session");
+        assert_eq!(
+            session.kind,
+            DragKind::Anchor {
+                anchor_id: anchor.clone(),
+                location_id: location.clone(),
+            }
+        );
+        assert_close(session.start_u, 0.2);
+        assert_close(session.start_v, 0.2);
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // loc-a is 300x200 world px (width 300, aspect 1.5).
+        assert!(update_drag(&mut tab, 30.0, 20.0));
+        let moved = find_location(&tab, "loc-a").anchors[0].clone();
+        assert_eq!(moved.id, anchor);
+        assert_close(moved.u, 0.3);
+        assert_close(moved.v, 0.3);
+        let geometry =
+            path_geometry(&tab.project, find_path(&tab, "way-1")).expect("path geometry");
+        assert_point_close(geometry.start, [90.0, 60.0]);
+        assert_point_close(world(&tab, "pin-a"), [90.0, 60.0]);
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Repeated updates are absolute from pointer-down: no cumulative drift.
+        assert!(update_drag(&mut tab, 15.0, 10.0));
+        let moved = find_location(&tab, "loc-a").anchors[0].clone();
+        assert_close(moved.u, 0.25);
+        assert_close(moved.v, 0.25);
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Clamp both axes to 0..=1.
+        assert!(update_drag(&mut tab, 10_000.0, -10_000.0));
+        let moved = find_location(&tab, "loc-a").anchors[0].clone();
+        assert_eq!((moved.u, moved.v), (1.0, 0.0));
+        assert_point_close(world(&tab, "pin-a"), [300.0, 0.0]);
+        assert!(update_drag(&mut tab, -10_000.0, 10_000.0));
+        let moved = find_location(&tab, "loc-a").anchors[0].clone();
+        assert_eq!((moved.u, moved.v), (0.0, 1.0));
+        assert_point_close(world(&tab, "pin-a"), [0.0, 200.0]);
+
+        // Non-finite deltas are rejected without touching the project.
+        let before_non_finite = tab.project.clone();
+        assert!(!update_drag(&mut tab, f32::NAN, 10.0));
+        assert!(!update_drag(&mut tab, 10.0, f32::INFINITY));
+        assert_eq!(tab.project, before_non_finite);
+
+        assert!(end_drag(&mut tab));
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+        assert_eq!(tab.history.undo_len(), 1);
+        assert_eq!(tab.history.redo_len(), 0);
+
+        assert!(tab.undo());
+        assert_eq!(tab.project, before);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.history.redo_len(), 1);
+        assert!(tab.redo());
+        let redone = find_location(&tab, "loc-a").anchors[0].clone();
+        assert_eq!((redone.u, redone.v), (0.0, 1.0));
+        assert_eq!(tab.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn qa_anchor_drag_cancel_and_zero_movement_restore_without_history() {
+        let mut tab = self::tab();
+        let before = tab.project.clone();
+        let anchor = pin("pin-b");
+        let location = loc_id("loc-a");
+        assert!(begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: anchor.clone(),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(update_drag(&mut tab, 40.0, 30.0));
+        assert_ne!(tab.project, before);
+        assert!(cancel_drag(&mut tab));
+        assert_eq!(tab.project, before);
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.history.redo_len(), 0);
+
+        assert!(begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: anchor.clone(),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(!update_drag(&mut tab, 0.0, 0.0));
+        assert!(!end_drag(&mut tab));
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.history.redo_len(), 0);
+        assert_eq!(tab.project, before);
+
+        assert!(begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: anchor.clone(),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(!begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: pin("pin-a"),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(update_drag(&mut tab, 1.0, 0.0));
+        assert!(cancel_drag(&mut tab));
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn qa_anchor_drag_rejects_hidden_locked_and_invalid_targets() {
+        let mut tab = self::tab();
+        let location = loc_id("loc-a");
+        let anchor = pin("pin-a");
+        let kind = DragKind::Anchor {
+            anchor_id: anchor.clone(),
+            location_id: location.clone(),
+        };
+        let before = tab.project.clone();
+        assert!(!begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: anchor.clone(),
+                location_id: loc_id("loc-missing"),
+            }
+        ));
+        assert!(!begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: pin("pin-missing"),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(!begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: pin("pin-c"),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(set_location_hidden(&mut tab, &location, true));
+        assert!(!begin_drag(&mut tab, kind.clone()));
+        assert!(set_location_hidden(&mut tab, &location, false));
+        assert!(set_location_locked(&mut tab, &location, true));
+        assert!(!begin_drag(&mut tab, kind.clone()));
+        assert!(set_location_locked(&mut tab, &location, false));
+        tab.history.clear();
+        assert_eq!(tab.project, before);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(begin_drag(&mut tab, kind.clone()));
+        assert!(update_drag(&mut tab, 5.0, 0.0));
+        assert!(cancel_drag(&mut tab));
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.project, before);
+
+        // Lock inherited from the group blocks the anchor drag as well.
+        let group = group_blocks(
+            &mut tab,
+            &[
+                BlockRef::Location(location.clone()),
+                BlockRef::Location(loc_id("loc-b")),
+            ],
+        )
+        .expect("group must be created");
+        tab.history.clear();
+        assert!(set_group_locked(&mut tab, &group, true));
+        assert!(!begin_drag(&mut tab, kind.clone()));
+        assert!(set_group_locked(&mut tab, &group, false));
+        tab.history.clear();
+        assert!(begin_drag(&mut tab, kind.clone()));
+        assert!(update_drag(&mut tab, 5.0, 0.0));
+        assert!(cancel_drag(&mut tab));
+        tab.history.clear();
+
+        // Open inline editing blocks a new drag.
+        let target = InlineTarget::LocationTitle(loc_id("loc-b"));
+        assert!(begin_inline_edit(&mut tab, target));
+        assert!(!begin_drag(&mut tab, kind));
+        let _ = cancel_inline_edit(&mut tab);
+        assert!(tab.inline_edit.is_none());
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+    }
+}
+
+mod qa_clipboard_tests {
+    use super::*;
+
+    use crate::demo::{
+        DEMO_GROUP_ID, DEMO_HARBOR_ID, DEMO_PASS_ID, DEMO_RUMOR_NOTE_ID, DEMO_SALT_ROAD_ID,
+        DEMO_SMUGGLERS_TRAIL_ID, demo_tab,
+    };
+
+    fn qa_asset(id: &str, hash: &str) -> ImageAsset {
+        ImageAsset {
+            id: AssetId::from(id),
+            content_hash: hash.to_owned(),
+            original_data_url: test_png_data_url(),
+            avif_data_url: None,
+            width: 2,
+            height: 2,
+            thumbnail: None,
+            status: AssetStatus::Pending,
+        }
+    }
+
+    fn qa_empty_tab(id: u64, title: &str) -> AtlasTab {
+        AtlasTab::with_project(
+            TabId::new(id),
+            Project {
+                title: title.to_owned(),
+                locations: Vec::new(),
+                paths: Vec::new(),
+                notes: Vec::new(),
+                groups: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn qa_clipboard_location_paste_cross_tab_transfers_asset_and_mints_new_ids() {
+        let source = demo_tab(TabId::new(1));
+        let source_loc = source
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id.as_str() == DEMO_HARBOR_ID)
+            .expect("harbor")
+            .clone();
+        let source_asset = source
+            .assets
+            .get(&source_loc.image)
+            .expect("harbor asset")
+            .clone();
+        let clipboard = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Location(source_loc.id.clone()),
+        )
+        .expect("clipboard");
+        assert!(!clipboard.is_empty());
+
+        let mut target = qa_empty_tab(2, "Цель");
+        let before = target.project.clone();
+        let selection =
+            paste_clipboard(&mut target, &clipboard, (24.0, 24.0)).expect("paste must succeed");
+        let Selection::Location(new_id) = selection.clone() else {
+            panic!("expected new location selection, got {selection:?}");
+        };
+        assert_ne!(new_id, source_loc.id);
+        assert_eq!(target.selection, selection);
+        assert_eq!(target.project.locations.len(), 1);
+        let pasted = target
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == new_id)
+            .expect("pasted location");
+        assert_eq!(pasted.title, format!("{} (копия)", source_loc.title));
+        assert_eq!(pasted.description, source_loc.description);
+        assert_close(pasted.x, source_loc.x + 24.0);
+        assert_close(pasted.y, source_loc.y + 24.0);
+        assert_eq!(pasted.width, source_loc.width);
+        assert_eq!(pasted.aspect, source_loc.aspect);
+        assert_eq!(pasted.z_index, source_loc.z_index);
+        assert_eq!(pasted.group_id, None);
+        assert!(!pasted.hidden && !pasted.locked);
+        assert_eq!(pasted.anchors.len(), source_loc.anchors.len());
+        let old_anchor_ids: HashSet<_> = source_loc.anchors.iter().map(|a| a.id.clone()).collect();
+        let new_anchor_ids: HashSet<_> = pasted.anchors.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(new_anchor_ids.len(), pasted.anchors.len());
+        assert!(new_anchor_ids.is_disjoint(&old_anchor_ids));
+        for (new_anchor, old_anchor) in pasted.anchors.iter().zip(&source_loc.anchors) {
+            assert_eq!(new_anchor.name, old_anchor.name);
+            assert_close(new_anchor.u, old_anchor.u);
+            assert_close(new_anchor.v, old_anchor.v);
+        }
+        let target_asset = target
+            .assets
+            .get(&pasted.image)
+            .expect("pasted image must exist in target assets");
+        assert_eq!(target_asset.content_hash, source_asset.content_hash);
+        assert_eq!(
+            target_asset.original_data_url,
+            source_asset.original_data_url
+        );
+        assert_eq!(target.assets.len(), 1);
+        assert_eq!(target.history.undo_len(), 1);
+        assert!(!target.history.in_transaction());
+        assert!(target.project.paths.is_empty() && target.project.notes.is_empty());
+        assert!(target.project.groups.is_empty());
+
+        let second = paste_clipboard(&mut target, &clipboard, (48.0, 48.0)).expect("second paste");
+        let Selection::Location(second_id) = second else {
+            panic!("expected location selection");
+        };
+        assert_ne!(second_id, new_id);
+        let second_loc = target
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == second_id)
+            .expect("second location");
+        assert_close(second_loc.x, source_loc.x + 48.0);
+        assert_close(second_loc.y, source_loc.y + 48.0);
+        assert_eq!(target.project.locations.len(), 2);
+        assert_eq!(
+            target.assets.len(),
+            1,
+            "same image bytes must not duplicate the asset"
+        );
+        assert_eq!(target.history.undo_len(), 2);
+
+        assert!(target.undo());
+        assert_eq!(target.project.locations.len(), 1);
+        assert!(target.undo());
+        assert_eq!(target.project, before);
+        assert!(target.redo());
+        assert!(target.redo());
+        assert_eq!(target.project.locations.len(), 2);
+    }
+
+    #[test]
+    fn qa_clipboard_location_paste_avoids_asset_id_collision_and_reuses_matching_hash() {
+        let source = demo_tab(TabId::new(1));
+        let source_loc = source
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id.as_str() == DEMO_HARBOR_ID)
+            .unwrap()
+            .clone();
+        let source_asset = source.assets.get(&source_loc.image).unwrap().clone();
+        let clipboard = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Location(source_loc.id.clone()),
+        )
+        .unwrap();
+
+        let mut collided = qa_empty_tab(2, "Коллизия");
+        collided.assets.insert(
+            source_asset.id.clone(),
+            qa_asset(source_asset.id.as_str(), "different-hash"),
+        );
+        let selection = paste_clipboard(&mut collided, &clipboard, (0.0, 0.0)).expect("paste");
+        let Selection::Location(new_id) = selection else {
+            panic!("expected location");
+        };
+        let pasted = collided
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == new_id)
+            .unwrap();
+        assert_ne!(pasted.image, source_asset.id);
+        let pasted_asset = collided.assets.get(&pasted.image).expect("pasted asset");
+        assert_eq!(pasted_asset.content_hash, source_asset.content_hash);
+        assert_eq!(
+            collided.assets.get(&source_asset.id).unwrap().content_hash,
+            "different-hash"
+        );
+        assert_eq!(collided.assets.len(), 2);
+
+        let mut dedup = qa_empty_tab(3, "Дедуп");
+        let existing_id = AssetId::from("asset-existing-same-bytes");
+        let mut existing = source_asset.clone();
+        existing.id = existing_id.clone();
+        dedup.assets.insert(existing_id.clone(), existing);
+        let selection = paste_clipboard(&mut dedup, &clipboard, (0.0, 0.0)).expect("paste");
+        let Selection::Location(new_id) = selection else {
+            panic!("expected location");
+        };
+        let pasted = dedup
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == new_id)
+            .unwrap();
+        assert_eq!(pasted.image, existing_id);
+        assert_eq!(dedup.assets.len(), 1);
+    }
+
+    #[test]
+    fn qa_clipboard_note_paste_remaps_or_clears_attachment() {
+        let source = demo_tab(TabId::new(1));
+        let source_loc = source
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id.as_str() == DEMO_PASS_ID)
+            .unwrap()
+            .clone();
+        let source_note = source
+            .project
+            .notes
+            .iter()
+            .find(|n| n.id.as_str() == DEMO_RUMOR_NOTE_ID)
+            .unwrap()
+            .clone();
+        let attachment = source_note
+            .attachment
+            .clone()
+            .expect("demo rumor note is attached");
+        assert_eq!(attachment.location_id, source_loc.id);
+
+        let note_clip = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Note(source_note.id.clone()),
+        )
+        .unwrap();
+        let mut tab = qa_empty_tab(2, "Заметки");
+        let selection = paste_clipboard(&mut tab, &note_clip, (10.0, 20.0)).expect("note paste");
+        let Selection::Note(new_note_id) = selection else {
+            panic!("expected note selection");
+        };
+        assert_ne!(new_note_id, source_note.id);
+        let pasted = tab
+            .project
+            .notes
+            .iter()
+            .find(|n| n.id == new_note_id)
+            .unwrap();
+        assert_eq!(pasted.title, format!("{} (копия)", source_note.title));
+        assert_eq!(pasted.text, source_note.text);
+        assert_eq!(pasted.tone, source_note.tone);
+        assert_eq!(pasted.width, source_note.width);
+        assert_eq!(pasted.height, source_note.height);
+        assert_close(pasted.x, source_note.x + 10.0);
+        assert_close(pasted.y, source_note.y + 20.0);
+        assert_eq!(pasted.attachment, None);
+        assert_eq!(pasted.group_id, None);
+        assert!(tab.project.locations.is_empty());
+        assert_eq!(tab.history.undo_len(), 1);
+
+        let multi = Selection::Multi(HashSet::from([
+            BlockRef::Location(source_loc.id.clone()),
+            BlockRef::Note(source_note.id.clone()),
+        ]));
+        let multi_clip = copy_selection(&source.project, &source.assets, &multi).unwrap();
+        let selection = paste_clipboard(&mut tab, &multi_clip, (24.0, 24.0)).expect("multi paste");
+        let Selection::Multi(blocks) = selection else {
+            panic!("expected Multi selection");
+        };
+        assert_eq!(blocks.len(), 2);
+        let new_loc_id = blocks
+            .iter()
+            .find_map(|b| b.location_id().cloned())
+            .expect("new location in selection");
+        let new_note_id = blocks
+            .iter()
+            .find_map(|b| b.note_id().cloned())
+            .expect("new note in selection");
+        let new_loc = tab
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == new_loc_id)
+            .unwrap();
+        let new_note = tab
+            .project
+            .notes
+            .iter()
+            .find(|n| n.id == new_note_id)
+            .unwrap();
+        assert_eq!(new_loc.group_id, None);
+        assert_eq!(new_note.group_id, None);
+        let new_attachment = new_note
+            .attachment
+            .clone()
+            .expect("attachment must be remapped");
+        assert_eq!(new_attachment.location_id, new_loc_id);
+        assert_close(new_attachment.u, attachment.u);
+        assert_close(new_attachment.v, attachment.v);
+        assert_eq!(new_note.title, format!("{} (копия)", source_note.title));
+        assert_eq!(tab.history.undo_len(), 2);
+
+        let mut dup_tab = demo_tab(TabId::new(3));
+        dup_tab.history.clear();
+        let selection = duplicate_selection(
+            &mut dup_tab,
+            &Selection::Note(NoteId::from(DEMO_RUMOR_NOTE_ID)),
+        )
+        .expect("duplicate note");
+        let Selection::Note(dup_id) = selection else {
+            panic!("expected duplicated note");
+        };
+        let duplicated = dup_tab
+            .project
+            .notes
+            .iter()
+            .find(|n| n.id == dup_id)
+            .unwrap();
+        assert_eq!(duplicated.attachment, None);
+        assert_close(duplicated.x, source_note.x + 24.0);
+        assert_close(duplicated.y, source_note.y + 24.0);
+        assert_eq!(dup_tab.history.undo_len(), 1);
+        assert_eq!(dup_tab.project.notes.len(), 3);
+    }
+
+    #[test]
+    fn qa_clipboard_path_copy_paste_and_missing_anchors_are_atomic() {
+        let source = demo_tab(TabId::new(1));
+        let original = source
+            .project
+            .paths
+            .iter()
+            .find(|p| p.id.as_str() == DEMO_SMUGGLERS_TRAIL_ID)
+            .unwrap()
+            .clone();
+        let clipboard = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Path(original.id.clone()),
+        )
+        .unwrap();
+        let mut tab = demo_tab(TabId::new(2));
+        tab.history.clear();
+        let before_paths = tab.project.paths.len();
+        let selection = paste_clipboard(&mut tab, &clipboard, (100.0, 100.0))
+            .expect("path paste with existing anchors");
+        let Selection::Path(new_id) = selection else {
+            panic!("expected path selection");
+        };
+        assert_ne!(new_id, original.id);
+        let pasted = tab.project.paths.iter().find(|p| p.id == new_id).unwrap();
+        assert_eq!(pasted.from, original.from);
+        assert_eq!(pasted.to, original.to);
+        assert_eq!(pasted.name, format!("{} (копия)", original.name));
+        assert_eq!(pasted.duration, original.duration);
+        assert_eq!(pasted.travel_hours, original.travel_hours);
+        assert_eq!(pasted.kind, original.kind);
+        assert_eq!(pasted.shape, original.shape);
+        assert_eq!(pasted.routing, original.routing);
+        assert_eq!(pasted.bidirectional, original.bidirectional);
+        assert_eq!(pasted.bend, original.bend);
+        assert_eq!(pasted.waypoints, original.waypoints);
+        assert_eq!(pasted.description, original.description);
+        assert_eq!(pasted.z_index, original.z_index);
+        assert_eq!(tab.project.paths.len(), before_paths + 1);
+        assert_eq!(tab.history.undo_len(), 1);
+        assert_eq!(tab.selection, Selection::Path(new_id.clone()));
+
+        let mut empty = qa_empty_tab(3, "Пусто");
+        let before_project = empty.project.clone();
+        let before_selection = empty.selection.clone();
+        assert_eq!(
+            paste_clipboard(&mut empty, &clipboard, (0.0, 0.0)),
+            Err(ClipboardError::MissingAnchors)
+        );
+        assert_eq!(empty.project, before_project);
+        assert_eq!(empty.selection, before_selection);
+        assert_eq!(empty.history.undo_len(), 0);
+        assert!(empty.assets.is_empty());
+
+        let source_tab = self::tab();
+        let way_clip = copy_selection(
+            &source_tab.project,
+            &source_tab.assets,
+            &Selection::Path(path_id("way-1")),
+        )
+        .unwrap();
+        let mut partial_project = sample_project();
+        partial_project.locations[1].anchors.clear();
+        let mut partial = AtlasTab::with_project(TabId::new(4), partial_project);
+        let before_partial = partial.project.clone();
+        assert_eq!(
+            paste_clipboard(&mut partial, &way_clip, (0.0, 0.0)),
+            Err(ClipboardError::MissingAnchors)
+        );
+        assert_eq!(partial.project, before_partial);
+        assert_eq!(partial.history.undo_len(), 0);
+
+        assert!(copy_selection(&source.project, &source.assets, &Selection::None).is_none());
+        assert!(
+            copy_selection(
+                &source.project,
+                &source.assets,
+                &Selection::Anchor(pin("pin-pass-north"))
+            )
+            .is_none()
+        );
+        assert!(
+            copy_selection(
+                &source.project,
+                &source.assets,
+                &Selection::Location(loc_id("loc-missing")),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn qa_clipboard_group_paste_copies_subtree_members_assets_and_remaps_links() {
+        let mut source = self::tab();
+        for (loc, hash) in [("loc-a", "hash-a"), ("loc-b", "hash-b")] {
+            let image = find_location(&source, loc).image.clone();
+            source
+                .assets
+                .insert(image.clone(), qa_asset(image.as_str(), hash));
+        }
+        let g_root = group_blocks(
+            &mut source,
+            &[
+                BlockRef::Location(loc_id("loc-a")),
+                BlockRef::Note(note_id("note-1")),
+            ],
+        )
+        .unwrap();
+        let g_child = group_blocks(
+            &mut source,
+            &[
+                BlockRef::Location(loc_id("loc-b")),
+                BlockRef::Note(note_id("note-2")),
+            ],
+        )
+        .unwrap();
+        assert!(set_group_parent(&mut source, &g_child, Some(&g_root)));
+        assert!(attach_note(
+            &mut source,
+            &note_id("note-1"),
+            &loc_id("loc-a")
+        ));
+        source.history.clear();
+        let attachment = find_note(&source, "note-1")
+            .attachment
+            .clone()
+            .expect("attached");
+        let root_name = find_group(&source, g_root.as_str()).name.clone();
+        let child_name = find_group(&source, g_child.as_str()).name.clone();
+        let clipboard = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Group(g_root.clone()),
+        )
+        .expect("group clipboard");
+        let mut target = qa_empty_tab(2, "Цель");
+        let before = target.project.clone();
+        let selection =
+            paste_clipboard(&mut target, &clipboard, (24.0, 24.0)).expect("group paste");
+        let Selection::Group(new_root) = selection.clone() else {
+            panic!("expected Group selection, got {selection:?}");
+        };
+        assert_ne!(new_root, g_root);
+        assert_eq!(target.project.groups.len(), 2);
+        let new_root_group = target
+            .project
+            .groups
+            .iter()
+            .find(|g| g.id == new_root)
+            .expect("new root");
+        assert_eq!(new_root_group.name, format!("{root_name} (копия)"));
+        assert_eq!(new_root_group.parent_id, None);
+        let new_child_group = target
+            .project
+            .groups
+            .iter()
+            .find(|g| g.id != new_root)
+            .expect("new child");
+        assert_eq!(new_child_group.name, format!("{child_name} (копия)"));
+        assert_eq!(new_child_group.parent_id, Some(new_root.clone()));
+
+        assert_eq!(target.project.locations.len(), 2);
+        assert_eq!(target.project.notes.len(), 2);
+        let source_locs = [
+            find_location(&source, "loc-a"),
+            find_location(&source, "loc-b"),
+        ];
+        let new_group_for_loc = [Some(new_root.clone()), Some(new_child_group.id.clone())];
+        for (index, old) in source_locs.iter().enumerate() {
+            let new_loc = target.project.locations.get(index).expect("new location");
+            assert_ne!(new_loc.id, old.id);
+            assert_eq!(new_loc.group_id, new_group_for_loc[index]);
+            assert_eq!(new_loc.title, format!("{} (копия)", old.title));
+            assert_close(new_loc.x, old.x + 24.0);
+            assert_close(new_loc.y, old.y + 24.0);
+            let new_anchor_ids: HashSet<_> = new_loc.anchors.iter().map(|a| a.id.clone()).collect();
+            let old_anchor_ids: HashSet<_> = old.anchors.iter().map(|a| a.id.clone()).collect();
+            assert!(new_anchor_ids.is_disjoint(&old_anchor_ids));
+            assert_eq!(new_loc.anchors.len(), old.anchors.len());
+            assert!(target.assets.contains_key(&new_loc.image));
+            assert_eq!(
+                target.assets.get(&new_loc.image).unwrap().content_hash,
+                source.assets.get(&old.image).unwrap().content_hash
+            );
+        }
+        assert_eq!(target.assets.len(), 2);
+        let note1 = target
+            .project
+            .notes
+            .iter()
+            .find(|n| n.title == "Слух из таверны (копия)")
+            .expect("copied note-1");
+        let note2 = target
+            .project
+            .notes
+            .iter()
+            .find(|n| n.title == "Свободная заметка (копия)")
+            .expect("copied note-2");
+        let copied_loc_a = target
+            .project
+            .locations
+            .iter()
+            .find(|l| l.title == "Старый перевал (копия)")
+            .expect("copied loc-a");
+        assert_eq!(note1.group_id, Some(new_root.clone()));
+        assert_eq!(note2.group_id, Some(new_child_group.id.clone()));
+        let copied_attachment = note1.attachment.clone().expect("copied attachment");
+        assert_eq!(copied_attachment.location_id, copied_loc_a.id);
+        assert_close(copied_attachment.u, attachment.u);
+        assert_close(copied_attachment.v, attachment.v);
+        assert_eq!(note2.attachment, None);
+        let members = Selection::Group(new_root.clone()).blocks(&target.project);
+        assert_eq!(members.len(), 4);
+        assert_eq!(target.selection, Selection::Group(new_root.clone()));
+        assert_eq!(target.history.undo_len(), 1);
+
+        assert!(target.undo());
+        assert_eq!(target.project, before);
+        assert!(target.redo());
+        assert_eq!(target.project.groups.len(), 2);
+        assert_eq!(target.project.locations.len(), 2);
+    }
+
+    #[test]
+    fn qa_duplicate_selection_offsets_reuses_assets_and_respects_copy_suffix_limits() {
+        let mut tab = demo_tab(TabId::new(1));
+        tab.history.clear();
+        let harbor = tab
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id.as_str() == DEMO_HARBOR_ID)
+            .unwrap()
+            .clone();
+        let asset_count = tab.assets.len();
+        let selection = duplicate_selection(&mut tab, &Selection::Location(harbor.id.clone()))
+            .expect("duplicate location");
+        let Selection::Location(first_id) = selection else {
+            panic!("expected location");
+        };
+        assert_ne!(first_id, harbor.id);
+        let first = tab
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == first_id)
+            .unwrap()
+            .clone();
+        assert_eq!(first.title, format!("{} (копия)", harbor.title));
+        assert_close(first.x, harbor.x + 24.0);
+        assert_close(first.y, harbor.y + 24.0);
+        assert_eq!(tab.assets.len(), asset_count);
+        assert_eq!(first.image, harbor.image);
+        let old_anchor_ids: HashSet<_> = harbor.anchors.iter().map(|a| a.id.clone()).collect();
+        assert!(
+            first
+                .anchors
+                .iter()
+                .all(|a| !old_anchor_ids.contains(&a.id))
+        );
+        assert_eq!(tab.history.undo_len(), 1);
+
+        let selection = duplicate_selection(&mut tab, &Selection::Location(first_id.clone()))
+            .expect("duplicate again");
+        let Selection::Location(second_id) = selection else {
+            panic!("expected second location");
+        };
+        let second = tab
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == second_id)
+            .unwrap();
+        assert_close(second.x, harbor.x + 48.0);
+        assert_close(second.y, harbor.y + 48.0);
+        assert!(second.title.ends_with(" (копия)"));
+        assert_eq!(tab.history.undo_len(), 2);
+
+        let suffix_len = " (копия)".chars().count();
+        let mut long_loc = harbor.clone();
+        long_loc.id = loc_id("loc-long");
+        long_loc.title = "Ж".repeat(MAX_TITLE_CHARS);
+        let mut long_tab = AtlasTab::with_project(
+            TabId::new(2),
+            Project {
+                title: "Лимит".to_owned(),
+                locations: vec![long_loc],
+                paths: Vec::new(),
+                notes: Vec::new(),
+                groups: Vec::new(),
+            },
+        );
+        let selection =
+            duplicate_selection(&mut long_tab, &Selection::Location(loc_id("loc-long"))).unwrap();
+        let Selection::Location(long_copy) = selection else {
+            panic!("expected long copy");
+        };
+        let copied = long_tab
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == long_copy)
+            .unwrap();
+        assert_eq!(copied.title.chars().count(), MAX_TITLE_CHARS);
+        assert!(copied.title.ends_with(" (копия)"));
+        assert_eq!(
+            copied
+                .title
+                .chars()
+                .take(MAX_TITLE_CHARS - suffix_len)
+                .collect::<String>(),
+            "Ж".repeat(MAX_TITLE_CHARS - suffix_len)
+        );
+
+        let mut group_tab = demo_tab(TabId::new(3));
+        let demo_group = GroupId::from(DEMO_GROUP_ID);
+        assert!(rename_group(
+            &mut group_tab,
+            &demo_group,
+            "Г".repeat(MAX_GROUP_NAME_CHARS)
+        ));
+        group_tab.history.clear();
+        let selection =
+            duplicate_selection(&mut group_tab, &Selection::Group(demo_group)).expect("group");
+        let Selection::Group(new_group) = selection else {
+            panic!("expected copied group");
+        };
+        let copied_group = group_tab
+            .project
+            .groups
+            .iter()
+            .find(|g| g.id == new_group)
+            .unwrap();
+        assert_eq!(copied_group.name.chars().count(), MAX_GROUP_NAME_CHARS);
+        assert!(copied_group.name.ends_with(" (копия)"));
+        assert_eq!(group_tab.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn qa_clipboard_paste_respects_count_limits_atomically() {
+        let source = demo_tab(TabId::new(1));
+        let loc_clip = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Location(LocationId::from(DEMO_HARBOR_ID)),
+        )
+        .unwrap();
+        let mut limited = AtlasTab::with_project(TabId::new(2), max_locations_project());
+        let before = limited.project.clone();
+        limited.selection = Selection::Location(LocationId::from("loc-max-0"));
+        let before_selection = limited.selection.clone();
+        assert_eq!(
+            paste_clipboard(&mut limited, &loc_clip, (0.0, 0.0)),
+            Err(ClipboardError::TooManyLocations)
+        );
+        assert_eq!(limited.project, before);
+        assert_eq!(limited.selection, before_selection);
+        assert_eq!(limited.history.undo_len(), 0);
+        assert!(limited.assets.is_empty());
+
+        let note_clip = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Note(NoteId::from(DEMO_RUMOR_NOTE_ID)),
+        )
+        .unwrap();
+        let mut limited_notes = AtlasTab::with_project(TabId::new(3), max_notes_project());
+        let before = limited_notes.project.clone();
+        assert_eq!(
+            paste_clipboard(&mut limited_notes, &note_clip, (0.0, 0.0)),
+            Err(ClipboardError::TooManyNotes)
+        );
+        assert_eq!(limited_notes.project, before);
+        assert_eq!(limited_notes.history.undo_len(), 0);
+
+        let path_clip = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Path(PathId::from(DEMO_SALT_ROAD_ID)),
+        )
+        .unwrap();
+        let mut limited_paths =
+            AtlasTab::with_project(TabId::new(4), max_anchors_and_paths_project());
+        let before = limited_paths.project.clone();
+        assert_eq!(
+            paste_clipboard(&mut limited_paths, &path_clip, (0.0, 0.0)),
+            Err(ClipboardError::TooManyPaths)
+        );
+        assert_eq!(limited_paths.project, before);
+        assert_eq!(limited_paths.history.undo_len(), 0);
+
+        let group_clip = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Group(GroupId::from(DEMO_GROUP_ID)),
+        )
+        .unwrap();
+        let mut limited_groups = AtlasTab::with_project(TabId::new(5), max_groups_project());
+        let before = limited_groups.project.clone();
+        let before_selection = limited_groups.selection.clone();
+        assert_eq!(
+            paste_clipboard(&mut limited_groups, &group_clip, (0.0, 0.0)),
+            Err(ClipboardError::TooManyGroups)
+        );
+        assert_eq!(limited_groups.project, before);
+        assert_eq!(limited_groups.selection, before_selection);
+        assert_eq!(limited_groups.history.undo_len(), 0);
+        assert!(limited_groups.assets.is_empty());
+
+        let mut empty = qa_empty_tab(6, "Пусто");
+        assert_eq!(
+            paste_clipboard(&mut empty, &ObjectClipboard::default(), (0.0, 0.0)),
+            Err(ClipboardError::Empty)
+        );
+        assert_eq!(empty.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn qa_app_clipboard_actions_use_progressive_offsets_and_modal_gating() {
+        let ctx = egui::Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().unwrap();
+        let harbor = app
+            .tabs
+            .active()
+            .unwrap()
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id.as_str() == DEMO_HARBOR_ID)
+            .unwrap()
+            .clone();
+        app.tabs.active_mut().unwrap().selection = Selection::Location(harbor.id.clone());
+        let locs_before = app.tabs.active().unwrap().project.locations.len();
+        assert!(app.copy_selection_to_clipboard());
+        assert_eq!(app.paste_seq, 0);
+        assert!(!app.clipboard.is_empty());
+        assert!(app.paste_from_clipboard());
+        assert_eq!(app.paste_seq, 1);
+        let Selection::Location(first) = app.tabs.active().unwrap().selection.clone() else {
+            panic!("expected pasted selection");
+        };
+        let tab = app.tabs.active().unwrap();
+        let first_loc = tab
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == first)
+            .unwrap();
+        assert_close(first_loc.x, harbor.x + 24.0);
+        assert_close(first_loc.y, harbor.y + 24.0);
+        assert!(app.paste_from_clipboard());
+        assert_eq!(app.paste_seq, 2);
+        let Selection::Location(second) = app.tabs.active().unwrap().selection.clone() else {
+            panic!("expected second pasted selection");
+        };
+        let tab = app.tabs.active().unwrap();
+        let second_loc = tab
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == second)
+            .unwrap();
+        assert_close(second_loc.x, harbor.x + 48.0);
+        assert_close(second_loc.y, harbor.y + 48.0);
+        assert_eq!(tab.project.locations.len(), locs_before + 2);
+
+        app.tabs.active_mut().unwrap().selection = Selection::Location(harbor.id.clone());
+        assert!(app.copy_selection_to_clipboard());
+        assert_eq!(app.paste_seq, 0);
+        assert!(app.paste_from_clipboard());
+        let Selection::Location(third) = app.tabs.active().unwrap().selection.clone() else {
+            panic!("expected third pasted selection");
+        };
+        let base = app
+            .tabs
+            .active()
+            .unwrap()
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == third)
+            .unwrap()
+            .clone();
+        assert_close(base.x, harbor.x + 24.0);
+        assert!(app.duplicate_selection_in_tab());
+        assert_eq!(app.paste_seq, 0);
+        let Selection::Location(dup) = app.tabs.active().unwrap().selection.clone() else {
+            panic!("expected duplicate selection");
+        };
+        let tab = app.tabs.active().unwrap();
+        let dup_loc = tab.project.locations.iter().find(|l| l.id == dup).unwrap();
+        assert_close(dup_loc.x, base.x + 24.0);
+        assert_close(dup_loc.y, base.y + 24.0);
+
+        app.tabs.active_mut().unwrap().selection = Selection::Location(harbor.id.clone());
+        let count_before = app.tabs.active().unwrap().project.locations.len();
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                copy_requested: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert!(!app.clipboard.is_empty());
+        assert_eq!(app.paste_seq, 0);
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                paste_requested: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert_eq!(
+            app.tabs.active().unwrap().project.locations.len(),
+            count_before + 1
+        );
+        assert_eq!(app.paste_seq, 1);
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                duplicate_requested: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert_eq!(
+            app.tabs.active().unwrap().project.locations.len(),
+            count_before + 2
+        );
+        assert_eq!(app.paste_seq, 0);
+        assert!(!app.ui.search_open);
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                search_requested: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert!(app.ui.search_open);
+        app.ui.search_open = false;
+
+        app.ui.settings_open = true;
+        let count_modal = app.tabs.active().unwrap().project.locations.len();
+        app.handle_input_outcome(
+            &ctx,
+            InputOutcome {
+                copy_requested: true,
+                paste_requested: true,
+                duplicate_requested: true,
+                search_requested: true,
+                repaint: true,
+                ..InputOutcome::default()
+            },
+        );
+        assert_eq!(
+            app.tabs.active().unwrap().project.locations.len(),
+            count_modal
+        );
+        assert!(!app.ui.search_open);
+        app.ui.settings_open = false;
+
+        // Cross-tab paste from the App clipboard transfers the asset into a fresh tab.
+        app.new_tab();
+        let new_tab_id = app.tabs.active_id().unwrap();
+        assert_ne!(new_tab_id, demo_id);
+        assert!(app.tabs.active().unwrap().assets.is_empty());
+        assert!(app.paste_from_clipboard());
+        {
+            let tab = app.tabs.get(new_tab_id).unwrap();
+            assert_eq!(tab.project.locations.len(), 1);
+            let loc = &tab.project.locations[0];
+            assert_eq!(loc.title, format!("{} (копия)", harbor.title));
+            assert!(tab.assets.contains_key(&loc.image));
+            assert_close(loc.x, harbor.x + 24.0);
+            assert_close(loc.y, harbor.y + 24.0);
+        }
+
+        // Copying a path into an anchor-less tab fails with a toast and no changes.
+        app.activate_tab(demo_id);
+        app.tabs.get_mut(demo_id).unwrap().selection =
+            Selection::Path(PathId::from(DEMO_SALT_ROAD_ID));
+        assert!(app.copy_selection_to_clipboard());
+        app.new_tab();
+        let empty_tab_id = app.tabs.active_id().unwrap();
+        let before = app.tabs.get(empty_tab_id).unwrap().project.clone();
+        assert!(!app.paste_from_clipboard());
+        assert_eq!(app.tabs.get(empty_tab_id).unwrap().project, before);
+        assert_eq!(app.tabs.get(empty_tab_id).unwrap().history.undo_len(), 0);
+        let toast = app.toasts.last().expect("failed paste must show a toast");
+        assert_eq!(toast.kind, ToastKind::Alert);
+        assert!(
+            toast
+                .message
+                .contains("Не удалось вставить из буфера обмена")
+        );
+    }
+}
+
+mod qa_hidden_locked_and_groups_tests {
+    use super::*;
+
+    fn qa_grouped_tab() -> (AtlasTab, GroupId, GroupId) {
+        let mut tab = self::tab();
+        let root = group_blocks(
+            &mut tab,
+            &[
+                BlockRef::Location(loc_id("loc-a")),
+                BlockRef::Note(note_id("note-2")),
+            ],
+        )
+        .expect("root group");
+        let child = group_blocks(
+            &mut tab,
+            &[
+                BlockRef::Location(loc_id("loc-b")),
+                BlockRef::Note(note_id("note-1")),
+            ],
+        )
+        .expect("child group");
+        assert!(set_group_parent(&mut tab, &child, Some(&root)));
+        tab.history.clear();
+        (tab, root, child)
+    }
+
+    fn qa_group(id: &str, name: &str, color: GroupColor, parent: Option<GroupId>) -> Group {
+        Group {
+            id: GroupId::from(id),
+            name: name.to_owned(),
+            color,
+            parent_id: parent,
+            hidden: false,
+            locked: false,
+        }
+    }
+
+    fn qa_extra_location(id: &str, anchor_id: &str, x: f32, y: f32) -> Location {
+        Location {
+            id: LocationId::from(id),
+            title: id.to_owned(),
+            description: String::new(),
+            image: AssetId::from(format!("asset-{id}")),
+            x,
+            y,
+            width: 300.0,
+            aspect: 1.5,
+            anchors: vec![Anchor {
+                id: AnchorId::from(anchor_id),
+                name: anchor_id.to_owned(),
+                u: 0.5,
+                v: 0.5,
+            }],
+            z_index: DEFAULT_BLOCK_Z,
+            group_id: None,
+            hidden: false,
+            locked: false,
+        }
+    }
+
+    #[test]
+    fn qa_hidden_actions_inherit_clear_selection_and_prune_route_highlight() {
+        let (mut tab, root, child) = qa_grouped_tab();
+        tab.selection = Selection::Multi(HashSet::from([
+            BlockRef::Location(loc_id("loc-a")),
+            BlockRef::Note(note_id("note-1")),
+        ]));
+        tab.set_route_highlight([path_id("way-1")]);
+        let undo_before = tab.history.undo_len();
+        assert!(set_group_hidden(&mut tab, &root, true));
+        assert_eq!(tab.history.undo_len(), undo_before + 1);
+        {
+            let project = &tab.project;
+            assert!(effective_group_hidden(project, &root));
+            assert!(effective_group_hidden(project, &child));
+            for loc in ["loc-a", "loc-b"] {
+                assert!(effective_location_hidden(project, find_location(&tab, loc)));
+            }
+            for note in ["note-1", "note-2"] {
+                assert!(effective_note_hidden(project, find_note(&tab, note)));
+            }
+            assert!(effective_path_hidden(project, find_path(&tab, "way-1")));
+        }
+        assert_eq!(tab.selection, Selection::None);
+        assert_eq!(tab.route_highlight, None);
+        assert!(!set_group_hidden(&mut tab, &root, true));
+        assert!(!set_group_hidden(&mut tab, &group_id("grp-missing"), true));
+        assert!(set_group_hidden(&mut tab, &root, false));
+        {
+            let project = &tab.project;
+            assert!(!effective_group_hidden(project, &root));
+            assert!(!effective_location_hidden(
+                project,
+                find_location(&tab, "loc-b")
+            ));
+            assert!(!effective_path_hidden(project, find_path(&tab, "way-1")));
+        }
+        assert_eq!(tab.selection, Selection::None);
+
+        tab.selection = Selection::Path(path_id("way-1"));
+        assert!(set_location_hidden(&mut tab, &loc_id("loc-b"), true));
+        assert!(effective_path_hidden(
+            &tab.project,
+            find_path(&tab, "way-1")
+        ));
+        assert_eq!(tab.selection, Selection::None);
+        assert!(!set_location_hidden(&mut tab, &loc_id("loc-b"), true));
+        assert!(!set_location_hidden(&mut tab, &loc_id("loc-missing"), true));
+        assert!(set_location_hidden(&mut tab, &loc_id("loc-b"), false));
+        assert!(!effective_path_hidden(
+            &tab.project,
+            find_path(&tab, "way-1")
+        ));
+
+        tab.selection = Selection::Note(note_id("note-1"));
+        assert!(set_note_hidden(&mut tab, &note_id("note-1"), true));
+        assert_eq!(tab.selection, Selection::None);
+        assert!(!set_note_hidden(&mut tab, &note_id("note-1"), true));
+        assert!(!set_note_hidden(&mut tab, &note_id("note-missing"), true));
+        assert!(set_note_hidden(&mut tab, &note_id("note-1"), false));
+
+        tab.selection = Selection::Path(path_id("way-1"));
+        tab.set_route_highlight([path_id("way-1")]);
+        assert!(set_path_hidden(&mut tab, &path_id("way-1"), true));
+        assert_eq!(tab.selection, Selection::None);
+        assert_eq!(tab.route_highlight, None);
+        assert!(effective_path_hidden(
+            &tab.project,
+            find_path(&tab, "way-1")
+        ));
+        assert!(!set_path_hidden(&mut tab, &path_id("way-1"), true));
+        assert!(set_path_hidden(&mut tab, &path_id("way-1"), false));
+
+        tab.selection = Selection::Group(child.clone());
+        assert!(set_group_hidden(&mut tab, &root, true));
+        assert_eq!(tab.selection, Selection::None);
+        assert!(set_group_hidden(&mut tab, &root, false));
+        assert!(set_note_hidden(&mut tab, &note_id("note-2"), true));
+        assert!(!effective_group_hidden(&tab.project, &root));
+        assert!(set_note_hidden(&mut tab, &note_id("note-2"), false));
+    }
+
+    #[test]
+    fn qa_locked_location_blocks_all_mutating_actions_and_keeps_undo_available() {
+        let mut tab = self::tab();
+        let location = loc_id("loc-a");
+        let anchor = pin("pin-a");
+        assert!(set_location_locked(&mut tab, &location, true));
+        assert!(!set_location_locked(&mut tab, &location, true));
+        assert!(!set_location_locked(&mut tab, &loc_id("loc-missing"), true));
+        tab.selection = Selection::Location(location.clone());
+        let project_before = tab.project.clone();
+        let undo_before = tab.history.undo_len();
+        assert!(!move_selection(&mut tab, 10.0, 10.0));
+        assert!(!move_location(&mut tab, &location, 10.0, 10.0));
+        assert!(!set_location_position(&mut tab, &location, 1.0, 2.0));
+        assert!(!set_location_title(&mut tab, &location, "Нельзя"));
+        assert!(!set_location_description(&mut tab, &location, "Нельзя"));
+        assert!(!resize_location(&mut tab, &location, 350.0));
+        assert_eq!(add_anchor(&mut tab, &location, 0.5, 0.5), None);
+        assert!(!delete_anchor(&mut tab, &anchor));
+        assert!(!set_anchor_name(&mut tab, &anchor, "Нельзя"));
+        assert!(!delete_location(&mut tab, &location));
+        assert!(!begin_drag(&mut tab, DragKind::Resize(location.clone())));
+        assert!(!begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: anchor.clone(),
+                location_id: location.clone(),
+            }
+        ));
+        assert!(!begin_inline_edit(
+            &mut tab,
+            InlineTarget::LocationTitle(location.clone())
+        ));
+        assert!(!apply_z_order(&mut tab, ZOrderCommand::BringToFront));
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.history.undo_len(), undo_before);
+        assert!(tab.drag.is_none());
+        assert!(tab.inline_edit.is_none());
+        assert!(!tab.history.in_transaction());
+
+        assert!(tab.undo());
+        assert!(!find_location(&tab, "loc-a").locked);
+        assert!(tab.redo());
+        assert!(find_location(&tab, "loc-a").locked);
+        assert!(set_location_locked(&mut tab, &location, false));
+        assert!(move_location(&mut tab, &location, 5.0, 0.0));
+        assert!(set_location_title(&mut tab, &location, "Можно"));
+        let new_anchor =
+            add_anchor(&mut tab, &location, 0.5, 0.5).expect("anchor must be added after unlock");
+        let added = find_location(&tab, "loc-a")
+            .anchors
+            .iter()
+            .find(|anchor| anchor.id == new_anchor)
+            .expect("added anchor must exist");
+        assert_eq!(added.name, "Точка 3");
+        assert_close(added.u, 0.5);
+        assert_close(added.v, 0.5);
+    }
+
+    #[test]
+    fn qa_locked_note_blocks_all_mutating_actions() {
+        let mut tab = self::tab();
+        assert!(attach_note(&mut tab, &note_id("note-2"), &loc_id("loc-b")));
+        let note = note_id("note-2");
+        assert!(set_note_locked(&mut tab, &note, true));
+        assert!(!set_note_locked(&mut tab, &note, true));
+        tab.selection = Selection::Note(note.clone());
+        let project_before = tab.project.clone();
+        let undo_before = tab.history.undo_len();
+        assert!(!move_note(&mut tab, &note, 10.0, 10.0));
+        assert!(!set_note_title(&mut tab, &note, "Нельзя"));
+        assert!(!set_note_text(&mut tab, &note, "Нельзя"));
+        assert!(!set_note_tone(&mut tab, &note, NoteTone::Wine));
+        assert!(!attach_note(&mut tab, &note, &loc_id("loc-a")));
+        assert!(!detach_note(&mut tab, &note));
+        assert!(!delete_note(&mut tab, &note));
+        assert!(!move_selection(&mut tab, 10.0, 10.0));
+        assert!(!begin_drag(&mut tab, DragKind::Move));
+        assert!(!begin_drag(&mut tab, DragKind::ResizeNote(note.clone())));
+        assert!(!begin_note_resize(&mut tab, &note, 120.0));
+        assert!(!begin_inline_edit(
+            &mut tab,
+            InlineTarget::NoteTitle(note.clone())
+        ));
+        assert!(!begin_inline_edit(
+            &mut tab,
+            InlineTarget::NoteText(note.clone())
+        ));
+        assert!(!apply_z_order(&mut tab, ZOrderCommand::SendToBack));
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.history.undo_len(), undo_before);
+        assert!(tab.drag.is_none());
+        assert!(tab.inline_edit.is_none());
+        assert!(!tab.history.in_transaction());
+
+        assert!(tab.undo());
+        assert!(!find_note(&tab, "note-2").locked);
+        assert!(tab.redo());
+        assert!(find_note(&tab, "note-2").locked);
+        assert!(set_note_locked(&mut tab, &note, false));
+        assert!(set_note_title(&mut tab, &note, "Можно"));
+        assert!(detach_note(&mut tab, &note));
+    }
+
+    #[test]
+    fn qa_locked_path_blocks_all_mutating_actions_and_keeps_undo_available() {
+        let mut tab = self::tab();
+        let way = path_id("way-1");
+        assert!(set_path_shape(&mut tab, &way, PathShape::Flex));
+        assert!(set_path_bend(&mut tab, &way, 0.2));
+        assert!(set_waypoint(&mut tab, &way, 0, 0.4, 0.1));
+        assert!(set_path_locked(&mut tab, &way, true));
+        assert!(!set_path_locked(&mut tab, &way, true));
+        tab.selection = Selection::Path(way.clone());
+        let project_before = tab.project.clone();
+        let undo_before = tab.history.undo_len();
+        assert!(!set_path_name(&mut tab, &way, "Нельзя"));
+        assert!(!set_path_duration(&mut tab, &way, "2 дня"));
+        assert!(!set_path_description(&mut tab, &way, "Нельзя"));
+        assert!(!set_path_kind(&mut tab, &way, PathKind::Trail));
+        assert!(!set_path_bend(&mut tab, &way, 0.5));
+        assert!(!set_path_travel_hours(&mut tab, &way, 10.0));
+        assert!(!set_path_time(&mut tab, &way, 5.0, TimeUnit::Hour));
+        assert!(!set_path_bidirectional(&mut tab, &way, true));
+        assert!(!set_path_shape(&mut tab, &way, PathShape::Angular));
+        assert!(!set_path_routing(&mut tab, &way, PathRouting::Around));
+        assert!(!add_waypoint(&mut tab, &way));
+        assert!(!remove_last_waypoint(&mut tab, &way));
+        assert!(!reset_waypoints(&mut tab, &way));
+        assert!(!set_waypoint(&mut tab, &way, 0, 0.5, 0.5));
+        assert!(!swap_path_direction(&mut tab, &way));
+        assert!(!delete_path(&mut tab, &way));
+        assert!(!begin_drag(
+            &mut tab,
+            DragKind::Waypoint {
+                path_id: way.clone(),
+                index: 0,
+            }
+        ));
+        assert!(!begin_inline_edit(
+            &mut tab,
+            InlineTarget::PathName(way.clone())
+        ));
+        assert!(!begin_inline_edit(
+            &mut tab,
+            InlineTarget::PathDuration(way.clone())
+        ));
+        assert!(!apply_z_order(&mut tab, ZOrderCommand::BringToFront));
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.history.undo_len(), undo_before);
+        assert!(tab.drag.is_none());
+        assert!(tab.inline_edit.is_none());
+        assert!(!tab.history.in_transaction());
+
+        assert!(tab.undo());
+        assert!(!find_path(&tab, "way-1").locked);
+        assert!(tab.redo());
+        assert!(find_path(&tab, "way-1").locked);
+        assert!(set_path_locked(&mut tab, &way, false));
+        assert!(set_path_name(&mut tab, &way, "Свободный путь"));
+        assert!(reset_waypoints(&mut tab, &way));
+    }
+
+    #[test]
+    fn qa_locked_group_inherits_lock_and_guards_group_and_member_operations() {
+        let (mut tab, root, child) = qa_grouped_tab();
+        assert!(set_group_locked(&mut tab, &root, true));
+        assert!(effective_group_locked(&tab.project, &root));
+        assert!(effective_group_locked(&tab.project, &child));
+        assert!(effective_location_locked(
+            &tab.project,
+            find_location(&tab, "loc-a")
+        ));
+        assert!(effective_location_locked(
+            &tab.project,
+            find_location(&tab, "loc-b")
+        ));
+        assert!(effective_note_locked(
+            &tab.project,
+            find_note(&tab, "note-1")
+        ));
+        assert!(effective_note_locked(
+            &tab.project,
+            find_note(&tab, "note-2")
+        ));
+        let project_before = tab.project.clone();
+        let undo_before = tab.history.undo_len();
+        assert!(!rename_group(&mut tab, &root, "Нельзя"));
+        assert!(!rename_group(&mut tab, &child, "Нельзя"));
+        assert!(!set_group_color(&mut tab, &root, GroupColor::Mint));
+        assert!(!set_group_color(&mut tab, &child, GroupColor::Mint));
+        assert!(!set_group_parent(&mut tab, &child, None));
+        assert!(!remove_from_group(
+            &mut tab,
+            &root,
+            &BlockRef::Location(loc_id("loc-a"))
+        ));
+        assert!(!ungroup(&mut tab, &root));
+        assert!(!ungroup(&mut tab, &child));
+        assert!(!delete_group(&mut tab, &root));
+        assert!(!delete_group(&mut tab, &child));
+        assert!(!move_group(&mut tab, &root, 10.0, 10.0));
+        assert!(!move_group(&mut tab, &child, 10.0, 10.0));
+        tab.selection = Selection::Group(child.clone());
+        assert!(!move_selection(&mut tab, 10.0, 10.0));
+        assert!(!begin_drag(&mut tab, DragKind::Move));
+        tab.selection = Selection::Location(loc_id("loc-a"));
+        assert!(!move_selection(&mut tab, 10.0, 10.0));
+        assert!(!set_location_title(&mut tab, &loc_id("loc-a"), "Нельзя"));
+        assert!(!delete_location(&mut tab, &loc_id("loc-a")));
+        assert!(!set_note_title(&mut tab, &note_id("note-1"), "Нельзя"));
+        assert!(!delete_note(&mut tab, &note_id("note-1")));
+        assert!(!begin_inline_edit(
+            &mut tab,
+            InlineTarget::NoteTitle(note_id("note-1"))
+        ));
+        assert_eq!(
+            group_blocks(
+                &mut tab,
+                &[
+                    BlockRef::Location(loc_id("loc-a")),
+                    BlockRef::Note(note_id("note-1")),
+                ]
+            ),
+            Err(GroupError::Locked)
+        );
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.history.undo_len(), undo_before);
+        assert!(tab.drag.is_none());
+        assert!(tab.inline_edit.is_none());
+        assert!(!tab.history.in_transaction());
+
+        assert!(set_group_hidden(&mut tab, &root, true));
+        assert!(effective_group_hidden(&tab.project, &child));
+        assert!(set_group_hidden(&mut tab, &root, false));
+        assert!(set_group_locked(&mut tab, &root, false));
+        assert!(move_group(&mut tab, &root, 10.0, 10.0));
+        assert!(rename_group(&mut tab, &child, "Дочерняя"));
+
+        // Locking only the child blocks subtree-wide operations on the root but not
+        // edits of the unlocked root group itself.
+        assert!(set_group_locked(&mut tab, &child, true));
+        assert!(!effective_group_locked(&tab.project, &root));
+        assert!(!ungroup(&mut tab, &root));
+        assert!(!delete_group(&mut tab, &root));
+        assert!(!move_group(&mut tab, &root, 5.0, 0.0));
+        assert!(rename_group(&mut tab, &root, "Корень"));
+        assert!(set_group_locked(&mut tab, &child, false));
+    }
+
+    #[test]
+    fn qa_set_group_parent_rejects_cycles_self_missing_and_is_history_tracked() {
+        let (mut tab, root, child) = qa_grouped_tab();
+        let grand = group_id("grp-grand");
+        tab.project.groups.push(qa_group(
+            "grp-grand",
+            "Внуки",
+            GroupColor::Violet,
+            Some(child.clone()),
+        ));
+        tab.project
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_id("note-1"))
+            .unwrap()
+            .group_id = Some(grand.clone());
+        tab.history.clear();
+        let project_before = tab.project.clone();
+        assert!(!set_group_parent(&mut tab, &child, Some(&child)));
+        assert!(!set_group_parent(&mut tab, &root, Some(&root)));
+        assert!(!set_group_parent(&mut tab, &root, Some(&child)));
+        assert!(!set_group_parent(&mut tab, &root, Some(&grand)));
+        assert!(!set_group_parent(&mut tab, &child, Some(&root)));
+        assert!(!set_group_parent(&mut tab, &root, None));
+        assert!(!set_group_parent(
+            &mut tab,
+            &child,
+            Some(&group_id("grp-missing"))
+        ));
+        assert!(!set_group_parent(&mut tab, &group_id("grp-missing"), None));
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(!tab.history.in_transaction());
+
+        assert!(set_group_parent(&mut tab, &grand, Some(&root)));
+        assert_eq!(
+            find_group(&tab, grand.as_str()).parent_id,
+            Some(root.clone())
+        );
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(
+            find_group(&tab, grand.as_str()).parent_id,
+            Some(child.clone())
+        );
+        assert!(tab.redo());
+        assert_eq!(
+            find_group(&tab, grand.as_str()).parent_id,
+            Some(root.clone())
+        );
+        assert!(set_group_parent(&mut tab, &grand, None));
+        assert_eq!(find_group(&tab, grand.as_str()).parent_id, None);
+        assert_eq!(group_root_id(&tab.project, &grand), Some(grand.clone()));
+        assert!(set_group_parent(&mut tab, &grand, Some(&child)));
+        assert!(!set_group_parent(&mut tab, &child, Some(&grand)));
+        assert!(!set_group_parent(&mut tab, &child, Some(&child)));
+        assert_eq!(
+            group_ancestor_ids(&tab.project, &grand),
+            vec![grand.clone(), child.clone(), root.clone()]
+        );
+        assert_eq!(group_root_id(&tab.project, &grand), Some(root.clone()));
+        assert_eq!(
+            group_descendant_ids(&tab.project, &root),
+            vec![root.clone(), child.clone(), grand.clone()]
+        );
+
+        assert!(set_group_locked(&mut tab, &root, true));
+        assert!(!set_group_parent(&mut tab, &child, None));
+        assert!(!set_group_parent(&mut tab, &grand, None));
+        assert!(set_group_locked(&mut tab, &root, false));
+        assert!(set_group_locked(&mut tab, &child, true));
+        assert!(!set_group_parent(&mut tab, &child, None));
+        assert!(!set_group_parent(&mut tab, &grand, None));
+    }
+
+    #[test]
+    fn qa_move_group_moves_subtree_and_attached_notes_once_and_rejects_locked_subtree() {
+        let (mut tab, root, child) = qa_grouped_tab();
+        assert!(attach_note(&mut tab, &note_id("note-2"), &loc_id("loc-a")));
+        tab.history.clear();
+        let loc_a_before = find_location(&tab, "loc-a").clone();
+        let loc_b_before = find_location(&tab, "loc-b").clone();
+        let note_1_before = find_note(&tab, "note-1").clone();
+        let note_2_before = find_note(&tab, "note-2").clone();
+        let attachment_before = note_2_before.attachment.clone().expect("attached");
+        assert!(move_group(&mut tab, &root, 15.0, 25.0));
+        assert_close(find_location(&tab, "loc-a").x, loc_a_before.x + 15.0);
+        assert_close(find_location(&tab, "loc-a").y, loc_a_before.y + 25.0);
+        assert_close(find_location(&tab, "loc-b").x, loc_b_before.x + 15.0);
+        assert_close(find_location(&tab, "loc-b").y, loc_b_before.y + 25.0);
+        assert_close(find_note(&tab, "note-1").x, note_1_before.x + 15.0);
+        assert_close(find_note(&tab, "note-1").y, note_1_before.y + 25.0);
+        assert_close(find_note(&tab, "note-2").x, note_2_before.x + 15.0);
+        assert_close(find_note(&tab, "note-2").y, note_2_before.y + 25.0);
+        assert_eq!(
+            find_note(&tab, "note-2").attachment,
+            Some(attachment_before.clone())
+        );
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(*find_location(&tab, "loc-a"), loc_a_before);
+        assert_eq!(*find_location(&tab, "loc-b"), loc_b_before);
+        assert_eq!(*find_note(&tab, "note-1"), note_1_before);
+        assert_eq!(*find_note(&tab, "note-2"), note_2_before);
+        assert!(tab.redo());
+
+        // Moving only the child subtree moves only its own blocks.
+        let loc_a_now = find_location(&tab, "loc-a").clone();
+        let note_2_now = find_note(&tab, "note-2").clone();
+        let loc_b_now = find_location(&tab, "loc-b").clone();
+        let note_1_now = find_note(&tab, "note-1").clone();
+        assert!(move_group(&mut tab, &child, 5.0, -5.0));
+        assert_eq!(*find_location(&tab, "loc-a"), loc_a_now);
+        assert_eq!(*find_note(&tab, "note-2"), note_2_now);
+        assert_close(find_location(&tab, "loc-b").x, loc_b_now.x + 5.0);
+        assert_close(find_location(&tab, "loc-b").y, loc_b_now.y - 5.0);
+        assert_close(find_note(&tab, "note-1").x, note_1_now.x + 5.0);
+        assert_close(find_note(&tab, "note-1").y, note_1_now.y - 5.0);
+        assert_eq!(tab.history.undo_len(), 2);
+
+        assert!(set_group_locked(&mut tab, &child, true));
+        let locked_project = tab.project.clone();
+        assert!(!move_group(&mut tab, &root, 5.0, 5.0));
+        assert!(!move_group(&mut tab, &child, 5.0, 5.0));
+        assert_eq!(tab.project, locked_project);
+        assert!(set_group_locked(&mut tab, &child, false));
+        let after_unlock = tab.project.clone();
+        assert!(!move_group(&mut tab, &root, 0.0, 0.0));
+        assert!(!move_group(&mut tab, &root, f32::NAN, 1.0));
+        assert!(!move_group(&mut tab, &group_id("grp-missing"), 5.0, 5.0));
+        assert_eq!(tab.project, after_unlock);
+    }
+
+    #[test]
+    fn qa_ungroup_lifts_children_and_blocks_to_parent_and_removes_only_group() {
+        let (mut tab, root, child) = qa_grouped_tab();
+        let grand = group_id("grp-grand");
+        tab.project.groups.push(qa_group(
+            "grp-grand",
+            "Внуки",
+            GroupColor::Violet,
+            Some(child.clone()),
+        ));
+        tab.project
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_id("note-1"))
+            .unwrap()
+            .group_id = Some(grand.clone());
+        tab.history.clear();
+        let groups_before = tab.project.groups.len();
+        let locs_before = tab.project.locations.len();
+        let notes_before = tab.project.notes.len();
+        tab.selection = Selection::Group(child.clone());
+        assert!(ungroup(&mut tab, &child));
+        assert!(group_opt(&tab, child.as_str()).is_none());
+        assert_eq!(tab.project.groups.len(), groups_before - 1);
+        assert_eq!(
+            find_group(&tab, grand.as_str()).parent_id,
+            Some(root.clone())
+        );
+        assert_eq!(find_location(&tab, "loc-b").group_id, Some(root.clone()));
+        assert_eq!(find_note(&tab, "note-1").group_id, Some(grand.clone()));
+        assert_eq!(find_location(&tab, "loc-a").group_id, Some(root.clone()));
+        assert_eq!(find_note(&tab, "note-2").group_id, Some(root.clone()));
+        assert_eq!(tab.project.locations.len(), locs_before);
+        assert_eq!(tab.project.notes.len(), notes_before);
+        assert_eq!(tab.selection, Selection::None);
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert!(group_opt(&tab, child.as_str()).is_some());
+        assert!(tab.redo());
+
+        tab.selection = Selection::Group(root.clone());
+        assert!(ungroup(&mut tab, &root));
+        assert!(group_opt(&tab, root.as_str()).is_none());
+        assert_eq!(find_group(&tab, grand.as_str()).parent_id, None);
+        assert_eq!(find_location(&tab, "loc-a").group_id, None);
+        assert_eq!(find_location(&tab, "loc-b").group_id, None);
+        assert_eq!(find_note(&tab, "note-1").group_id, Some(grand.clone()));
+        assert_eq!(find_note(&tab, "note-2").group_id, None);
+        assert_eq!(
+            tab.project
+                .groups
+                .iter()
+                .map(|g| g.id.clone())
+                .collect::<Vec<_>>(),
+            vec![grand.clone()]
+        );
+        assert_eq!(tab.selection, Selection::None);
+        assert!(!ungroup(&mut tab, &child));
+
+        let (mut locked_tab, root2, child2) = qa_grouped_tab();
+        assert!(set_group_locked(&mut locked_tab, &root2, true));
+        let before = locked_tab.project.clone();
+        assert!(!ungroup(&mut locked_tab, &root2));
+        assert_eq!(locked_tab.project, before);
+        assert!(set_group_locked(&mut locked_tab, &root2, false));
+        assert!(set_location_locked(&mut locked_tab, &loc_id("loc-b"), true));
+        let before = locked_tab.project.clone();
+        assert!(!ungroup(&mut locked_tab, &child2));
+        assert!(!ungroup(&mut locked_tab, &root2));
+        assert_eq!(locked_tab.project, before);
+    }
+
+    #[test]
+    fn qa_delete_group_cascades_subtree_detaches_notes_and_keeps_unrelated_paths() {
+        let (mut tab, root, child) = qa_grouped_tab();
+        let grand = group_id("grp-grand");
+        tab.project.groups.push(qa_group(
+            "grp-grand",
+            "Внуки",
+            GroupColor::Violet,
+            Some(child.clone()),
+        ));
+        tab.project
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_id("note-1"))
+            .unwrap()
+            .group_id = Some(grand.clone());
+        let external_note = add_note(&mut tab, 20.0, 20.0).expect("extra note");
+        assert!(attach_note(&mut tab, &external_note, &loc_id("loc-a")));
+        let external_attachment = find_note(&tab, external_note.as_str())
+            .attachment
+            .clone()
+            .expect("external note attached");
+        tab.project
+            .locations
+            .push(qa_extra_location("loc-ext", "pin-ext", 1000.0, 0.0));
+        tab.project
+            .locations
+            .push(qa_extra_location("loc-ext2", "pin-ext2", 1400.0, 0.0));
+        let ext_path =
+            add_path(&mut tab, &pin("pin-ext"), &pin("pin-a")).expect("path into subtree anchor");
+        let keep_path =
+            add_path(&mut tab, &pin("pin-ext"), &pin("pin-ext2")).expect("external path");
+        tab.history.clear();
+        let locs_before = tab.project.locations.len();
+        let notes_before = tab.project.notes.len();
+        tab.selection = Selection::Group(root.clone());
+        assert!(delete_group(&mut tab, &root));
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.project.groups.is_empty());
+        assert_eq!(tab.project.locations.len(), locs_before - 2);
+        assert!(
+            tab.project
+                .locations
+                .iter()
+                .all(|l| l.id == loc_id("loc-ext") || l.id == loc_id("loc-ext2"))
+        );
+        assert!(path_opt(&tab, "way-1").is_none());
+        assert!(path_opt(&tab, ext_path.as_str()).is_none());
+        assert!(path_opt(&tab, keep_path.as_str()).is_some());
+        assert_eq!(tab.project.paths.len(), 1);
+        assert_eq!(tab.project.notes.len(), notes_before - 2);
+        let kept_note = find_note(&tab, external_note.as_str());
+        assert_eq!(kept_note.attachment, None);
+        assert_close(kept_note.x, 20.0);
+        assert_close(kept_note.y, 20.0);
+        assert_eq!(tab.selection, Selection::None);
+        assert!(tab.undo());
+        assert_eq!(tab.project.groups.len(), 3);
+        assert_eq!(tab.project.locations.len(), locs_before);
+        assert_eq!(tab.project.notes.len(), notes_before);
+        assert_eq!(
+            find_note(&tab, external_note.as_str()).attachment,
+            Some(external_attachment)
+        );
+        assert!(path_opt(&tab, "way-1").is_some());
+        assert!(tab.redo());
+        assert!(tab.project.groups.is_empty());
+
+        let (mut locked, root2, child2) = qa_grouped_tab();
+        assert!(set_group_locked(&mut locked, &child2, true));
+        let before = locked.project.clone();
+        assert!(!delete_group(&mut locked, &root2));
+        assert!(!delete_group(&mut locked, &child2));
+        assert_eq!(locked.project, before);
+        assert!(set_group_locked(&mut locked, &child2, false));
+        assert!(set_path_locked(&mut locked, &path_id("way-1"), true));
+        let before = locked.project.clone();
+        assert!(!delete_group(&mut locked, &root2));
+        assert_eq!(locked.project, before);
+        assert!(set_path_locked(&mut locked, &path_id("way-1"), false));
+        let ext_note = add_note(&mut locked, 10.0, 10.0).expect("note");
+        assert!(attach_note(&mut locked, &ext_note, &loc_id("loc-a")));
+        assert!(set_note_locked(&mut locked, &ext_note, true));
+        let before = locked.project.clone();
+        assert!(!delete_group(&mut locked, &root2));
+        assert_eq!(locked.project, before);
+        assert!(set_note_locked(&mut locked, &ext_note, false));
+        assert!(delete_group(&mut locked, &root2));
+        assert!(locked.project.groups.is_empty());
+        assert!(locked.project.locations.is_empty());
+        assert_eq!(locked.project.notes.len(), 1);
+        assert_eq!(locked.project.notes[0].attachment, None);
+    }
+
+    #[test]
+    fn qa_remove_from_group_removes_member_and_cleans_empty_group_chain() {
+        let (mut tab, root, child) = qa_grouped_tab();
+        assert!(remove_from_group(
+            &mut tab,
+            &root,
+            &BlockRef::Location(loc_id("loc-a"))
+        ));
+        assert_eq!(find_location(&tab, "loc-a").group_id, None);
+        assert!(group_opt(&tab, root.as_str()).is_some());
+        assert_eq!(find_note(&tab, "note-2").group_id, Some(root.clone()));
+        assert!(!remove_from_group(
+            &mut tab,
+            &root,
+            &BlockRef::Location(loc_id("loc-a"))
+        ));
+        assert!(!remove_from_group(
+            &mut tab,
+            &group_id("grp-missing"),
+            &BlockRef::Note(note_id("note-2"))
+        ));
+        assert!(!remove_from_group(
+            &mut tab,
+            &root,
+            &BlockRef::Location(loc_id("loc-b"))
+        ));
+        assert_eq!(find_location(&tab, "loc-b").group_id, Some(child.clone()));
+        assert!(set_group_locked(&mut tab, &child, true));
+        assert!(!remove_from_group(
+            &mut tab,
+            &child,
+            &BlockRef::Location(loc_id("loc-b"))
+        ));
+        assert!(set_group_locked(&mut tab, &child, false));
+        assert!(set_note_locked(&mut tab, &note_id("note-1"), true));
+        assert!(!remove_from_group(
+            &mut tab,
+            &child,
+            &BlockRef::Note(note_id("note-1"))
+        ));
+        assert!(set_note_locked(&mut tab, &note_id("note-1"), false));
+        assert!(remove_from_group(
+            &mut tab,
+            &child,
+            &BlockRef::Note(note_id("note-1"))
+        ));
+        assert!(group_opt(&tab, child.as_str()).is_some());
+        assert!(remove_from_group(
+            &mut tab,
+            &child,
+            &BlockRef::Location(loc_id("loc-b"))
+        ));
+        assert!(group_opt(&tab, child.as_str()).is_none());
+        assert!(group_opt(&tab, root.as_str()).is_some());
+        assert_eq!(find_location(&tab, "loc-b").group_id, None);
+
+        let mut cascade = self::tab();
+        let r = group_id("grp-root");
+        let c = group_id("grp-child");
+        cascade
+            .project
+            .groups
+            .push(qa_group("grp-root", "Корень", GroupColor::Gold, None));
+        cascade.project.groups.push(qa_group(
+            "grp-child",
+            "Ребёнок",
+            GroupColor::Mint,
+            Some(r.clone()),
+        ));
+        for loc in &mut cascade.project.locations {
+            loc.group_id = if loc.id == loc_id("loc-b") {
+                Some(c.clone())
+            } else {
+                None
+            };
+        }
+        for note in &mut cascade.project.notes {
+            note.group_id = None;
+        }
+        cascade.history.clear();
+        assert!(remove_from_group(
+            &mut cascade,
+            &c,
+            &BlockRef::Location(loc_id("loc-b"))
+        ));
+        assert!(group_opt(&cascade, c.as_str()).is_none());
+        assert!(group_opt(&cascade, r.as_str()).is_none());
+    }
+}
+
+mod qa_settings_recovery_and_integration_tests {
+    use super::*;
+
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+    use serde_json::json;
+
+    use crate::assets::{AVIF_QUALITY, encode_avif_rgba};
+    use crate::demo::{
+        DEMO_GROUP_ID, DEMO_HARBOR_ID, DEMO_RUMOR_NOTE_ID, DEMO_SALT_ROAD_ID, demo_tab,
+    };
+    use crate::ui::{
+        ChromeAction, ConfirmChoice, SaveDialogAction, SaveMode, SaveTarget, capture_modal_sizes,
+        restore_modal_sizes,
+    };
+
+    fn qa_screen_input(events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0))),
+            events,
+            ..RawInput::default()
+        }
+    }
+
+    fn qa_app_frame(
+        ctx: &Context,
+        app: &mut GridMapApp,
+        input: RawInput,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut frame = eframe::Frame::_new_kittest();
+            eframe::App::ui(app, ui, &mut frame);
+        });
+        let shapes = std::mem::take(&mut output.shapes);
+        output.textures_delta.clear();
+        shapes
+    }
+
+    fn qa_run_in_ui<R>(
+        ctx: &Context,
+        input: RawInput,
+        mut run: impl FnMut(&mut egui::Ui) -> R,
+    ) -> R {
+        let mut result = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            result = Some(run(ui));
+        });
+        output.textures_delta.clear();
+        result.expect("run_ui must invoke the closure exactly once")
+    }
+
+    fn qa_visit_shape(shape: &egui::Shape, visit: &mut impl FnMut(&egui::Shape)) {
+        visit(shape);
+        if let egui::Shape::Vec(children) = shape {
+            for child in children {
+                qa_visit_shape(child, visit);
+            }
+        }
+    }
+
+    fn qa_text_positions(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Pos2, Vec2)> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            qa_visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    out.push((text.galley.text().to_owned(), text.pos, text.galley.size()));
+                }
+            });
+        }
+        out
+    }
+
+    fn qa_pointer_button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn qa_key_event(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn qa_click_app_label(
+        ctx: &Context,
+        app: &mut GridMapApp,
+        label: &str,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let _ = qa_app_frame(ctx, app, qa_screen_input(Vec::new()));
+        let shapes = qa_app_frame(ctx, app, qa_screen_input(Vec::new()));
+        let target = qa_text_positions(&shapes)
+            .into_iter()
+            .find(|(text, _, _)| text == label)
+            .map(|(_, pos, size)| pos + size * 0.5)
+            .unwrap_or_else(|| panic!("App frame must paint «{label}»"));
+        let now = ctx.input(|input| input.time);
+        let mut press = qa_screen_input(vec![
+            Event::PointerMoved(target),
+            qa_pointer_button(target, true),
+        ]);
+        press.time = Some(now + 1.0);
+        let _ = qa_app_frame(ctx, app, press);
+        let mut release = qa_screen_input(vec![qa_pointer_button(target, false)]);
+        release.time = Some(now + 1.05);
+        qa_app_frame(ctx, app, release)
+    }
+
+    #[test]
+    fn qa_settings_defaults_and_load_missing_corrupt_or_partial_returns_defaults() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.window, None);
+        assert_eq!(defaults.calculator, None);
+        assert_eq!(defaults.modal_sizes, SavedModalSizes::default());
+        assert_eq!(defaults.path_templates, default_path_templates());
+        assert_eq!(defaults.selected_path_template, 0);
+        assert_eq!(defaults.avif_quality, DEFAULT_AVIF_QUALITY);
+        assert_eq!(DEFAULT_AVIF_QUALITY, 75);
+        assert_eq!(defaults.avif_quality_f32(), 75.0);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.json");
+        assert_eq!(load_settings(&missing), defaults);
+
+        let corrupt = dir.path().join("corrupt.json");
+        fs::write(&corrupt, "{not valid json").unwrap();
+        assert_eq!(load_settings(&corrupt), defaults);
+        assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{not valid json");
+
+        let wrong_type = dir.path().join("wrong.json");
+        fs::write(&wrong_type, r#"{"avifQuality":"high"}"#).unwrap();
+        assert_eq!(load_settings(&wrong_type), defaults);
+
+        let empty = dir.path().join("empty.json");
+        fs::write(&empty, "{}").unwrap();
+        assert_eq!(load_settings(&empty), defaults);
+
+        let partial = dir.path().join("partial.json");
+        fs::write(&partial, r#"{"avifQuality":42}"#).unwrap();
+        let loaded = load_settings(&partial);
+        assert_eq!(loaded.avif_quality, 42);
+        assert_eq!(loaded.path_templates, defaults.path_templates);
+        assert_eq!(loaded.selected_path_template, 0);
+
+        let clamped = dir.path().join("clamped.json");
+        fs::write(&clamped, r#"{"avifQuality":200,"selectedPathTemplate":99}"#).unwrap();
+        let loaded = load_settings(&clamped);
+        assert_eq!(loaded.avif_quality, MAX_AVIF_QUALITY);
+        assert_eq!(loaded.selected_path_template, 2);
+        fs::write(&clamped, r#"{"avifQuality":0,"selectedPathTemplate":7}"#).unwrap();
+        let loaded = load_settings(&clamped);
+        assert_eq!(loaded.avif_quality, MIN_AVIF_QUALITY);
+        assert_eq!(loaded.selected_path_template, 2);
+    }
+
+    #[test]
+    fn qa_settings_normalize_sanitize_and_window_clamping() {
+        let mut settings = AppSettings {
+            avif_quality: 0,
+            selected_path_template: 99,
+            window: Some(WindowState {
+                x: f32::NAN,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
+                maximized: false,
+            }),
+            calculator: Some(RectState {
+                x: 10.0,
+                y: 20.0,
+                width: 0.0,
+                height: 300.0,
+            }),
+            modal_sizes: SavedModalSizes {
+                save_dialog: Some([520.0, 620.0]),
+                shortcuts: Some([f32::NAN, 360.0]),
+                about: Some([-10.0, 260.0]),
+                settings: Some([0.0, 0.0]),
+                export: Some([f32::INFINITY, 320.0]),
+                restore: Some([540.0, 0.0]),
+            },
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.avif_quality, 1);
+        assert_eq!(settings.selected_path_template, 2);
+        assert_eq!(settings.window, None);
+        assert_eq!(settings.calculator, None);
+        assert_eq!(settings.modal_sizes.save_dialog, Some([520.0, 620.0]));
+        assert_eq!(settings.modal_sizes.shortcuts, None);
+        assert_eq!(settings.modal_sizes.about, None);
+        assert_eq!(settings.modal_sizes.settings, None);
+        assert_eq!(settings.modal_sizes.export, None);
+        assert_eq!(settings.modal_sizes.restore, None);
+
+        let mut valid = AppSettings {
+            avif_quality: 250,
+            selected_path_template: 1,
+            window: Some(WindowState {
+                x: 100.0,
+                y: 120.0,
+                width: 500.0,
+                height: 300.0,
+                maximized: true,
+            }),
+            calculator: Some(RectState {
+                x: 10.5,
+                y: 20.5,
+                width: 460.0,
+                height: 420.0,
+            }),
+            ..AppSettings::default()
+        };
+        valid.normalize();
+        assert_eq!(valid.avif_quality, 100);
+        assert_eq!(valid.avif_quality_f32(), 100.0);
+        assert_eq!(valid.selected_template_index(), 1);
+        assert_eq!(
+            valid.window,
+            Some(WindowState {
+                x: 100.0,
+                y: 120.0,
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+                maximized: true,
+            })
+        );
+        assert_eq!(
+            valid.calculator,
+            Some(RectState {
+                x: 10.5,
+                y: 20.5,
+                width: 460.0,
+                height: 420.0,
+            })
+        );
+
+        let mut raw = AppSettings {
+            avif_quality: 200,
+            ..AppSettings::default()
+        };
+        assert_eq!(raw.avif_quality_f32(), 100.0);
+        raw.avif_quality = 0;
+        assert_eq!(raw.avif_quality_f32(), 1.0);
+        raw.selected_path_template = 12;
+        assert_eq!(raw.selected_template_index(), 2);
+
+        // A window intersecting a monitor keeps its position; only the size is clamped.
+        let offscreen = WindowState {
+            x: -500.0,
+            y: -400.0,
+            width: 300.0,
+            height: 200.0,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state(&offscreen, [1920.0, 1080.0]),
+            WindowState {
+                x: -500.0,
+                y: -400.0,
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+                maximized: false,
+            }
+        );
+        let beyond = WindowState {
+            x: 1500.0,
+            y: 900.0,
+            width: 1100.0,
+            height: 700.0,
+            maximized: false,
+        };
+        assert_eq!(clamp_window_state(&beyond, [1920.0, 1080.0]), beyond);
+        let oversized = WindowState {
+            x: 10.0,
+            y: 10.0,
+            width: 3000.0,
+            height: 2000.0,
+            maximized: true,
+        };
+        assert_eq!(
+            clamp_window_state(&oversized, [1920.0, 1080.0]),
+            WindowState {
+                x: 10.0,
+                y: 10.0,
+                width: 1920.0,
+                height: 1080.0,
+                maximized: true,
+            }
+        );
+        let tiny = WindowState {
+            x: 5.0,
+            y: 5.0,
+            width: 1440.0,
+            height: 900.0,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state(&tiny, [800.0, 600.0]),
+            WindowState {
+                x: 5.0,
+                y: 5.0,
+                width: 800.0,
+                height: 600.0,
+                maximized: false,
+            }
+        );
+        // A window outside every monitor is moved to the nearest one and centered.
+        let far = WindowState {
+            x: 5000.0,
+            y: 5000.0,
+            width: 1100.0,
+            height: 700.0,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state(&far, [1920.0, 1080.0]),
+            WindowState {
+                x: 410.0,
+                y: 190.0,
+                width: 1100.0,
+                height: 700.0,
+                maximized: false,
+            }
+        );
+        let nan = WindowState {
+            x: f32::NAN,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state(&nan, [1920.0, 1080.0]),
+            WindowState::default_window()
+        );
+        assert_eq!(
+            clamp_window_state(&tiny, [0.0, 0.0]),
+            sanitize_window_state(&tiny).unwrap()
+        );
+        // Multi-monitor work areas: a window on a secondary monitor (positive or
+        // negative origin) stays in place, and maximized keeps its restored position.
+        let primary = crate::geometry::Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let secondary = crate::geometry::Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+        let left_secondary = crate::geometry::Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
+        let on_secondary = WindowState {
+            x: 2100.0,
+            y: 120.0,
+            width: 1200.0,
+            height: 800.0,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state_with_monitors(&on_secondary, &[primary, secondary, left_secondary]),
+            on_secondary,
+            "valid secondary window must not be moved to the primary monitor"
+        );
+        let on_left = WindowState {
+            x: -1800.0,
+            y: 100.0,
+            width: 1400.0,
+            height: 900.0,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state_with_monitors(&on_left, &[primary, secondary, left_secondary]),
+            on_left
+        );
+        let max_on_left = WindowState {
+            x: -1600.0,
+            y: 50.0,
+            width: 2400.0,
+            height: 1400.0,
+            maximized: true,
+        };
+        assert_eq!(
+            clamp_window_state_with_monitors(&max_on_left, &[primary, left_secondary]),
+            WindowState {
+                x: -1600.0,
+                y: 50.0,
+                width: 1920.0,
+                height: 1080.0,
+                maximized: true,
+            }
+        );
+        let far_right = WindowState {
+            x: 5000.0,
+            y: 5000.0,
+            width: 1100.0,
+            height: 700.0,
+            maximized: false,
+        };
+        assert_eq!(
+            clamp_window_state_with_monitors(&far_right, &[primary, secondary, left_secondary]),
+            WindowState {
+                x: 2330.0,
+                y: 190.0,
+                width: 1100.0,
+                height: 700.0,
+                maximized: false,
+            }
+        );
+        assert_eq!(
+            clamp_window_state_with_monitors(&on_secondary, &[]),
+            sanitize_window_state(&on_secondary).unwrap()
+        );
+        let degenerate = crate::geometry::Rect::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            clamp_window_state_with_monitors(&on_secondary, &[degenerate]),
+            sanitize_window_state(&on_secondary).unwrap()
+        );
+        assert_eq!(
+            sanitize_window_state(&WindowState {
+                x: 0.0,
+                y: 0.0,
+                width: -1.0,
+                height: 900.0,
+                maximized: false,
+            }),
+            None
+        );
+        assert_eq!(
+            sanitize_rect_state(&RectState {
+                x: 0.0,
+                y: 0.0,
+                width: 460.0,
+                height: f32::INFINITY,
+            }),
+            None
+        );
+        assert_eq!(WindowState::default_window().width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(WindowState::default_window().height, DEFAULT_WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn qa_settings_save_atomic_roundtrip_templates_and_modal_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("nested")
+            .join("GridMapHelper")
+            .join("settings.json");
+        let mut templates = default_path_templates();
+        templates[1] = PathTemplate {
+            kind: PathKind::Secret,
+            shape: PathShape::Angular,
+            routing: PathRouting::Around,
+            bidirectional: true,
+        };
+        let settings = AppSettings {
+            avif_quality: 42,
+            selected_path_template: 2,
+            path_templates: templates,
+            window: Some(WindowState {
+                x: 12.0,
+                y: 34.0,
+                width: 1440.0,
+                height: 900.0,
+                maximized: true,
+            }),
+            calculator: Some(RectState {
+                x: 20.0,
+                y: 30.0,
+                width: 460.0,
+                height: 420.0,
+            }),
+            modal_sizes: SavedModalSizes {
+                save_dialog: Some([520.0, 620.0]),
+                settings: Some([560.0, 460.0]),
+                ..SavedModalSizes::default()
+            },
+        };
+        save_settings_atomic(&path, &settings).expect("save");
+        assert!(path.is_file());
+        let loaded = load_settings(&path);
+        assert_eq!(loaded, settings);
+        assert!(loaded.path_templates[1].bidirectional);
+        assert_eq!(loaded.path_templates[1].routing, PathRouting::Around);
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json["avifQuality"], 42);
+        assert_eq!(json["selectedPathTemplate"], 2);
+        assert_eq!(json["pathTemplates"].as_array().unwrap().len(), 3);
+        assert_eq!(json["pathTemplates"][1]["kind"], "secret");
+        assert_eq!(json["pathTemplates"][1]["shape"], "angular");
+        assert_eq!(json["pathTemplates"][1]["routing"], "around");
+        assert_eq!(json["pathTemplates"][1]["bidirectional"], true);
+        assert_eq!(json["modalSizes"]["saveDialog"], json!([520.0, 620.0]));
+        assert!(json["modalSizes"].get("shortcuts").is_none());
+        let entries: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["settings.json".to_owned()]);
+
+        let bad = AppSettings {
+            avif_quality: 250,
+            selected_path_template: 99,
+            ..AppSettings::default()
+        };
+        save_settings_atomic(&path, &bad).unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.avif_quality, 100);
+        assert_eq!(loaded.selected_path_template, 2);
+    }
+
+    #[test]
+    fn qa_path_template_serde_defaults_and_settings_partial_json() {
+        let template = PathTemplate {
+            kind: PathKind::Trail,
+            shape: PathShape::Flex,
+            routing: PathRouting::Around,
+            bidirectional: true,
+        };
+        let json = serde_json::to_string(&template).unwrap();
+        assert!(json.contains("\"kind\":\"trail\""));
+        assert!(json.contains("\"shape\":\"flex\""));
+        assert!(json.contains("\"routing\":\"around\""));
+        assert!(json.contains("\"bidirectional\":true"));
+        assert_eq!(
+            serde_json::from_str::<PathTemplate>(&json).unwrap(),
+            template
+        );
+        let partial: PathTemplate = serde_json::from_str(r#"{"kind":"secret"}"#).unwrap();
+        assert_eq!(
+            partial,
+            PathTemplate {
+                kind: PathKind::Secret,
+                ..PathTemplate::default()
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"pathTemplates":[{"kind":"trail","shape":"angular","routing":"around","bidirectional":true},{},{"kind":"secret"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.path_templates.len(), 3);
+        assert_eq!(loaded.path_templates[0].kind, PathKind::Trail);
+        assert_eq!(loaded.path_templates[0].shape, PathShape::Angular);
+        assert_eq!(loaded.path_templates[0].routing, PathRouting::Around);
+        assert!(loaded.path_templates[0].bidirectional);
+        assert_eq!(loaded.path_templates[1], PathTemplate::default());
+        assert_eq!(
+            loaded.path_templates[2],
+            PathTemplate {
+                kind: PathKind::Secret,
+                ..PathTemplate::default()
+            }
+        );
+    }
+
+    #[test]
+    fn qa_recovery_write_list_restore_and_remove_snapshot_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("atlas.gridmap");
+        let mut tab = demo_tab(TabId::new(7));
+        tab.project.title = "Восстановленный атлас".to_owned();
+        tab.current_path = Some(source_path.clone());
+        tab.camera = crate::geometry::Camera::from_viewport(&Viewport {
+            x: 123.0,
+            y: -45.0,
+            zoom: 1.25,
+        });
+        let entry = write_recovery_snapshot(dir.path(), TabId::new(7), &tab).expect("snapshot");
+        assert_eq!(entry.id, recovery_id(TabId::new(7)));
+        assert_eq!(entry.title, "Восстановленный атлас");
+        assert_eq!(entry.source_path, Some(source_path.clone()));
+        assert!(!entry.saved_at.is_empty());
+        assert!(chrono::DateTime::parse_from_rfc3339(&entry.saved_at).is_ok());
+        assert!(entry.recovery_file.is_file());
+        assert_eq!(
+            entry.recovery_file.extension().and_then(|ext| ext.to_str()),
+            Some("gridmap")
+        );
+        let loaded_file =
+            crate::persistence::read_project_file(&entry.recovery_file).expect("valid snapshot");
+        assert_eq!(loaded_file.project, tab.project);
+        assert_eq!(loaded_file.viewport.map(|v| v.zoom), Some(1.25));
+        let listed = list_recovery_entries(dir.path());
+        assert_eq!(listed, vec![entry.clone()]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().flatten().count(), 2);
+        let restored = restore_tab_from_entry(&entry).expect("restore");
+        assert_eq!(restored.tab_id, TabId(0));
+        assert!(restored.dirty());
+        assert_eq!(restored.current_path, Some(source_path.clone()));
+        assert_eq!(restored.project, tab.project);
+        assert_eq!(restored.history.undo_len(), 0);
+        let viewport = restored.camera.to_viewport();
+        assert_close(viewport.x, 123.0);
+        assert_close(viewport.y, -45.0);
+        assert_close(viewport.zoom, 1.25);
+        for location in &restored.project.locations {
+            assert!(restored.assets.contains_key(&location.image));
+        }
+        assert!(!source_path.exists());
+        assert!(remove_recovery(dir.path(), &entry.id));
+        assert!(!remove_recovery(dir.path(), &entry.id));
+        assert!(list_recovery_entries(dir.path()).is_empty());
+        assert!(!remove_recovery(dir.path(), "../evil"));
+    }
+
+    #[test]
+    fn qa_recovery_list_skips_and_cleans_invalid_manifests_and_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_tab = demo_tab(TabId::new(1));
+        let valid = write_recovery_snapshot(dir.path(), TabId::new(1), &valid_tab).unwrap();
+        fs::write(dir.path().join("bad.recovery.json"), "{broken").unwrap();
+        fs::write(dir.path().join("bad.gridmap"), "not a project").unwrap();
+        let mismatch = json!({
+            "id": "mismatch", "title": "Mismatch", "sourcePath": null,
+            "savedAt": "2027-01-01T00:00:00Z", "recoveryFile": "other.gridmap"
+        });
+        fs::write(
+            dir.path().join("mismatch.recovery.json"),
+            mismatch.to_string(),
+        )
+        .unwrap();
+        fs::write(dir.path().join("mismatch.gridmap"), "{}").unwrap();
+        let missing = json!({
+            "id": "missing", "title": "Missing", "sourcePath": null,
+            "savedAt": "2027-01-01T00:00:00Z", "recoveryFile": "missing.gridmap"
+        });
+        fs::write(
+            dir.path().join("missing.recovery.json"),
+            missing.to_string(),
+        )
+        .unwrap();
+        let corrupt = json!({
+            "id": "corrupt", "title": "Corrupt", "sourcePath": null,
+            "savedAt": "2027-01-01T00:00:00Z", "recoveryFile": "corrupt.gridmap"
+        });
+        fs::write(
+            dir.path().join("corrupt.recovery.json"),
+            corrupt.to_string(),
+        )
+        .unwrap();
+        fs::write(dir.path().join("corrupt.gridmap"), "{not gridmap").unwrap();
+        fs::write(dir.path().join("orphan.gridmap"), "{}").unwrap();
+        fs::write(dir.path().join("notes.txt"), "keep").unwrap();
+        let evil = json!({
+            "id": "evil", "title": "Evil", "sourcePath": null,
+            "savedAt": "2027-01-01T00:00:00Z", "recoveryFile": "../evil.gridmap"
+        });
+        fs::write(dir.path().join("evil.recovery.json"), evil.to_string()).unwrap();
+
+        let listed = list_recovery_entries(dir.path());
+        assert_eq!(listed, vec![valid.clone()]);
+        assert!(!dir.path().join("bad.recovery.json").exists());
+        assert!(!dir.path().join("bad.gridmap").exists());
+        assert!(!dir.path().join("mismatch.recovery.json").exists());
+        assert!(!dir.path().join("mismatch.gridmap").exists());
+        assert!(!dir.path().join("missing.recovery.json").exists());
+        assert!(!dir.path().join("corrupt.recovery.json").exists());
+        assert!(!dir.path().join("corrupt.gridmap").exists());
+        assert!(!dir.path().join("orphan.gridmap").exists());
+        assert!(!dir.path().join("evil.recovery.json").exists());
+        assert!(dir.path().join("notes.txt").exists());
+        assert!(valid.recovery_file.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().flatten().count(), 3);
+        assert!(list_recovery_entries(&dir.path().join("does-not-exist")).is_empty());
+    }
+
+    #[test]
+    fn qa_recovery_manager_tick_interval_and_clean_tab_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = RecoveryManager::new(dir.path());
+        assert_eq!(manager.dir(), dir.path());
+        assert_eq!(manager.last_snapshot_at(), None);
+        assert_eq!(manager.next_due(), None);
+        let mut tabs = TabSet::new();
+        let dirty_id = tabs.new_tab();
+        let clean_id = tabs.new_tab();
+        assert!(set_project_title(
+            tabs.get_mut(dirty_id).unwrap(),
+            "Грязный"
+        ));
+        assert!(tabs.get(dirty_id).unwrap().dirty());
+        assert!(!tabs.get(clean_id).unwrap().dirty());
+        let t0 = Instant::now();
+        assert_eq!(manager.tick(t0, &tabs), 1);
+        assert_eq!(manager.last_snapshot_at(), Some(t0));
+        assert_eq!(manager.next_due(), Some(t0 + RECOVERY_INTERVAL));
+        assert_eq!(manager.list().len(), 1);
+        assert_eq!(manager.list()[0].id, recovery_id(dirty_id));
+        assert_eq!(manager.tick(t0 + Duration::from_secs(10), &tabs), 0);
+        assert_eq!(manager.tick(t0 + RECOVERY_INTERVAL, &tabs), 1);
+        assert_eq!(manager.list().len(), 1);
+        assert!(tabs.get_mut(dirty_id).unwrap().undo());
+        assert!(!tabs.get(dirty_id).unwrap().dirty());
+        assert_eq!(manager.snapshot_dirty_tabs(&tabs), 0);
+        assert!(manager.list().is_empty());
+        assert!(set_project_title(
+            tabs.get_mut(clean_id).unwrap(),
+            "Снова грязный"
+        ));
+        manager.reset_timer();
+        assert_eq!(manager.next_due(), None);
+        assert_eq!(manager.tick(t0 + Duration::from_secs(1), &tabs), 1);
+        assert!(manager.remove_for_tab(clean_id));
+        assert!(!manager.remove_for_tab(clean_id));
+        assert!(manager.list().is_empty());
+        let entry =
+            write_recovery_snapshot(dir.path(), dirty_id, tabs.get(dirty_id).unwrap()).unwrap();
+        assert_eq!(manager.list(), vec![entry.clone()]);
+        assert!(manager.remove_entry(&entry.id));
+        assert!(manager.list().is_empty());
+    }
+
+    #[test]
+    fn qa_recovery_prompt_autostart_restore_and_discard_flows() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("user-atlas.gridmap");
+        let mut snap_tab = demo_tab(TabId::new(42));
+        snap_tab.project.title = "Снимок".to_owned();
+        snap_tab.current_path = Some(source_path.clone());
+        let entry = write_recovery_snapshot(dir.path(), TabId::new(42), &snap_tab).unwrap();
+
+        let mut app = GridMapApp::new_headless();
+        app.recovery = RecoveryManager::new(dir.path().to_path_buf());
+        let tabs_before = app.tabs.len();
+        assert_eq!(app.load_recovery_prompt(), 1);
+        assert_eq!(app.recovery_prompt.clone(), Some(vec![entry.clone()]));
+        assert!(app.any_modal_open());
+        assert_eq!(app.tick_recovery_at(Instant::now()), 0);
+        app.resolve_recovery_choice(&ctx, RecoveryChoice::None);
+        assert!(app.recovery_prompt.is_some());
+        assert_eq!(app.tabs.len(), tabs_before);
+        app.resolve_recovery_choice(&ctx, RecoveryChoice::Restore);
+        assert!(app.recovery_prompt.is_none());
+        assert!(!app.any_modal_open());
+        assert_eq!(app.tabs.len(), tabs_before + 1);
+        let restored_id = app.tabs.active_id().unwrap();
+        let restored = app.tabs.get(restored_id).unwrap();
+        assert!(restored.dirty());
+        assert_eq!(restored.current_path, Some(source_path.clone()));
+        assert_eq!(restored.project, snap_tab.project);
+        assert_eq!(restored.history.undo_len(), 0);
+        assert!(restored_id.get() != 0);
+        assert!(!source_path.exists());
+        assert!(list_recovery_entries(dir.path()).is_empty());
+        assert!(app.toasts.iter().any(|t| {
+            t.kind == ToastKind::Success && t.message.contains("Восстановлено вкладок: 1")
+        }));
+
+        let discard_dir = tempfile::tempdir().unwrap();
+        write_recovery_snapshot(discard_dir.path(), TabId::new(43), &snap_tab).unwrap();
+        let mut discard_app = GridMapApp::new_headless();
+        discard_app.recovery = RecoveryManager::new(discard_dir.path().to_path_buf());
+        assert_eq!(discard_app.load_recovery_prompt(), 1);
+        let tabs_before = discard_app.tabs.len();
+        discard_app.resolve_recovery_choice(&ctx, RecoveryChoice::Discard);
+        assert!(discard_app.recovery_prompt.is_none());
+        assert_eq!(discard_app.tabs.len(), tabs_before);
+        assert!(list_recovery_entries(discard_dir.path()).is_empty());
+        assert!(
+            discard_app
+                .toasts
+                .iter()
+                .any(|t| { t.kind == ToastKind::Info && t.message.contains("удалены") })
+        );
+
+        let broken_dir = tempfile::tempdir().unwrap();
+        let broken = write_recovery_snapshot(broken_dir.path(), TabId::new(44), &snap_tab).unwrap();
+        let mut broken_app = GridMapApp::new_headless();
+        broken_app.recovery = RecoveryManager::new(broken_dir.path().to_path_buf());
+        assert_eq!(broken_app.load_recovery_prompt(), 1);
+        fs::remove_file(&broken.recovery_file).unwrap();
+        let tabs_before = broken_app.tabs.len();
+        broken_app.resolve_recovery_choice(&ctx, RecoveryChoice::Restore);
+        assert_eq!(broken_app.tabs.len(), tabs_before);
+        assert!(broken_app.toasts.iter().any(|t| {
+            t.kind == ToastKind::Alert && t.message.contains("Не удалось восстановить снимков: 1")
+        }));
+        assert!(broken_app.recovery_prompt.is_none());
+        assert!(list_recovery_entries(broken_dir.path()).is_empty());
+    }
+
+    #[test]
+    fn qa_recovery_snapshots_removed_after_save_clean_close_and_exit() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = GridMapApp::new_headless();
+        app.recovery = RecoveryManager::new(dir.path().to_path_buf());
+        let tab_id = app.tabs.active_id().unwrap();
+        assert!(set_project_title(
+            app.tabs.get_mut(tab_id).unwrap(),
+            "Сохранение"
+        ));
+        assert_eq!(app.tick_recovery_at(Instant::now()), 1);
+        assert_eq!(list_recovery_entries(dir.path()).len(), 1);
+        let save_path = dir.path().join("saved.gridmap");
+        app.handle_save_action(
+            &ctx,
+            SaveDialogAction::Save {
+                tab_id,
+                target: SaveTarget {
+                    path: save_path.clone(),
+                    mode: SaveMode::NewFile,
+                    name: "saved.gridmap".to_owned(),
+                },
+                title: "Сохранение".to_owned(),
+            },
+        );
+        assert!(save_path.is_file());
+        assert!(!app.tabs.get(tab_id).unwrap().dirty());
+        assert!(
+            list_recovery_entries(dir.path()).is_empty(),
+            "snapshot must be removed after save"
+        );
+
+        let close_dir = tempfile::tempdir().unwrap();
+        let mut close_app = GridMapApp::new_headless();
+        close_app.recovery = RecoveryManager::new(close_dir.path().to_path_buf());
+        let demo_id = close_app.tabs.active_id().unwrap();
+        assert!(!close_app.tabs.get(demo_id).unwrap().dirty());
+        write_recovery_snapshot(
+            close_dir.path(),
+            demo_id,
+            close_app.tabs.get(demo_id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_recovery_entries(close_dir.path()).len(), 1);
+        close_app.request_close_tab(&ctx, demo_id);
+        assert!(close_app.confirm.is_none());
+        assert!(list_recovery_entries(close_dir.path()).is_empty());
+
+        let exit_dir = tempfile::tempdir().unwrap();
+        let mut exit_app = GridMapApp::new_headless();
+        exit_app.recovery = RecoveryManager::new(exit_dir.path().to_path_buf());
+        let exit_tab = exit_app.tabs.active_id().unwrap();
+        assert!(set_project_title(
+            exit_app.tabs.get_mut(exit_tab).unwrap(),
+            "Выход"
+        ));
+        assert_eq!(exit_app.tick_recovery_at(Instant::now()), 1);
+        assert_eq!(list_recovery_entries(exit_dir.path()).len(), 1);
+        exit_app.request_exit(&ctx);
+        assert!(exit_app.confirm.is_some());
+        exit_app.resolve_confirm(&ctx, ConfirmChoice::Cancel);
+        assert!(exit_app.confirm.is_none());
+        assert!(!exit_app.exit_requested);
+        assert_eq!(list_recovery_entries(exit_dir.path()).len(), 1);
+        exit_app.request_exit(&ctx);
+        exit_app.resolve_confirm(&ctx, ConfirmChoice::Confirm);
+        assert!(exit_app.exit_requested);
+        assert!(
+            list_recovery_entries(exit_dir.path()).is_empty(),
+            "confirmed exit removes snapshots"
+        );
+    }
+
+    #[test]
+    fn qa_f4_modal_sizes_roundtrip_through_app_settings_and_json() {
+        let ctx = Context::default();
+        let sizes = SavedModalSizes {
+            save_dialog: Some([520.0, 621.0]),
+            shortcuts: Some([561.0, 361.0]),
+            about: Some([449.0, 261.0]),
+            settings: Some([600.0, 480.0]),
+            export: Some([441.0, 321.0]),
+            restore: Some([541.0, 361.0]),
+        };
+        restore_modal_sizes(&ctx, &sizes);
+        assert_eq!(capture_modal_sizes(&ctx), sizes);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = AppSettings {
+            modal_sizes: sizes,
+            ..AppSettings::default()
+        };
+        save_settings_atomic(&path, &settings).unwrap();
+        let mut loaded = load_settings(&path);
+        assert_eq!(loaded.modal_sizes, sizes);
+        let second_ctx = Context::default();
+        restore_modal_sizes(&second_ctx, &loaded.modal_sizes);
+        assert_eq!(capture_modal_sizes(&second_ctx), sizes);
+        loaded.modal_sizes.about = Some([0.0, 261.0]);
+        let third_ctx = Context::default();
+        restore_modal_sizes(&third_ctx, &loaded.modal_sizes);
+        let captured = capture_modal_sizes(&third_ctx);
+        assert_eq!(captured.about, None);
+        let mut settings2 = AppSettings {
+            modal_sizes: SavedModalSizes {
+                about: Some([0.0, 261.0]),
+                restore: Some([541.0, 361.0]),
+                ..SavedModalSizes::default()
+            },
+            ..AppSettings::default()
+        };
+        settings2.normalize();
+        assert_eq!(settings2.modal_sizes.about, None);
+        assert_eq!(settings2.modal_sizes.restore, Some([541.0, 361.0]));
+    }
+
+    #[test]
+    fn qa_f4_canvas_templates_settings_sync_survive_tabs_undo_and_persist_to_disk() {
+        let ctx = Context::default();
+        crate::theme::apply(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut app = GridMapApp::new_headless();
+        app.settings_path = Some(path.clone());
+        app.recovery = RecoveryManager::new(dir.path().join("recovery"));
+        let demo_id = app.tabs.active_id().unwrap();
+        app.tabs.get_mut(demo_id).unwrap().tool = Tool::Road;
+        let _ = qa_click_app_label(&ctx, &mut app, "Тропа");
+        assert_eq!(app.canvas.selected_path_template, 1);
+        assert_eq!(app.settings.selected_path_template, 1);
+        // Settings are persisted on the next frame (throttled save).
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let saved = load_settings(&path);
+        assert_eq!(saved.selected_path_template, 1);
+        assert_eq!(saved.path_templates, app.settings.path_templates);
+
+        app.settings.path_templates[1].bidirectional = true;
+        app.settings.path_templates[2] = PathTemplate {
+            kind: PathKind::Trail,
+            shape: PathShape::Angular,
+            routing: PathRouting::Around,
+            bidirectional: true,
+        };
+        assert!(app.persist_settings_now());
+        let saved = load_settings(&path);
+        assert!(saved.path_templates[1].bidirectional);
+        assert_eq!(saved.path_templates[2], app.settings.path_templates[2]);
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        assert!(app.canvas.path_templates[1].bidirectional);
+        assert_eq!(app.canvas.path_templates[2], app.settings.path_templates[2]);
+        assert_eq!(app.canvas.selected_path_template, 1);
+
+        app.new_tab();
+        assert_eq!(app.canvas.selected_path_template, 1);
+        assert!(app.canvas.path_templates[1].bidirectional);
+        assert_eq!(app.canvas.path_templates[2], app.settings.path_templates[2]);
+        let active = app.tabs.active_id().unwrap();
+        assert!(set_project_title(
+            app.tabs.get_mut(active).unwrap(),
+            "Изменено"
+        ));
+        app.undo_active();
+        assert_eq!(app.canvas.selected_path_template, 1);
+        assert!(app.canvas.path_templates[1].bidirectional);
+        app.redo_active();
+        assert_eq!(app.canvas.selected_path_template, 1);
+        assert!(app.canvas.path_templates[1].bidirectional);
+        app.tabs.get_mut(active).unwrap().mark_saved();
+        app.request_close_tab(&ctx, active);
+        assert_eq!(app.canvas.selected_path_template, 1);
+        assert!(app.canvas.path_templates[1].bidirectional);
+        assert_eq!(app.canvas.path_templates[2], app.settings.path_templates[2]);
+
+        let mut restarted = GridMapApp::new_headless();
+        restarted.settings = load_settings(&path);
+        restarted.settings_path = Some(path.clone());
+        let _ = qa_app_frame(&ctx, &mut restarted, qa_screen_input(Vec::new()));
+        assert_eq!(restarted.settings.selected_path_template, 1);
+        assert!(restarted.settings.path_templates[1].bidirectional);
+        assert_eq!(
+            restarted.settings.path_templates[2],
+            app.settings.path_templates[2]
+        );
+        assert_eq!(restarted.canvas.selected_path_template, 1);
+        assert!(restarted.canvas.path_templates[1].bidirectional);
+        assert_eq!(
+            restarted.canvas.path_templates[2],
+            restarted.settings.path_templates[2]
+        );
+    }
+
+    #[test]
+    fn qa_recovery_dialog_wiring_headless_restores_via_button_and_escape_keeps_prompt() {
+        let ctx = Context::default();
+        crate::theme::apply(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut snap_tab = demo_tab(TabId::new(77));
+        snap_tab.project.title = "Диалог".to_owned();
+        write_recovery_snapshot(dir.path(), TabId::new(77), &snap_tab).unwrap();
+        let mut app = GridMapApp::new_headless();
+        app.recovery = RecoveryManager::new(dir.path().to_path_buf());
+        assert_eq!(app.load_recovery_prompt(), 1);
+        let tabs_before = app.tabs.len();
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let shapes = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let texts: Vec<String> = qa_text_positions(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Восстановить несохранённые атласы?"),
+            "recovery dialog heading must be painted: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t == "Восстановить все"));
+        assert!(texts.iter().any(|t| t == "Удалить снимки"));
+        let now = ctx.input(|input| input.time);
+        let mut esc = qa_screen_input(vec![
+            qa_key_event(Key::Escape, true, Modifiers::NONE),
+            qa_key_event(Key::Escape, false, Modifiers::NONE),
+        ]);
+        esc.time = Some(now + 1.0);
+        let _ = qa_app_frame(&ctx, &mut app, esc);
+        assert!(app.recovery_prompt.is_some());
+        assert_eq!(app.tabs.len(), tabs_before);
+        let _ = qa_click_app_label(&ctx, &mut app, "Восстановить все");
+        assert!(app.recovery_prompt.is_none());
+        assert_eq!(app.tabs.len(), tabs_before + 1);
+        let active = app.tabs.active().unwrap();
+        assert!(active.dirty());
+        assert_eq!(active.project, snap_tab.project);
+        assert!(list_recovery_entries(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn qa_chrome_actions_open_search_export_settings_and_export_dialog_escape() {
+        let ctx = Context::default();
+        crate::theme::apply(&ctx);
+        let mut app = GridMapApp::new_headless();
+        app.apply_chrome_action(&ctx, ChromeAction::OpenSearch);
+        assert!(app.ui.search_open);
+        assert!(!app.ui.export_open && !app.ui.settings_open);
+        app.ui.search_open = false;
+        app.apply_chrome_action(&ctx, ChromeAction::OpenSettings);
+        assert!(app.ui.settings_open);
+        assert!(app.any_modal_open());
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let shapes = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let texts: Vec<String> = qa_text_positions(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "Настройки"), "got {texts:?}");
+        app.ui.settings_open = false;
+        app.apply_chrome_action(&ctx, ChromeAction::ExportPng);
+        assert!(app.ui.export_open);
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let shapes = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let texts: Vec<String> = qa_text_positions(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "Экспорт PNG"), "got {texts:?}");
+        let now = ctx.input(|input| input.time);
+        let mut esc = qa_screen_input(vec![qa_key_event(Key::Escape, true, Modifiers::NONE)]);
+        esc.time = Some(now + 1.0);
+        let _ = qa_app_frame(&ctx, &mut app, esc);
+        assert!(!app.ui.export_open);
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn qa_toggle_show_hidden_chrome_action_syncs_flags_and_drops_hidden_selection() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().unwrap();
+        let note = note_id(DEMO_RUMOR_NOTE_ID);
+        let way = path_id(DEMO_SALT_ROAD_ID);
+        assert!(!app.ui.show_hidden && !app.canvas.show_hidden);
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleShowHidden);
+        assert!(app.ui.show_hidden && app.canvas.show_hidden);
+        {
+            let tab = app.tabs.get_mut(tab_id).unwrap();
+            assert!(set_note_hidden(tab, &note, true));
+            assert!(set_path_hidden(tab, &way, true));
+            tab.selection = Selection::Note(note.clone());
+            tab.set_route_highlight([way.clone()]);
+        }
+        app.apply_chrome_action(&ctx, ChromeAction::ToggleShowHidden);
+        assert!(!app.ui.show_hidden && !app.canvas.show_hidden);
+        let tab = app.tabs.get(tab_id).unwrap();
+        assert_eq!(tab.selection, Selection::None);
+        assert_eq!(tab.route_highlight, None);
+    }
+
+    #[test]
+    fn qa_search_integration_jump_selects_centers_reveals_hidden_and_opens_inspector() {
+        let ctx = Context::default();
+        crate::theme::apply(&ctx);
+        let mut app = GridMapApp::new_headless();
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let harbor_id = LocationId::from(DEMO_HARBOR_ID);
+        let results = search_project(&app.tabs.active().unwrap().project, "гавань");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].target, SearchTarget::Location(harbor_id.clone()));
+        assert!(!results[0].hidden && !results[0].locked);
+        assert!(set_location_hidden(
+            app.tabs.active_mut().unwrap(),
+            &harbor_id,
+            true
+        ));
+        let results = search_project(&app.tabs.active().unwrap().project, "гавань");
+        assert_eq!(results.len(), 1);
+        assert!(results[0].hidden);
+        let focus =
+            target_focus(&app.tabs.active().unwrap().project, &results[0].target).expect("focus");
+        app.ui.inspector_open = false;
+        app.ui.show_hidden = false;
+        app.canvas.show_hidden = false;
+        app.jump_to_search_target(&ctx, results[0].target.clone());
+        assert!(app.ui.show_hidden);
+        assert!(app.canvas.show_hidden);
+        assert!(app.ui.inspector_open);
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let viewport = app.last_viewport;
+        let screen_center = [viewport.width() * 0.5, viewport.height() * 0.5];
+        let tab = app.tabs.active().unwrap();
+        assert_eq!(tab.selection, Selection::Location(harbor_id));
+        let center = tab.camera.screen_to_world(screen_center);
+        assert_close(center[0], focus[0]);
+        assert_close(center[1], focus[1]);
+
+        let note_target = SearchTarget::Note(NoteId::from(DEMO_RUMOR_NOTE_ID));
+        let note_focus = target_focus(&app.tabs.active().unwrap().project, &note_target).unwrap();
+        app.jump_to_search_target(&ctx, note_target);
+        assert_eq!(
+            app.tabs.active().unwrap().selection,
+            Selection::Note(NoteId::from(DEMO_RUMOR_NOTE_ID))
+        );
+        let _ = qa_app_frame(&ctx, &mut app, qa_screen_input(Vec::new()));
+        let viewport = app.last_viewport;
+        let note_center = app
+            .tabs
+            .active()
+            .unwrap()
+            .camera
+            .screen_to_world([viewport.width() * 0.5, viewport.height() * 0.5]);
+        assert_close(note_center[0], note_focus[0]);
+        assert_close(note_center[1], note_focus[1]);
+        let path_target = SearchTarget::Path(PathId::from(DEMO_SALT_ROAD_ID));
+        app.jump_to_search_target(&ctx, path_target);
+        assert_eq!(
+            app.tabs.active().unwrap().selection,
+            Selection::Path(PathId::from(DEMO_SALT_ROAD_ID))
+        );
+        let group_target = SearchTarget::Group(GroupId::from(DEMO_GROUP_ID));
+        assert!(target_focus(&app.tabs.active().unwrap().project, &group_target).is_some());
+        app.jump_to_search_target(&ctx, group_target);
+        assert_eq!(
+            app.tabs.active().unwrap().selection,
+            Selection::Group(GroupId::from(DEMO_GROUP_ID))
+        );
+        let camera_before = app.tabs.active().unwrap().camera;
+        app.jump_to_search_target(
+            &ctx,
+            SearchTarget::Location(LocationId::from("loc-missing")),
+        );
+        assert_eq!(app.tabs.active().unwrap().camera, camera_before);
+    }
+
+    #[test]
+    fn qa_take_global_shortcuts_leaves_clipboard_and_search_keys_unconsumed() {
+        let ctx = Context::default();
+        let events = vec![
+            qa_key_event(Key::C, true, Modifiers::CTRL),
+            qa_key_event(Key::V, true, Modifiers::CTRL),
+            qa_key_event(Key::D, true, Modifiers::CTRL),
+            qa_key_event(Key::F, true, Modifiers::CTRL),
+            qa_key_event(Key::S, true, Modifiers::CTRL),
+        ];
+        let (shortcuts, remaining) = qa_run_in_ui(&ctx, qa_screen_input(events), |ui| {
+            let shortcuts = take_global_shortcuts(ui.ctx());
+            let remaining = ui.ctx().input(|input| input.events.clone());
+            (shortcuts, remaining)
+        });
+        assert_eq!(
+            shortcuts,
+            GlobalShortcuts {
+                save: true,
+                open: false,
+                new_tab: false,
+            }
+        );
+        assert_eq!(remaining.len(), 4, "C/V/D/F must remain for canvas input");
+        for event in remaining {
+            let Event::Key { key, .. } = event else {
+                panic!("expected key event");
+            };
+            assert!(matches!(key, Key::C | Key::V | Key::D | Key::F));
+        }
+    }
+
+    #[test]
+    fn qa_input_outcome_merge_preserves_clipboard_and_search_flags() {
+        let toast = Toast::success("ok");
+        let mut outcome = InputOutcome {
+            copy_requested: true,
+            ..InputOutcome::default()
+        };
+        outcome.merge(InputOutcome {
+            paste_requested: true,
+            duplicate_requested: true,
+            search_requested: true,
+            reveal_inspector: true,
+            toast: Some(toast.clone()),
+            ..InputOutcome::default()
+        });
+        assert!(outcome.copy_requested);
+        assert!(outcome.paste_requested);
+        assert!(outcome.duplicate_requested);
+        assert!(outcome.search_requested);
+        assert!(outcome.reveal_inspector);
+        assert_eq!(outcome.toast, Some(toast));
+    }
+
+    fn qa_noise_png(width: u32, height: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut image = RgbaImage::new(width, height);
+        for pixel in image.pixels_mut() {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let bytes = state.to_le_bytes();
+            *pixel = Rgba([bytes[0], bytes[1], bytes[2], 255]);
+        }
+        let rgba = image.as_raw().clone();
+        let mut cursor = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image)
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("PNG must encode");
+        (cursor.into_inner(), rgba)
+    }
+
+    #[test]
+    fn qa_avif_quality_setting_applies_to_new_imports_and_skips_encoded_assets() {
+        let ctx = Context::default();
+        let (png_bytes, rgba) = qa_noise_png(24, 24);
+        let mut app = GridMapApp::new_headless();
+        app.settings.avif_quality = 40;
+        let location_id = app
+            .import_image_bytes(&png_bytes, "Качество 40")
+            .expect("import");
+        assert!(app.worker_pool.wait_idle(Duration::from_secs(30)));
+        app.poll_worker_events(&ctx);
+        let tab_id = app.tabs.active_id().unwrap();
+        let image_id = find_location(app.tabs.get(tab_id).unwrap(), location_id.as_str())
+            .image
+            .clone();
+        let asset = app
+            .tabs
+            .get(tab_id)
+            .unwrap()
+            .assets
+            .get(&image_id)
+            .expect("asset")
+            .clone();
+        assert_eq!(asset.status, AssetStatus::Ready);
+        let expected_40 = encode_data_url(
+            "image/avif",
+            &encode_avif_rgba(&rgba, 24, 24, 40.0).expect("q40 AVIF"),
+        );
+        let expected_75 = encode_data_url(
+            "image/avif",
+            &encode_avif_rgba(&rgba, 24, 24, AVIF_QUALITY).expect("q75 AVIF"),
+        );
+        assert_eq!(asset.avif_data_url.as_deref(), Some(expected_40.as_str()));
+        assert_ne!(expected_40, expected_75);
+        app.settings.avif_quality = 95;
+        {
+            let tab = app.tabs.get_mut(tab_id).unwrap();
+            assert!(
+                app.worker_pool
+                    .enqueue_encode_asset(tab_id, &image_id, &mut tab.assets, 95.0)
+                    .is_none(),
+                "already encoded asset must not be re-encoded with the new quality"
+            );
+        }
+        app.poll_worker_events(&ctx);
+        let unchanged = app.tabs.get(tab_id).unwrap().assets.get(&image_id).unwrap();
+        assert_eq!(
+            unchanged.avif_data_url.as_deref(),
+            Some(expected_40.as_str())
+        );
+        assert_eq!(unchanged.status, AssetStatus::Ready);
+
+        let (png2, rgba2) = qa_noise_png(20, 20);
+        let mut async_app = GridMapApp::new_headless();
+        async_app.settings.avif_quality = 30;
+        let async_tab = async_app.tabs.active_id().unwrap();
+        let token = async_app
+            .import_image_bytes_async(&png2, "Асинхронно")
+            .expect("async import");
+        assert_eq!(token.tab_id, async_tab);
+        let expected_30 = encode_data_url(
+            "image/avif",
+            &encode_avif_rgba(&rgba2, 20, 20, 30.0).expect("q30 AVIF"),
+        );
+        let mut ready_url = None;
+        for _ in 0..100 {
+            async_app.poll_worker_events(&ctx);
+            let tab = async_app.tabs.get(async_tab).unwrap();
+            if let Some(location) = tab
+                .project
+                .locations
+                .iter()
+                .find(|l| l.title == "Асинхронно")
+                && let Some(asset) = tab.assets.get(&location.image)
+                && asset.status == AssetStatus::Ready
+            {
+                ready_url = asset.avif_data_url.clone();
+                break;
+            }
+            let _ = async_app.worker_pool.wait_idle(Duration::from_secs(5));
+        }
+        assert_eq!(ready_url.as_deref(), Some(expected_30.as_str()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_f4_recovery_manifest_write_error_preserves_previous_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = demo_tab(TabId::new(5));
+        tab.project.title = "Первый".to_owned();
+        let first =
+            write_recovery_snapshot(dir.path(), TabId::new(5), &tab).expect("first snapshot");
+        tab.project.title = "Второй".to_owned();
+        let manifest = dir.path().join(format!("{}.recovery.json", first.id));
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&manifest)
+            .expect("lock manifest");
+        let result = write_recovery_snapshot(dir.path(), TabId::new(5), &tab);
+        assert!(result.is_err());
+        drop(locked);
+        assert!(
+            first.recovery_file.is_file(),
+            "failed manifest write must not delete the previous snapshot"
+        );
+        let preserved = crate::persistence::read_project_file(&first.recovery_file)
+            .expect("snapshot file must remain a valid .gridmap");
+        assert_eq!(preserved.project.title, "Второй");
+        let listed = list_recovery_entries(dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, first.id);
+        assert_eq!(
+            listed[0].title, "Первый",
+            "old manifest must remain untouched"
+        );
+        let restored =
+            restore_tab_from_entry(&listed[0]).expect("the preserved snapshot must still restore");
+        assert!(restored.dirty());
+        assert_eq!(restored.project.title, "Второй");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn qa_f4_recovery_transient_io_error_does_not_delete_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tab = demo_tab(TabId::new(6));
+        let entry = write_recovery_snapshot(dir.path(), TabId::new(6), &tab).expect("snapshot");
+        let manifest = dir.path().join(format!("{}.recovery.json", entry.id));
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&manifest)
+            .expect("lock manifest");
+        let listed = list_recovery_entries(dir.path());
+        assert!(listed.is_empty());
+        assert!(
+            entry.recovery_file.is_file(),
+            "transient read error must not delete the snapshot"
+        );
+        assert!(manifest.is_file());
+        drop(locked);
+        let listed = list_recovery_entries(dir.path());
+        assert_eq!(listed, vec![entry]);
+    }
+}
+
+mod qa_fix_round_regressions_tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    use egui::Context;
+
+    use crate::assets::{AVIF_QUALITY, encode_avif_rgba};
+    use crate::demo::{DEMO_HARBOR_ID, demo_tab};
+
+    fn qa_group(id: &str, name: &str, color: GroupColor, parent: Option<GroupId>) -> Group {
+        Group {
+            id: GroupId::from(id),
+            name: name.to_owned(),
+            color,
+            parent_id: parent,
+            hidden: false,
+            locked: false,
+        }
+    }
+
+    fn qa_attached_tab() -> AtlasTab {
+        let mut tab = self::tab();
+        assert!(attach_note(&mut tab, &note_id("note-2"), &loc_id("loc-a")));
+        tab.history.clear();
+        tab
+    }
+
+    #[test]
+    fn qa_locked_attached_note_blocks_location_moves_resizes_and_drags() {
+        let mut tab = qa_attached_tab();
+        let location = loc_id("loc-a");
+        let note = note_id("note-2");
+        assert!(set_note_locked(&mut tab, &note, true));
+        let locked_project = tab.project.clone();
+        tab.selection = Selection::Location(location.clone());
+        let undo_before = tab.history.undo_len();
+
+        assert!(!move_location(&mut tab, &location, 10.0, 10.0));
+        assert!(!set_location_position(&mut tab, &location, 50.0, 60.0));
+        assert!(!resize_location(&mut tab, &location, 400.0));
+        assert!(!move_selection(&mut tab, 10.0, 10.0));
+        assert!(!begin_drag(&mut tab, DragKind::Move));
+        assert!(!begin_drag(&mut tab, DragKind::Resize(location.clone())));
+        assert!(!begin_drag(&mut tab, DragKind::ResizeNote(note.clone())));
+        assert_eq!(tab.project, locked_project);
+        assert_eq!(tab.history.undo_len(), undo_before);
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+
+        // Group move and drag of a group containing the location are refused too.
+        let group = group_blocks(
+            &mut tab,
+            &[
+                BlockRef::Location(location.clone()),
+                BlockRef::Note(note_id("note-1")),
+            ],
+        )
+        .expect("group with unlocked members");
+        let before_group_move = tab.project.clone();
+        assert!(!move_group(&mut tab, &group, 10.0, 10.0));
+        tab.selection = Selection::Group(group.clone());
+        assert!(!begin_drag(&mut tab, DragKind::Move));
+        tab.selection = Selection::Multi(HashSet::from([
+            BlockRef::Location(location.clone()),
+            BlockRef::Note(note_id("note-1")),
+        ]));
+        // The note-2 is attached to loc-a and locked; any block selection with loc-a is refused.
+        assert!(!move_selection(&mut tab, 10.0, 10.0));
+        assert_eq!(tab.project, before_group_move);
+        assert!(tab.drag.is_none());
+
+        // Unlocking the note allows the same operations and it follows its location again.
+        assert!(set_note_locked(&mut tab, &note, false));
+        assert!(move_location(&mut tab, &location, 10.0, 10.0));
+        let moved = find_location(&tab, "loc-a");
+        assert_close(moved.x, 10.0);
+        assert_close(moved.y, 10.0);
+        assert_close(find_note(&tab, "note-2").x, 410.0);
+        assert_close(find_note(&tab, "note-2").y, 310.0);
+        assert!(set_location_position(&mut tab, &location, 0.0, 0.0));
+        assert!(resize_location(&mut tab, &location, 360.0));
+        let note_after = find_note(&tab, "note-2");
+        assert!(note_after.attachment.is_some());
+    }
+
+    #[test]
+    fn qa_inherited_group_lock_on_attached_note_blocks_location_operations() {
+        let mut tab = qa_attached_tab();
+        let note = note_id("note-2");
+        let location = loc_id("loc-a");
+        let group = group_blocks(
+            &mut tab,
+            &[
+                BlockRef::Note(note.clone()),
+                BlockRef::Note(note_id("note-1")),
+            ],
+        )
+        .expect("notes group");
+        assert!(set_group_locked(&mut tab, &group, true));
+        assert!(effective_note_locked(
+            &tab.project,
+            find_note(&tab, "note-2")
+        ));
+        let before = tab.project.clone();
+        tab.selection = Selection::Location(location.clone());
+        assert!(!move_location(&mut tab, &location, 5.0, 5.0));
+        assert!(!set_location_position(&mut tab, &location, 1.0, 2.0));
+        assert!(!resize_location(&mut tab, &location, 320.0));
+        assert!(!move_selection(&mut tab, 5.0, 5.0));
+        assert!(!begin_drag(&mut tab, DragKind::Move));
+        assert!(!begin_drag(&mut tab, DragKind::Resize(location.clone())));
+        assert_eq!(tab.project, before);
+        assert!(tab.drag.is_none());
+        assert!(set_group_locked(&mut tab, &group, false));
+        assert!(move_location(&mut tab, &location, 5.0, 5.0));
+        assert_close(find_location(&tab, "loc-a").x, 5.0);
+        assert_close(find_note(&tab, "note-2").x, 405.0);
+    }
+
+    #[test]
+    fn qa_undo_redo_after_placing_path_in_road_tool_keeps_road_tool() {
+        let mut tab = self::tab();
+        tab.tool = Tool::Road;
+        let path_id = add_path(&mut tab, &pin("pin-b"), &pin("pin-c")).expect("path");
+        assert_eq!(tab.tool, Tool::Road);
+        assert!(tab.inline_edit.is_none());
+        assert!(tab.undo());
+        assert!(path_opt(&tab, path_id.as_str()).is_none());
+        assert_eq!(
+            tab.tool,
+            Tool::Road,
+            "undo after R placement must keep the Road tool active"
+        );
+        assert!(tab.redo());
+        assert!(path_opt(&tab, path_id.as_str()).is_some());
+        assert_eq!(
+            tab.tool,
+            Tool::Road,
+            "redo after R placement must keep the Road tool active"
+        );
+        assert!(tab.inline_edit.is_none());
+    }
+
+    #[test]
+    fn qa_set_group_parent_removes_emptied_old_parent_and_undo_restores_it() {
+        let mut tab = self::tab();
+        let old_parent = group_id("grp-old");
+        let older = group_id("grp-older");
+        let child = group_id("grp-child");
+        tab.project
+            .groups
+            .push(qa_group("grp-older", "Старший", GroupColor::Gold, None));
+        tab.project.groups.push(qa_group(
+            "grp-old",
+            "Старый",
+            GroupColor::Mint,
+            Some(older.clone()),
+        ));
+        tab.project.groups.push(qa_group(
+            "grp-child",
+            "Ребёнок",
+            GroupColor::Rose,
+            Some(old_parent.clone()),
+        ));
+        tab.project
+            .locations
+            .iter_mut()
+            .find(|l| l.id == loc_id("loc-b"))
+            .unwrap()
+            .group_id = Some(child.clone());
+        tab.history.clear();
+        let before = tab.project.clone();
+        assert!(set_group_parent(&mut tab, &child, None));
+        assert!(group_opt(&tab, child.as_str()).is_some());
+        assert_eq!(find_group(&tab, child.as_str()).parent_id, None);
+        assert!(
+            group_opt(&tab, old_parent.as_str()).is_none(),
+            "emptied old parent must be removed"
+        );
+        assert!(
+            group_opt(&tab, older.as_str()).is_none(),
+            "empty ancestors must be removed up the chain"
+        );
+        assert_eq!(find_location(&tab, "loc-b").group_id, Some(child.clone()));
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(
+            tab.project, before,
+            "undo restores groups in one history step"
+        );
+        assert_eq!(
+            find_group(&tab, child.as_str()).parent_id,
+            Some(old_parent.clone())
+        );
+        assert_eq!(find_group(&tab, old_parent.as_str()).parent_id, Some(older));
+        assert!(tab.redo());
+        assert!(group_opt(&tab, old_parent.as_str()).is_none());
+    }
+
+    #[test]
+    fn qa_clipboard_paste_resets_encoding_asset_to_pending() {
+        let mut source = demo_tab(TabId::new(1));
+        let harbor_id = LocationId::from(DEMO_HARBOR_ID);
+        let harbor = source
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == harbor_id)
+            .unwrap()
+            .clone();
+        {
+            let asset = source.assets.get_mut(&harbor.image).unwrap();
+            asset.status = AssetStatus::Encoding;
+            asset.avif_data_url = None;
+        }
+        let clipboard = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Location(harbor_id.clone()),
+        )
+        .expect("clipboard");
+        let mut target = AtlasTab::with_project(
+            TabId::new(2),
+            Project {
+                title: "Цель".to_owned(),
+                locations: Vec::new(),
+                paths: Vec::new(),
+                notes: Vec::new(),
+                groups: Vec::new(),
+            },
+        );
+        let selection = paste_clipboard(&mut target, &clipboard, (0.0, 0.0)).expect("paste");
+        let Selection::Location(new_id) = selection else {
+            panic!("expected location");
+        };
+        let pasted = target
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == new_id)
+            .unwrap();
+        let pasted_asset = target.assets.get(&pasted.image).expect("pasted asset");
+        assert_eq!(pasted_asset.status, AssetStatus::Pending);
+        assert_eq!(pasted_asset.avif_data_url, None);
+        assert!(!pasted_asset.original_data_url.is_empty());
+        // A Ready asset with a stored AVIF URL stays Ready and keeps it.
+
+        {
+            let asset = source.assets.get_mut(&harbor.image).unwrap();
+            asset.status = AssetStatus::Ready;
+            asset.avif_data_url = Some("data:image/avif;base64,AAAA".to_owned());
+        }
+        let clipboard_ready = copy_selection(
+            &source.project,
+            &source.assets,
+            &Selection::Location(harbor_id),
+        )
+        .unwrap();
+        let mut target_ready = AtlasTab::with_project(
+            TabId::new(3),
+            Project {
+                title: "Цель 2".to_owned(),
+                locations: Vec::new(),
+                paths: Vec::new(),
+                notes: Vec::new(),
+                groups: Vec::new(),
+            },
+        );
+        let selection =
+            paste_clipboard(&mut target_ready, &clipboard_ready, (0.0, 0.0)).expect("paste ready");
+        let Selection::Location(ready_id) = selection else {
+            panic!("expected ready location");
+        };
+        let ready_loc = target_ready
+            .project
+            .locations
+            .iter()
+            .find(|l| l.id == ready_id)
+            .unwrap();
+        let pasted_ready = target_ready.assets.get(&ready_loc.image).unwrap();
+        assert_eq!(pasted_ready.status, AssetStatus::Ready);
+        assert_eq!(
+            pasted_ready.avif_data_url.as_deref(),
+            Some("data:image/avif;base64,AAAA")
+        );
+    }
+
+    #[test]
+    fn qa_app_paste_into_other_tab_schedules_background_encoding_for_pasted_asset() {
+        let ctx = Context::default();
+        let mut app = GridMapApp::new_headless();
+        let demo_id = app.tabs.active_id().unwrap();
+        let harbor_id = LocationId::from(DEMO_HARBOR_ID);
+        {
+            let tab = app.tabs.get_mut(demo_id).unwrap();
+            let harbor = tab
+                .project
+                .locations
+                .iter()
+                .find(|l| l.id == harbor_id)
+                .unwrap()
+                .clone();
+            let asset = tab.assets.get_mut(&harbor.image).unwrap();
+            asset.status = AssetStatus::Encoding;
+            asset.avif_data_url = None;
+        }
+        app.tabs.get_mut(demo_id).unwrap().selection = Selection::Location(harbor_id);
+        assert!(app.copy_selection_to_clipboard());
+        app.new_tab();
+        let target_id = app.tabs.active_id().unwrap();
+        assert_ne!(target_id, demo_id);
+        assert!(app.paste_from_clipboard());
+        let pasted_image = {
+            let tab = app.tabs.get(target_id).unwrap();
+            assert_eq!(tab.project.locations.len(), 1);
+            let loc = &tab.project.locations[0];
+            let asset = tab.assets.get(&loc.image).expect("pasted asset");
+            assert!(
+                matches!(asset.status, AssetStatus::Pending | AssetStatus::Encoding),
+                "pasted asset must be re-queued, got {:?}",
+                asset.status
+            );
+            assert_eq!(asset.avif_data_url, None);
+            loc.image.clone()
+        };
+        let mut became_ready = false;
+        for _ in 0..200 {
+            app.poll_worker_events(&ctx);
+            let status = app
+                .tabs
+                .get(target_id)
+                .unwrap()
+                .assets
+                .get(&pasted_image)
+                .map(|asset| asset.status);
+            if status == Some(AssetStatus::Ready) {
+                became_ready = true;
+                break;
+            }
+            let _ = app.worker_pool.wait_idle(Duration::from_millis(500));
+        }
+        assert!(
+            became_ready,
+            "pasted Pending asset must be picked up by background AVIF encoding"
+        );
+        let asset = app
+            .tabs
+            .get(target_id)
+            .unwrap()
+            .assets
+            .get(&pasted_image)
+            .unwrap()
+            .clone();
+        assert!(
+            asset
+                .avif_data_url
+                .as_deref()
+                .is_some_and(|url| url.starts_with("data:image/avif;base64,"))
+        );
+        assert_eq!(app.active_encoding(), None);
+    }
+
+    #[test]
+    fn qa_demo_asset_encoding_quality_sanity() {
+        // Guard that AVIF quality constants used by the app stay in sync.
+        assert_eq!(DEFAULT_AVIF_QUALITY, AVIF_QUALITY as u8);
+        let rgba = [128_u8; 4 * 4 * 4];
+        let q = encode_avif_rgba(&rgba, 4, 4, AVIF_QUALITY).expect("AVIF");
+        assert!(!q.is_empty());
     }
 }

@@ -12,7 +12,7 @@ use egui::{
 };
 
 use crate::app::AtlasTab;
-use crate::model::{LocationId, MAX_ROUTE_ALTERNATIVES, PathId, Project};
+use crate::model::{LocationId, MAX_ROUTE_ALTERNATIVES, PathId, Project, visible_project};
 use crate::routes::{CostMatrix, Route, RouteError, RouteGraph, alternative_routes};
 use crate::theme::{
     BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette,
@@ -69,6 +69,12 @@ pub struct RouteDialogState {
     pub error: Option<RouteError>,
     /// Был ли выполнен расчёт для текущей пары (включая пустой результат).
     pub calculated: bool,
+    /// Позиция окна из настроек, применяется один раз при первом показе.
+    pub restore_pos: Option<[f32; 2]>,
+    /// Размер окна из настроек, применяется один раз при первом показе.
+    pub restore_size: Option<[f32; 2]>,
+    /// Фактический прямоугольник окна в последнем кадре (для сохранения в настройки).
+    pub last_rect: Option<egui::Rect>,
     fingerprint: Option<u64>,
     matrix_cache: Option<(u64, CostMatrix)>,
     matrix_scroll: Vec2,
@@ -86,6 +92,9 @@ impl Default for RouteDialogState {
             selected: None,
             error: None,
             calculated: false,
+            restore_pos: None,
+            restore_size: None,
+            last_rect: None,
             fingerprint: None,
             matrix_cache: None,
             matrix_scroll: Vec2::ZERO,
@@ -244,22 +253,44 @@ pub fn show_route_calculator(
         return;
     }
     sync_with_project(state, tab);
+    // Расчёты, подсветка и кэш матрицы строятся только по видимому проекту:
+    // эффективно скрытые локации/пути не участвуют в маршрутах и матрице.
+    let visible = visible_project(&tab.project);
     let fingerprint = state
         .fingerprint
-        .unwrap_or_else(|| project_fingerprint(&tab.project));
+        .unwrap_or_else(|| project_fingerprint(&visible));
     if state
         .matrix_cache
         .as_ref()
         .is_none_or(|(cached, _)| *cached != fingerprint)
     {
-        state.matrix_cache = Some((fingerprint, CostMatrix::from_project(&tab.project)));
+        state.matrix_cache = Some((fingerprint, CostMatrix::from_project(&visible)));
     }
 
     let p = palette();
     let window_id = Id::unique("gridmap_route_calculator");
     let drag_key = window_id.with("drag_pos");
     let pending_pos = ctx.data(|data| data.get_temp::<Pos2>(drag_key));
-    let origin = pending_pos
+    let restore_pos = state
+        .restore_pos
+        .take()
+        .filter(|pos| pos[0].is_finite() && pos[1].is_finite())
+        .map(|pos| pos2(pos[0], pos[1]));
+    let restore_size = state
+        .restore_size
+        .take()
+        .filter(|size| size[0].is_finite() && size[1].is_finite() && size[0] > 0.0 && size[1] > 0.0)
+        .map(|size| {
+            vec2(
+                size[0].max(ROUTE_CALCULATOR_MIN_WIDTH),
+                size[1].max(ROUTE_CALCULATOR_MIN_HEIGHT),
+            )
+        });
+    let applied_pos = restore_pos.or(pending_pos);
+    if pending_pos.is_some() {
+        ctx.data_mut(|data| data.remove_temp::<Pos2>(drag_key));
+    }
+    let origin = applied_pos
         .or_else(|| {
             ctx.memory(|memory| memory.area_rect(window_id))
                 .map(|rect| rect.min)
@@ -289,11 +320,16 @@ pub fn show_route_calculator(
                 .shadow(floating_shadow())
                 .inner_margin(Margin::same(0)),
         );
-    if let Some(pos) = pending_pos {
-        ctx.data_mut(|data| data.remove_temp::<Pos2>(drag_key));
+    if let Some(pos) = applied_pos {
         window = window.current_pos(pos);
     }
-    let _ = window.show(ctx, |ui| {
+    if let Some(size) = restore_size {
+        // На кадре восстановления фиксируем желаемый размер в памяти `Resize`:
+        // `max_size` подтягивает сохранённый `desired_size` к значению из настроек,
+        // а со следующего кадра окно снова свободно меняет размер краями.
+        window = window.default_size(size).max_size(size);
+    }
+    let shown = window.show(ctx, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         // Пустой фон перехватывает drag, чтобы окно перемещалось только за шапку,
         // а изменение размера шло через штатные края/угол `Window`.
@@ -318,8 +354,8 @@ pub fn show_route_calculator(
                 route_tabs(ui, state);
                 ui.add_space(10.0);
                 match state.tab {
-                    RouteTab::Routes => routes_tab(ui, state, tab),
-                    RouteTab::Matrix => matrix_tab(ui, state, tab),
+                    RouteTab::Routes => routes_tab(ui, state, tab, &visible),
+                    RouteTab::Matrix => matrix_tab(ui, state, &visible),
                 }
             });
         let full_rect = ui.max_rect();
@@ -332,6 +368,9 @@ pub fn show_route_calculator(
             ui.allocate_space(vec2(remaining.x.max(0.0), remaining.y));
         }
     });
+    if let Some(shown) = shown {
+        state.last_rect = Some(shown.response.rect);
+    }
     if let Some(next) = drag_to {
         ctx.data_mut(|data| data.insert_temp(drag_key, next));
     }
@@ -419,9 +458,8 @@ fn window_header(
     (activated(ui, &close_response), moved)
 }
 
-fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
-    let locations: Vec<(LocationId, String)> = tab
-        .project
+fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab, visible: &Project) {
+    let locations: Vec<(LocationId, String)> = visible
         .locations
         .iter()
         .map(|location| (location.id.clone(), display_title(&location.title)))
@@ -499,7 +537,7 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
     }
     ui.add_space(10.0);
 
-    if let Some(empty) = routes_empty_state(&tab.project, state) {
+    if let Some(empty) = routes_empty_state(visible, state) {
         empty_box(ui, &empty.message());
         return;
     }
@@ -539,7 +577,7 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
             ui.spacing_mut().item_spacing.y = 6.0;
             for (index, route) in state.routes.iter().enumerate() {
                 let selected = state.selected == Some(index);
-                if route_card(ui, route, index, selected, &tab.project).clicked() {
+                if route_card(ui, route, index, selected, visible).clicked() {
                     clicked_route = Some(index);
                 }
             }
@@ -551,9 +589,9 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
     ui.add(Label::new(RichText::new(hint_text).font(hint_font).color(p.field_note)).wrap());
 }
 
-fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
+fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, visible: &Project) {
     let p = palette();
-    if tab.project.locations.is_empty() {
+    if visible.locations.is_empty() {
         empty_box(ui, &RoutesEmptyState::NoLocations.message());
         return;
     }
@@ -562,7 +600,7 @@ fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
             .locations
             .iter()
             .map(|id| {
-                tab.project
+                visible
                     .locations
                     .iter()
                     .find(|location| &location.id == id)
@@ -831,10 +869,10 @@ fn route_card(
 }
 
 fn sync_with_project(state: &mut RouteDialogState, tab: &mut AtlasTab) {
-    let fingerprint = project_fingerprint(&tab.project);
+    let visible = visible_project(&tab.project);
+    let fingerprint = project_fingerprint(&visible);
     let project_changed = state.fingerprint != Some(fingerprint);
-    let ids: Vec<LocationId> = tab
-        .project
+    let ids: Vec<LocationId> = visible
         .locations
         .iter()
         .map(|location| location.id.clone())
@@ -853,7 +891,10 @@ fn sync_with_project(state: &mut RouteDialogState, tab: &mut AtlasTab) {
         state.matrix_cache = None;
         state.matrix_scroll = Vec2::ZERO;
         state.matrix_selected_row = None;
-        tab.prune_route_highlight();
+        state.routes.clear();
+        state.selected = None;
+        state.error = None;
+        tab.clear_route_highlight();
     }
     if state.calculated && (project_changed || selection_changed) {
         recalculate(state, tab);
@@ -875,6 +916,7 @@ fn project_fingerprint(project: &Project) -> u64 {
         path.from.hash(&mut hasher);
         path.to.hash(&mut hasher);
         path.travel_hours.to_bits().hash(&mut hasher);
+        path.bidirectional.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -901,7 +943,14 @@ fn recalculate(state: &mut RouteDialogState, tab: &mut AtlasTab) {
         tab.clear_route_highlight();
         return;
     }
-    let graph = RouteGraph::from_project(&tab.project);
+    let visible = visible_project(&tab.project);
+    if !visible.locations.iter().any(|l| l.id == from)
+        || !visible.locations.iter().any(|l| l.id == to)
+    {
+        tab.clear_route_highlight();
+        return;
+    }
+    let graph = RouteGraph::from_project(&visible);
     match alternative_routes(&graph, &from, &to) {
         Ok(routes) => {
             state.routes = routes;

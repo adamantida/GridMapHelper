@@ -29,10 +29,14 @@ use crate::geometry::labels::{
     LABEL_DURATION_PLACEHOLDER, LABEL_EXTRA_WIDTH, LABEL_HEIGHT, LABEL_NAME_PLACEHOLDER,
     LABEL_PADDING, PathLabel, choose_label_pos,
 };
-use crate::geometry::path::{PathGeometry, path_geometry, resolved_waypoint_positions};
+use crate::geometry::path::{
+    PathGeometry, path_geometry_with_note_heights, resolved_waypoint_positions,
+};
 use crate::model::{
     AnchorId, GroupId, LayerKind, Location, LocationId, Note, NoteId, Path, PathId, PathKind,
-    PathRouting, PathShape, Project, layer_sort_key,
+    PathRouting, PathShape, Project, effective_group_hidden, effective_location_hidden,
+    effective_location_locked, effective_note_hidden, effective_note_locked, effective_path_hidden,
+    effective_path_locked, group_descendant_ids, layer_sort_key,
 };
 use crate::theme::palette::{
     self, ANCHOR_DOT_RADIUS, ANCHOR_RADIUS, ATLAS_MASTER, DOT_GRID_SPACING, FRAME_MEDIA_RADIUS,
@@ -234,6 +238,8 @@ pub struct CanvasRenderState<'a> {
     pub overlay: &'a CanvasOverlay,
     /// Подсвеченные пути маршрута; остальные пути приглушаются.
     pub route_highlight: Option<&'a HashSet<PathId>>,
+    /// Показывать скрытые объекты полупрозрачно (режим «Показать скрытые»).
+    pub show_hidden: bool,
 }
 
 impl<'a> CanvasRenderState<'a> {
@@ -253,6 +259,7 @@ impl<'a> CanvasRenderState<'a> {
             tab_id,
             overlay,
             route_highlight: None,
+            show_hidden: false,
         }
     }
 
@@ -260,6 +267,13 @@ impl<'a> CanvasRenderState<'a> {
     #[must_use]
     pub fn with_route_highlight(mut self, route_highlight: &'a HashSet<PathId>) -> Self {
         self.route_highlight = Some(route_highlight);
+        self
+    }
+
+    /// Включает/выключает показ скрытых объектов.
+    #[must_use]
+    pub fn with_show_hidden(mut self, show_hidden: bool) -> Self {
+        self.show_hidden = show_hidden;
         self
     }
 }
@@ -307,17 +321,52 @@ pub fn render_canvas(
 
     draw_background(&painter, viewport, view);
 
-    // Геометрия путей и подписи вычисляются один раз за кадр.
+    // Измеренные высоты заметок, геометрия путей и подписи вычисляются один раз за кадр.
+    let show_hidden = state.show_hidden;
+    let note_heights = measured_note_heights(ctx, state.project);
     let geometries: HashMap<PathId, PathGeometry> = state
         .project
         .paths
         .iter()
+        .filter(|path| show_hidden || !effective_path_hidden(state.project, path))
         .filter_map(|path| {
-            path_geometry(state.project, path).map(|geometry| (path.id.clone(), geometry))
+            path_geometry_with_note_heights(state.project, path, Some(&note_heights))
+                .map(|geometry| (path.id.clone(), geometry))
         })
         .collect();
-    let labels = layout_labels(ctx, state.project, &geometries);
-    let order = z_order(state.project);
+    let labels = layout_labels(ctx, state.project, &geometries, &note_heights, show_hidden);
+    let order: Vec<CanvasObjectId> = z_order(state.project)
+        .into_iter()
+        .filter(|object| match object {
+            CanvasObjectId::Location(id) => {
+                show_hidden
+                    || state
+                        .project
+                        .locations
+                        .iter()
+                        .find(|location| &location.id == id)
+                        .is_none_or(|location| !effective_location_hidden(state.project, location))
+            }
+            CanvasObjectId::Note(id) => {
+                show_hidden
+                    || state
+                        .project
+                        .notes
+                        .iter()
+                        .find(|note| &note.id == id)
+                        .is_none_or(|note| !effective_note_hidden(state.project, note))
+            }
+            CanvasObjectId::Path(id) => {
+                show_hidden
+                    || state
+                        .project
+                        .paths
+                        .iter()
+                        .find(|path| &path.id == id)
+                        .is_none_or(|path| !effective_path_hidden(state.project, path))
+            }
+        })
+        .collect();
     info.paint_order = order.clone();
 
     // Декодирование полноразмерных текстур — только для локаций, пересекающих
@@ -326,12 +375,15 @@ pub fn render_canvas(
     // полный видимый набор текущего кадра.
     let visible_world = visible_world_rect(&view, viewport).inflate(VISIBILITY_MARGIN_WORLD);
     for location in &state.project.locations {
-        if world_rects_intersect(location_frame_rect(location), visible_world) {
+        if (show_hidden || !effective_location_hidden(state.project, location))
+            && world_rects_intersect(location_frame_rect(location), visible_world)
+        {
             textures.mark_visible(state.tab_id, &location.image);
         }
     }
     for location in &state.project.locations {
-        if world_rects_intersect(location_frame_rect(location), visible_world)
+        if (show_hidden || !effective_location_hidden(state.project, location))
+            && world_rects_intersect(location_frame_rect(location), visible_world)
             && let Some(asset) = state.assets.get(&location.image)
         {
             textures.request(state.tab_id, &location.image, asset);
@@ -350,6 +402,10 @@ pub fn render_canvas(
                 let Some(location) = state.project.locations.iter().find(|l| &l.id == id) else {
                     continue;
                 };
+                let hidden = effective_location_hidden(state.project, location);
+                if hidden && !show_hidden {
+                    continue;
+                }
                 let visual = BlockVisual {
                     selected: state.overlay.selected_locations.contains(id),
                     hovered: state.overlay.hover_location.as_ref() == Some(id),
@@ -369,13 +425,18 @@ pub fn render_canvas(
                 } else {
                     info.textures_pending += 1;
                 }
-                draw_location(&painter, view, location, texture, visual, caption);
+                let object_painter = object_painter(&painter, hidden);
+                draw_location(&object_painter, view, location, texture, visual, caption);
                 info.locations_drawn += 1;
             }
             CanvasObjectId::Note(id) => {
                 let Some(note) = state.project.notes.iter().find(|n| &n.id == id) else {
                     continue;
                 };
+                let hidden = effective_note_hidden(state.project, note);
+                if hidden && !show_hidden {
+                    continue;
+                }
                 let visual = BlockVisual {
                     selected: state.overlay.selected_notes.contains(id),
                     hovered: state.overlay.hover_note.as_ref() == Some(id),
@@ -397,13 +458,18 @@ pub fn render_canvas(
                             location.title.as_str()
                         }
                     });
-                draw_note(&painter, view, note, attached_title, visual);
+                let object_painter = object_painter(&painter, hidden);
+                draw_note(&object_painter, view, note, attached_title, visual);
                 info.notes_drawn += 1;
             }
             CanvasObjectId::Path(id) => {
                 let Some(path) = state.project.paths.iter().find(|p| &p.id == id) else {
                     continue;
                 };
+                let hidden = effective_path_hidden(state.project, path);
+                if hidden && !show_hidden {
+                    continue;
+                }
                 let Some(geometry) = geometries.get(id) else {
                     continue;
                 };
@@ -415,7 +481,8 @@ pub fn render_canvas(
                     dimmed: route_active && !highlighted,
                 };
                 let label = labels.iter().find(|label| &label.path_id == id);
-                draw_path(&painter, view, path, geometry, label, visual);
+                let object_painter = object_painter(&painter, hidden);
+                draw_path(&object_painter, view, path, geometry, label, visual);
                 info.paths_drawn += 1;
                 if label.is_some() {
                     info.labels_drawn += 1;
@@ -427,7 +494,14 @@ pub fn render_canvas(
     // Верхний оверлей: сначала кольца выбранных блоков (поверх всех объектов
     // z-порядка), затем рамки групп и мультивыделения, marquee, черновик,
     // waypoint-маркеры, якоря и ручки.
-    draw_selected_block_rings(&painter, ctx, view, state.project, state.overlay);
+    draw_selected_block_rings(
+        &painter,
+        ctx,
+        view,
+        state.project,
+        state.overlay,
+        show_hidden,
+    );
     draw_group_frames(
         &painter,
         ctx,
@@ -435,14 +509,22 @@ pub fn render_canvas(
         state.project,
         state.overlay,
         viewport,
+        show_hidden,
         &mut info,
     );
     draw_marquee(&painter, view, state.overlay.marquee);
     if let Some(draft) = &state.overlay.draft {
-        draw_draft(&painter, view, state.project, draft);
+        draw_draft(&painter, view, state.project, draft, show_hidden);
     }
     draw_waypoints(&painter, view, state.project, state.overlay, &mut info);
-    draw_anchors(&painter, view, state.project, state.overlay, &mut info);
+    draw_anchors(
+        &painter,
+        view,
+        state.project,
+        state.overlay,
+        show_hidden,
+        &mut info,
+    );
     draw_resize_handles(&painter, ctx, view, state.project, state.overlay);
 
     info
@@ -452,12 +534,34 @@ pub fn render_canvas(
 /// фактических высот заметок. Позиции не зависят от текущего zoom.
 #[must_use]
 pub fn layout_canvas_labels(ctx: &Context, project: &Project) -> Vec<PathLabel> {
+    let note_heights = measured_note_heights(ctx, project);
+    layout_canvas_labels_with_note_heights(ctx, project, &note_heights, false)
+}
+
+/// То же, что [`layout_canvas_labels`], с готовыми измеренными высотами заметок
+/// (`NoteId -> эффективная высота в мировых px`) и режимом показа скрытых.
+///
+/// При `show_hidden = false` эффективно скрытые пути не участвуют в раскладке,
+/// а скрытые локации/заметки не считаются препятствиями — результат совпадает с
+/// раскладкой по `visible_project` (экспорт PNG). При `show_hidden = true`
+/// учитываются все объекты.
+#[must_use]
+pub fn layout_canvas_labels_with_note_heights(
+    ctx: &Context,
+    project: &Project,
+    note_heights: &HashMap<NoteId, f32>,
+    show_hidden: bool,
+) -> Vec<PathLabel> {
     let geometries: HashMap<PathId, PathGeometry> = project
         .paths
         .iter()
-        .filter_map(|path| path_geometry(project, path).map(|geometry| (path.id.clone(), geometry)))
+        .filter(|path| show_hidden || !effective_path_hidden(project, path))
+        .filter_map(|path| {
+            path_geometry_with_note_heights(project, path, Some(note_heights))
+                .map(|geometry| (path.id.clone(), geometry))
+        })
         .collect();
-    layout_labels(ctx, project, &geometries)
+    layout_labels(ctx, project, &geometries, note_heights, show_hidden)
 }
 
 // ----------------------------------------------------------------------
@@ -554,20 +658,40 @@ fn measured_label_size(ctx: &Context, path: &Path) -> [f32; 2] {
     ]
 }
 
+/// Измеренные эффективные высоты всех заметок в мировых px (для геометрии,
+/// подписей и hit-test в egui-режиме).
+pub(crate) fn measured_note_heights(ctx: &Context, project: &Project) -> HashMap<NoteId, f32> {
+    project
+        .notes
+        .iter()
+        .map(|note| (note.id.clone(), note_total_height(ctx, note, 1.0)))
+        .collect()
+}
+
 /// Препятствия для подписей: карточки локаций (с запасом геометрии) и заметки
 /// с фактически измеренной высотой текста.
-fn label_obstacles_measured(ctx: &Context, project: &Project) -> Vec<WorldRect> {
+fn label_obstacles_measured(
+    ctx: &Context,
+    project: &Project,
+    note_heights: &HashMap<NoteId, f32>,
+    show_hidden: bool,
+) -> Vec<WorldRect> {
     let mut obstacles = Vec::with_capacity(project.locations.len() + project.notes.len());
     for location in &project.locations {
+        if !show_hidden && effective_location_hidden(project, location) {
+            continue;
+        }
         obstacles.push(location_card_rect(location));
     }
     for note in &project.notes {
-        obstacles.push(WorldRect::new(
-            note.x,
-            note.y,
-            note_width(note),
-            note_total_height(ctx, note, 1.0),
-        ));
+        if !show_hidden && effective_note_hidden(project, note) {
+            continue;
+        }
+        let height = note_heights
+            .get(&note.id)
+            .copied()
+            .unwrap_or_else(|| note_total_height(ctx, note, 1.0));
+        obstacles.push(WorldRect::new(note.x, note.y, note_width(note), height));
     }
     obstacles
 }
@@ -576,11 +700,16 @@ fn layout_labels(
     ctx: &Context,
     project: &Project,
     geometries: &HashMap<PathId, PathGeometry>,
+    note_heights: &HashMap<NoteId, f32>,
+    show_hidden: bool,
 ) -> Vec<PathLabel> {
-    let obstacles = label_obstacles_measured(ctx, project);
+    let obstacles = label_obstacles_measured(ctx, project, note_heights, show_hidden);
     let mut placed: Vec<WorldRect> = Vec::with_capacity(project.paths.len());
     let mut labels = Vec::with_capacity(project.paths.len());
     for path in &project.paths {
+        if !show_hidden && effective_path_hidden(project, path) {
+            continue;
+        }
         let Some(geometry) = geometries.get(&path.id) else {
             continue;
         };
@@ -604,6 +733,18 @@ fn layout_labels(
 
 /// Число сегментов на один скруглённый угол при построении mesh.
 const ROUNDED_RECT_SEGMENTS: usize = 5;
+
+/// Прозрачность скрытых объектов в режиме «Показать скрытые».
+const HIDDEN_OBJECT_OPACITY: f32 = 0.4;
+
+/// Painter для объекта: скрытые объекты рисуются полупрозрачно.
+fn object_painter(painter: &Painter, hidden: bool) -> Painter {
+    let mut result = painter.clone();
+    if hidden {
+        result.multiply_opacity(HIDDEN_OBJECT_OPACITY);
+    }
+    result
+}
 
 /// Точки периметра скруглённого прямоугольника по часовой стрелке.
 fn rounded_rect_perimeter(rect: Rect, radius: f32, segments_per_corner: usize) -> Vec<Pos2> {
@@ -1386,9 +1527,28 @@ fn draw_path_label(
 // Черновик пути, waypoint-маркеры, якоря, ручки ресайза
 // ----------------------------------------------------------------------
 
-fn draw_draft(painter: &Painter, view: ViewTransform, project: &Project, draft: &DraftPath) {
+fn draw_draft(
+    painter: &Painter,
+    view: ViewTransform,
+    project: &Project,
+    draft: &DraftPath,
+    show_hidden: bool,
+) {
     let p = &ATLAS_MASTER;
     let zoom = view.zoom();
+    if !show_hidden {
+        if let Some((location, _)) = crate::geometry::find_anchor(project, &draft.from)
+            && effective_location_hidden(project, location)
+        {
+            return;
+        }
+        if let Some(anchor_id) = &draft.to_anchor
+            && let Some((location, _)) = crate::geometry::find_anchor(project, anchor_id)
+            && effective_location_hidden(project, location)
+        {
+            return;
+        }
+    }
     let Some(from) = anchor_world_pos_by_id(project, &draft.from) else {
         return;
     };
@@ -1443,6 +1603,9 @@ fn draw_waypoints(
     let Some(path) = project.paths.iter().find(|path| &path.id == selected_id) else {
         return;
     };
+    if effective_path_locked(project, path) || effective_path_hidden(project, path) {
+        return;
+    }
     if path.routing != PathRouting::Over || path.shape == PathShape::Curved {
         return;
     }
@@ -1507,10 +1670,16 @@ fn draw_anchors(
     view: ViewTransform,
     project: &Project,
     overlay: &CanvasOverlay,
+    show_hidden: bool,
     info: &mut CanvasFrameInfo,
 ) {
     let zoom = view.zoom();
     for location in &project.locations {
+        let hidden = effective_location_hidden(project, location);
+        if hidden && !show_hidden {
+            continue;
+        }
+        let anchor_painter = object_painter(painter, hidden);
         for anchor in &location.anchors {
             let selected = overlay.selected_anchor.as_ref() == Some(&anchor.id);
             let draft_source = overlay
@@ -1520,7 +1689,7 @@ fn draw_anchors(
             let hovered = overlay.hover_anchor.as_ref() == Some(&anchor.id) && !draft_source;
             let center = view.pos(anchor_world_pos(location, anchor));
             draw_anchor(
-                painter,
+                &anchor_painter,
                 center,
                 zoom,
                 AnchorVisual {
@@ -1570,7 +1739,10 @@ fn draw_resize_handles(
     let zoom = view.zoom();
     if overlay.show_resize_handles {
         for location in &project.locations {
-            if overlay.selected_locations.contains(&location.id) {
+            if overlay.selected_locations.contains(&location.id)
+                && !effective_location_locked(project, location)
+                && !effective_location_hidden(project, location)
+            {
                 let hovered = overlay.hover_resize_handle.as_ref() == Some(&location.id);
                 let center = view.pos(resize_handle_center(location));
                 draw_resize_handle(painter, center, zoom, hovered);
@@ -1579,7 +1751,10 @@ fn draw_resize_handles(
     }
     if overlay.show_note_resize_handles {
         for note in &project.notes {
-            if overlay.selected_notes.contains(&note.id) {
+            if overlay.selected_notes.contains(&note.id)
+                && !effective_note_locked(project, note)
+                && !effective_note_hidden(project, note)
+            {
                 let rect = note_card_screen_rect(ctx, view, note);
                 let hovered = overlay.hover_note_resize_handle.as_ref() == Some(&note.id);
                 draw_resize_handle(painter, rect.right_bottom(), zoom, hovered);
@@ -1613,11 +1788,14 @@ fn draw_selected_block_rings(
     view: ViewTransform,
     project: &Project,
     overlay: &CanvasOverlay,
+    show_hidden: bool,
 ) {
     let p = &ATLAS_MASTER;
     let zoom = view.zoom();
     for location in &project.locations {
-        if overlay.selected_locations.contains(&location.id) {
+        if overlay.selected_locations.contains(&location.id)
+            && (show_hidden || !effective_location_hidden(project, location))
+        {
             let frame = view.rect(location_frame_rect(location));
             draw_selection_ring(
                 painter,
@@ -1629,7 +1807,9 @@ fn draw_selected_block_rings(
         }
     }
     for note in &project.notes {
-        if overlay.selected_notes.contains(&note.id) {
+        if overlay.selected_notes.contains(&note.id)
+            && (show_hidden || !effective_note_hidden(project, note))
+        {
             let rect = note_card_screen_rect(ctx, view, note);
             draw_selection_ring(
                 painter,
@@ -1646,6 +1826,7 @@ fn draw_selected_block_rings(
 // Группы, мультивыделение, marquee
 // ----------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn draw_group_frames(
     painter: &Painter,
     ctx: &Context,
@@ -1653,6 +1834,7 @@ fn draw_group_frames(
     project: &Project,
     overlay: &CanvasOverlay,
     viewport: Rect,
+    show_hidden: bool,
     info: &mut CanvasFrameInfo,
 ) {
     let p = &ATLAS_MASTER;
@@ -1660,21 +1842,31 @@ fn draw_group_frames(
 
     if let Some(group_id) = &overlay.selected_group
         && let Some(group) = project.groups.iter().find(|group| &group.id == group_id)
+        && (show_hidden || !effective_group_hidden(project, group_id))
     {
+        let tree: HashSet<GroupId> = group_descendant_ids(project, group_id)
+            .into_iter()
+            .collect();
         let mut bounds: Option<Rect> = None;
         for location in &project.locations {
-            if location.group_id.as_ref() == Some(group_id) {
+            if location.group_id.as_ref().is_some_and(|g| tree.contains(g))
+                && (show_hidden || !effective_location_hidden(project, location))
+            {
                 bounds = union_opt(bounds, location_card_screen_rect(ctx, view, location));
             }
         }
         for note in &project.notes {
-            if note.group_id.as_ref() == Some(group_id) {
+            if note.group_id.as_ref().is_some_and(|g| tree.contains(g))
+                && (show_hidden || !effective_note_hidden(project, note))
+            {
                 bounds = union_opt(bounds, note_card_screen_rect(ctx, view, note));
             }
         }
         if let Some(bounds) = bounds {
             let frame = bounds.expand(GROUP_FRAME_PAD * zoom);
             let radius = GROUP_FRAME_RADIUS * zoom;
+            let group_hidden = effective_group_hidden(project, group_id);
+            let painter = &object_painter(painter, group_hidden);
             painter.rect_stroke(
                 frame,
                 radius,
@@ -1732,12 +1924,16 @@ fn draw_group_frames(
     if overlay.multi_select {
         let mut bounds: Option<Rect> = None;
         for location in &project.locations {
-            if overlay.selected_locations.contains(&location.id) {
+            if overlay.selected_locations.contains(&location.id)
+                && (show_hidden || !effective_location_hidden(project, location))
+            {
                 bounds = union_opt(bounds, location_card_screen_rect(ctx, view, location));
             }
         }
         for note in &project.notes {
-            if overlay.selected_notes.contains(&note.id) {
+            if overlay.selected_notes.contains(&note.id)
+                && (show_hidden || !effective_note_hidden(project, note))
+            {
                 bounds = union_opt(bounds, note_card_screen_rect(ctx, view, note));
             }
         }

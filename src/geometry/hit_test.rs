@@ -10,17 +10,18 @@ use std::collections::HashMap;
 
 use crate::model::{
     AnchorId, LayerKind, Location, LocationId, Note, NoteId, Path, PathId, PathRouting, PathShape,
-    Project, layer_sort_key,
+    Project, effective_location_hidden, effective_note_hidden, effective_path_hidden,
+    layer_sort_key,
 };
 
 use super::base::{
-    Rect, anchor_world_pos, anchor_world_pos_by_id, distance, location_card_rect, note_rect,
-    note_width, resize_handle_center,
+    anchor_world_pos, anchor_world_pos_by_id, distance, location_card_rect, note_rect,
+    note_rect_measured, resize_handle_center,
 };
 use super::labels::{PathLabel, estimate_label_size, layout_path_labels_from_geometries};
 use super::path::{
     PATH_HIT_TOLERANCE, PathGeometry, all_path_geometries, path_geometry,
-    resolved_waypoint_positions,
+    path_geometry_with_note_heights, resolved_waypoint_positions,
 };
 
 /// Радиус попадания в якорь (кнопка 28 px в макете).
@@ -92,8 +93,23 @@ fn paths_top_first(project: &Project) -> Vec<usize> {
 
 /// Попадание в якорь (верхний оверлей; якоря последних локаций выше).
 pub fn hit_test_anchor(project: &Project, point: [f32; 2]) -> Option<(AnchorId, LocationId)> {
+    hit_test_anchor_with_hidden(project, point, false)
+}
+
+/// Попадание в якорь с выбором, учитывать ли эффективно скрытые локации.
+///
+/// `include_hidden = false` пропускает якоря эффективно скрытых локаций
+/// (для ghost-режима передайте `true`).
+pub fn hit_test_anchor_with_hidden(
+    project: &Project,
+    point: [f32; 2],
+    include_hidden: bool,
+) -> Option<(AnchorId, LocationId)> {
     for &location_index in &locations_top_first(project) {
         let location = &project.locations[location_index];
+        if !include_hidden && effective_location_hidden(project, location) {
+            continue;
+        }
         for anchor in location.anchors.iter().rev() {
             if distance(point, anchor_world_pos(location, anchor)) <= ANCHOR_HIT_RADIUS {
                 return Some((anchor.id.clone(), location.id.clone()));
@@ -105,8 +121,20 @@ pub fn hit_test_anchor(project: &Project, point: [f32; 2]) -> Option<(AnchorId, 
 
 /// Попадание в карточку локации (самая верхняя по `z_index`).
 pub fn hit_test_location(project: &Project, point: [f32; 2]) -> Option<LocationId> {
+    hit_test_location_with_hidden(project, point, false)
+}
+
+/// Попадание в карточку локации с выбором, учитывать ли скрытые локации.
+pub fn hit_test_location_with_hidden(
+    project: &Project,
+    point: [f32; 2],
+    include_hidden: bool,
+) -> Option<LocationId> {
     for &index in &locations_top_first(project) {
         let location = &project.locations[index];
+        if !include_hidden && effective_location_hidden(project, location) {
+            continue;
+        }
         if location_card_rect(location).contains(point) {
             return Some(location.id.clone());
         }
@@ -116,8 +144,20 @@ pub fn hit_test_location(project: &Project, point: [f32; 2]) -> Option<LocationI
 
 /// Попадание в заметку (самая верхняя по `z_index`).
 pub fn hit_test_note(project: &Project, point: [f32; 2]) -> Option<NoteId> {
+    hit_test_note_with_hidden(project, point, false)
+}
+
+/// Попадание в заметку с выбором, учитывать ли скрытые заметки.
+pub fn hit_test_note_with_hidden(
+    project: &Project,
+    point: [f32; 2],
+    include_hidden: bool,
+) -> Option<NoteId> {
     for &index in &notes_top_first(project) {
         let note = &project.notes[index];
+        if !include_hidden && effective_note_hidden(project, note) {
+            continue;
+        }
         if note_rect(note).contains(point) {
             return Some(note.id.clone());
         }
@@ -127,8 +167,24 @@ pub fn hit_test_note(project: &Project, point: [f32; 2]) -> Option<NoteId> {
 
 /// Попадание в линию пути по спрямлённой геометрии с допуском `tolerance` мировых px.
 pub fn hit_test_path(project: &Project, point: [f32; 2], tolerance: f32) -> Option<PathId> {
+    hit_test_path_with_hidden(project, point, tolerance, false)
+}
+
+/// Попадание в линию пути с выбором, учитывать ли эффективно скрытые пути.
+///
+/// Геометрия `Around` строится с оценкой высоты заметок; measured-вариант —
+/// [`hit_test_with_labels_note_heights_and_hidden`].
+pub fn hit_test_path_with_hidden(
+    project: &Project,
+    point: [f32; 2],
+    tolerance: f32,
+    include_hidden: bool,
+) -> Option<PathId> {
     for &index in &paths_top_first(project) {
         let path = &project.paths[index];
+        if !include_hidden && effective_path_hidden(project, path) {
+            continue;
+        }
         let Some(geometry) = path_geometry(project, path) else {
             continue;
         };
@@ -163,6 +219,17 @@ pub fn hit_test_path_labels_in_project(
     labels: &[PathLabel],
     point: [f32; 2],
 ) -> Option<PathId> {
+    hit_test_path_labels_in_project_with_hidden(project, labels, point, false)
+}
+
+/// Попадание в подпись пути с `z_index`-ранжированием и выбором, учитывать ли
+/// эффективно скрытые пути.
+pub fn hit_test_path_labels_in_project_with_hidden(
+    project: &Project,
+    labels: &[PathLabel],
+    point: [f32; 2],
+    include_hidden: bool,
+) -> Option<PathId> {
     let mut best: Option<((i32, usize, usize), PathId)> = None;
     for (label_index, label) in labels.iter().enumerate() {
         if !label.rect.contains(point) {
@@ -175,7 +242,11 @@ pub fn hit_test_path_labels_in_project(
         else {
             continue;
         };
-        let rank = (project.paths[path_index].z_index, path_index, label_index);
+        let path = &project.paths[path_index];
+        if !include_hidden && effective_path_hidden(project, path) {
+            continue;
+        }
+        let rank = (path.z_index, path_index, label_index);
         if best.as_ref().is_none_or(|(best_rank, _)| rank > *best_rank) {
             best = Some((rank, label.path_id.clone()));
         }
@@ -189,11 +260,25 @@ pub fn hit_test_resize_handle(
     selected_location: Option<&LocationId>,
     point: [f32; 2],
 ) -> Option<LocationId> {
+    hit_test_resize_handle_with_hidden(project, selected_location, point, false)
+}
+
+/// Попадание в ручку ресайза выбранной локации с выбором, учитывать ли скрытые
+/// локации.
+pub fn hit_test_resize_handle_with_hidden(
+    project: &Project,
+    selected_location: Option<&LocationId>,
+    point: [f32; 2],
+    include_hidden: bool,
+) -> Option<LocationId> {
     let selected = selected_location?;
     let location = project
         .locations
         .iter()
         .find(|location| &location.id == selected)?;
+    if !include_hidden && effective_location_hidden(project, location) {
+        return None;
+    }
     if distance(point, resize_handle_center(location)) <= RESIZE_HANDLE_RADIUS {
         Some(location.id.clone())
     } else {
@@ -210,8 +295,22 @@ pub fn hit_test_waypoint(
     selected_path: Option<&PathId>,
     point: [f32; 2],
 ) -> Option<(PathId, usize)> {
+    hit_test_waypoint_with_hidden(project, selected_path, point, false)
+}
+
+/// Попадание в waypoint-маркер выбранного пути с выбором, учитывать ли
+/// эффективно скрытые пути.
+pub fn hit_test_waypoint_with_hidden(
+    project: &Project,
+    selected_path: Option<&PathId>,
+    point: [f32; 2],
+    include_hidden: bool,
+) -> Option<(PathId, usize)> {
     let selected = selected_path?;
     let path: &Path = project.paths.iter().find(|path| &path.id == selected)?;
+    if !include_hidden && effective_path_hidden(project, path) {
+        return None;
+    }
     if path.routing != PathRouting::Over || path.shape == PathShape::Curved {
         return None;
     }
@@ -248,11 +347,14 @@ pub fn hit_test(
     hit_test_resolved(
         project,
         point,
-        selected_location,
-        selected_path,
-        &labels,
-        Some(&geometries),
-        None,
+        &HitTestQuery {
+            selected_location,
+            selected_path,
+            labels: &labels,
+            geometries: Some(&geometries),
+            note_heights: None,
+            include_hidden: false,
+        },
     )
 }
 
@@ -289,6 +391,8 @@ pub fn hit_test_with_labels(
 /// `note_heights` задаёт измеренную эффективную высоту заметок в мировых px
 /// (например, из canvas-раскладки): для заметки из карты берётся
 /// `Rect { x, y, width: note_width(note), height }`, иначе — оценка [`note_rect`].
+/// Эффективно скрытые цели исключаются; для ghost-режима используйте
+/// [`hit_test_with_labels_note_heights_and_hidden`] с `include_hidden = true`.
 /// Остальные правила приоритетов те же, что у [`hit_test_with_labels`].
 pub fn hit_test_with_labels_and_note_heights(
     project: &Project,
@@ -298,33 +402,82 @@ pub fn hit_test_with_labels_and_note_heights(
     labels: &[PathLabel],
     note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> Option<HitTarget> {
-    hit_test_resolved(
+    hit_test_with_labels_note_heights_and_hidden(
         project,
         world,
         selected_location,
         selected_path,
         labels,
-        None,
         note_heights,
+        false,
     )
+}
+
+/// Полный hit-test полотна с готовыми подписями, измеренными высотами заметок и
+/// выбором, учитывать ли эффективно скрытые цели.
+///
+/// `include_hidden = false` исключает скрытые локации, заметки, пути с скрытым
+/// концом (включая отсутствующий якорь), их якоря/подписи/ручки/waypoint-маркеры.
+/// `note_heights` используется и для прямоугольника заметки, и для геометрии
+/// `Around` (ленивые вычисления [`path_geometry_with_note_heights`]).
+pub fn hit_test_with_labels_note_heights_and_hidden(
+    project: &Project,
+    world: [f32; 2],
+    selected_location: Option<&LocationId>,
+    selected_path: Option<&PathId>,
+    labels: &[PathLabel],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+    include_hidden: bool,
+) -> Option<HitTarget> {
+    hit_test_resolved(
+        project,
+        world,
+        &HitTestQuery {
+            selected_location,
+            selected_path,
+            labels,
+            geometries: None,
+            note_heights,
+            include_hidden,
+        },
+    )
+}
+
+struct HitTestQuery<'a> {
+    selected_location: Option<&'a LocationId>,
+    selected_path: Option<&'a PathId>,
+    labels: &'a [PathLabel],
+    geometries: Option<&'a HashMap<PathId, PathGeometry>>,
+    note_heights: Option<&'a HashMap<NoteId, f32>>,
+    include_hidden: bool,
 }
 
 fn hit_test_resolved(
     project: &Project,
     point: [f32; 2],
-    selected_location: Option<&LocationId>,
-    selected_path: Option<&PathId>,
-    labels: &[PathLabel],
-    geometries: Option<&HashMap<PathId, PathGeometry>>,
-    note_heights: Option<&HashMap<NoteId, f32>>,
+    query: &HitTestQuery<'_>,
 ) -> Option<HitTarget> {
-    if let Some(location_id) = hit_test_resize_handle(project, selected_location, point) {
+    let HitTestQuery {
+        selected_location,
+        selected_path,
+        labels,
+        geometries,
+        note_heights,
+        include_hidden,
+    } = *query;
+    if let Some(location_id) =
+        hit_test_resize_handle_with_hidden(project, selected_location, point, include_hidden)
+    {
         return Some(HitTarget::ResizeHandle { location_id });
     }
-    if let Some((path_id, index)) = hit_test_waypoint(project, selected_path, point) {
+    if let Some((path_id, index)) =
+        hit_test_waypoint_with_hidden(project, selected_path, point, include_hidden)
+    {
         return Some(HitTarget::Waypoint { path_id, index });
     }
-    if let Some((anchor_id, location_id)) = hit_test_anchor(project, point) {
+    if let Some((anchor_id, location_id)) =
+        hit_test_anchor_with_hidden(project, point, include_hidden)
+    {
         return Some(HitTarget::Anchor {
             anchor_id,
             location_id,
@@ -342,11 +495,11 @@ fn hit_test_resolved(
         else {
             continue;
         };
-        let (z, kind_rank, index) = layer_sort_key(
-            project.paths[path_index].z_index,
-            LayerKind::Path,
-            path_index,
-        );
+        let owner = &project.paths[path_index];
+        if !include_hidden && effective_path_hidden(project, owner) {
+            continue;
+        }
+        let (z, kind_rank, index) = layer_sort_key(owner.z_index, LayerKind::Path, path_index);
         let rank = (z, kind_rank, index, 1, label_index);
         consider_hit(
             &mut best,
@@ -367,10 +520,13 @@ fn hit_test_resolved(
         }
         match block {
             Block::Path(_, path) => {
+                if !include_hidden && effective_path_hidden(project, path) {
+                    continue;
+                }
                 let geometry = if let Some(geometries) = geometries {
                     geometries.get(&path.id).cloned()
                 } else {
-                    path_geometry(project, path)
+                    path_geometry_with_note_heights(project, path, note_heights)
                 };
                 if let Some(geometry) = geometry
                     && geometry.distance_to_point(point) <= PATH_HIT_TOLERANCE
@@ -385,13 +541,10 @@ fn hit_test_resolved(
                 }
             }
             Block::Note(_, note) => {
-                let rect = note_heights
-                    .and_then(|heights| heights.get(&note.id))
-                    .filter(|height| height.is_finite())
-                    .map_or_else(
-                        || note_rect(note),
-                        |height| Rect::new(note.x, note.y, note_width(note), *height),
-                    );
+                if !include_hidden && effective_note_hidden(project, note) {
+                    continue;
+                }
+                let rect = note_rect_measured(note, note_heights);
                 if rect.contains(point) {
                     consider_hit(
                         &mut best,
@@ -403,6 +556,9 @@ fn hit_test_resolved(
                 }
             }
             Block::Location(_, location) => {
+                if !include_hidden && effective_location_hidden(project, location) {
+                    continue;
+                }
                 if location_card_rect(location).contains(point) {
                     consider_hit(
                         &mut best,

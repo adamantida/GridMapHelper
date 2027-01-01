@@ -469,3 +469,128 @@ fn insert_image_from_data_url_maps_errors_without_changing_store() {
     );
     assert_eq!(store.len(), 1, "failed decode must not change the store");
 }
+
+fn noisy_rgba_image(size: u32) -> DecodedImage {
+    let mut rgba = Vec::with_capacity((size as usize) * (size as usize) * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let r = ((x * 37 + y * 17) % 256) as u8;
+            let g = ((x * 13 + y * 53 + 40) % 256) as u8;
+            let b = ((x * 7 + y * 29 + 90) % 256) as u8;
+            let a = (140 + ((x * 5 + y * 3) % 116)) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    DecodedImage::new(size, size, rgba)
+}
+
+fn mean_abs_diff(expected: &DecodedImage, actual: &DecodedImage) -> f64 {
+    assert_eq!(
+        (expected.width, expected.height),
+        (actual.width, actual.height),
+        "decoded image dimensions must match the source"
+    );
+    assert_eq!(expected.rgba.len(), actual.rgba.len());
+    let sum: u64 = expected
+        .rgba
+        .iter()
+        .zip(actual.rgba.iter())
+        .map(|(left, right)| u64::from(left.abs_diff(*right)))
+        .sum();
+    sum as f64 / expected.rgba.len() as f64
+}
+
+#[test]
+fn avif_quality_is_validated_and_passed_to_the_encoder() {
+    assert_eq!(AVIF_QUALITY_MIN, 1.0);
+    assert_eq!(AVIF_QUALITY_MAX, 100.0);
+    assert_eq!(AVIF_QUALITY, 75.0);
+
+    let source = noisy_rgba_image(48);
+    for quality in [AVIF_QUALITY_MIN, 50.0, AVIF_QUALITY, AVIF_QUALITY_MAX] {
+        let from_rgba = encode_avif_rgba(&source.rgba, source.width, source.height, quality)
+            .unwrap_or_else(|error| panic!("quality {quality} must encode: {error}"));
+        let from_image = encode_avif(&source, quality)
+            .unwrap_or_else(|error| panic!("encode_avif quality {quality} must encode: {error}"));
+        assert_eq!(
+            from_rgba, from_image,
+            "encode_avif must delegate to encode_avif_rgba with the same quality"
+        );
+        assert!(from_rgba.len() >= 16);
+        assert_eq!(
+            &from_rgba[4..8],
+            b"ftyp",
+            "encoded quality output must be AVIF"
+        );
+        let decoded = decode_avif(&from_rgba)
+            .unwrap_or_else(|error| panic!("quality {quality} output must decode: {error}"));
+        assert_eq!((decoded.width, decoded.height), (48, 48));
+        assert_eq!(decoded.rgba.len(), 48 * 48 * 4);
+    }
+
+    // Качество реально доходит до ravif: q1 и q100 дают разные потери и размер.
+    let low_bytes = encode_avif(&source, AVIF_QUALITY_MIN).expect("q1 must encode");
+    let high_bytes = encode_avif(&source, AVIF_QUALITY_MAX).expect("q100 must encode");
+    assert_ne!(low_bytes, high_bytes, "q1 and q100 must differ");
+    let low = decode_avif(&low_bytes).expect("q1 output must decode");
+    let high = decode_avif(&high_bytes).expect("q100 output must decode");
+    let low_error = mean_abs_diff(&source, &low);
+    let high_error = mean_abs_diff(&source, &high);
+    assert!(
+        high_error < low_error,
+        "q100 error {high_error:.3} must be lower than q1 error {low_error:.3}"
+    );
+    assert!(
+        high_bytes.len() > low_bytes.len(),
+        "q100 stream ({} bytes) must be larger than q1 stream ({} bytes)",
+        high_bytes.len(),
+        low_bytes.len()
+    );
+
+    // Внутри диапазона (включая дробные значения у границ) качество допустимо.
+    for quality in [1.0, 1.0001, 99.9999, 100.0] {
+        assert!(
+            encode_avif(&DecodedImage::new(2, 2, vec![128; 16]), quality).is_ok(),
+            "quality {quality} must be accepted"
+        );
+    }
+
+    // Вне диапазона и неконечные значения не клампятся, а возвращают InvalidQuality.
+    for invalid in [
+        0.0_f32,
+        0.9999,
+        -1.0,
+        100.0001,
+        100.5,
+        1_000.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let error = encode_avif_rgba(&source.rgba, source.width, source.height, invalid)
+            .expect_err("invalid quality must be rejected by encode_avif_rgba");
+        match error {
+            AvifError::InvalidQuality { quality } => {
+                if invalid.is_nan() {
+                    assert!(
+                        quality.is_nan(),
+                        "NaN quality must be preserved in the error"
+                    );
+                } else {
+                    assert_eq!(quality, invalid, "error must report the rejected quality");
+                }
+            }
+            other => panic!("quality {invalid} must yield InvalidQuality, got {other:?}"),
+        }
+        assert!(
+            error.to_string().contains("качество"),
+            "InvalidQuality message must mention quality: {error}"
+        );
+        let via_image = encode_avif(&source, invalid)
+            .expect_err("invalid quality must be rejected by encode_avif");
+        assert!(
+            matches!(via_image, AvifError::InvalidQuality { .. }),
+            "quality {invalid} via encode_avif must yield InvalidQuality, got {via_image:?}"
+        );
+    }
+}

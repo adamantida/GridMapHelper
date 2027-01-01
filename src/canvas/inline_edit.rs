@@ -37,11 +37,15 @@ use crate::app::state::InlineTarget;
 use crate::app::tab::AtlasTab;
 use crate::geometry::base::{Rect as WorldRect, location_image_rect, note_width};
 use crate::geometry::camera::Camera;
-use crate::geometry::hit_test::{HitTarget, hit_test_with_labels_and_note_heights};
+use crate::geometry::hit_test::{HitTarget, hit_test_with_labels_note_heights_and_hidden};
 use crate::geometry::labels::{
     LABEL_DURATION_PLACEHOLDER, LABEL_NAME_PLACEHOLDER, LABEL_PADDING, PathLabel,
 };
-use crate::model::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, NoteId, PathId, Project};
+use crate::model::{
+    MAX_TEXT_CHARS, MAX_TITLE_CHARS, NoteId, PathId, Project, effective_location_hidden,
+    effective_location_locked, effective_note_hidden, effective_note_locked, effective_path_hidden,
+    effective_path_locked,
+};
 use crate::theme::palette::{self, ATLAS_MASTER, CONTROL_RADIUS};
 
 use super::layout;
@@ -145,11 +149,17 @@ pub fn apply_inline_key(
         return outcome;
     };
     let action = inline_key_action(&edit.target, key, shift, ctrl);
+    let editable = inline_target_editable(&tab.project, &edit.target);
     let current = edit.text.clone();
     match action {
         InlineKeyAction::Commit => {
-            let _ = commit_inline_edit(tab);
-            outcome.committed = true;
+            if editable {
+                let _ = commit_inline_edit(tab);
+                outcome.committed = true;
+            } else {
+                let _ = cancel_inline_edit(tab);
+                outcome.cancelled = true;
+            }
             outcome.repaint = true;
         }
         InlineKeyAction::Cancel => {
@@ -158,9 +168,15 @@ pub fn apply_inline_key(
             outcome.repaint = true;
         }
         InlineKeyAction::InsertNewline => {
-            outcome.shown = true;
-            if update_inline_edit(tab, format!("{current}\n")) {
-                outcome.changed = true;
+            if editable {
+                outcome.shown = true;
+                if update_inline_edit(tab, format!("{current}\n")) {
+                    outcome.changed = true;
+                    outcome.repaint = true;
+                }
+            } else {
+                let _ = cancel_inline_edit(tab);
+                outcome.cancelled = true;
                 outcome.repaint = true;
             }
         }
@@ -440,15 +456,28 @@ fn inline_target_internal(
     labels: &[PathLabel],
     part_widths: Option<&layout::LabelPartWidths>,
     note_heights: Option<&HashMap<NoteId, f32>>,
+    show_hidden: bool,
 ) -> Option<InlineTarget> {
-    let hit =
-        hit_test_with_labels_and_note_heights(project, world, None, None, labels, note_heights);
+    let hit = hit_test_with_labels_note_heights_and_hidden(
+        project,
+        world,
+        None,
+        None,
+        labels,
+        note_heights,
+        show_hidden,
+    );
     match hit {
         Some(HitTarget::Location { location_id }) => {
             let location = project
                 .locations
                 .iter()
                 .find(|location| location.id == location_id)?;
+            if effective_location_locked(project, location)
+                || effective_location_hidden(project, location)
+            {
+                return None;
+            }
             if layout::location_title_world_rect(location)
                 .inflate(3.0)
                 .contains(world)
@@ -460,6 +489,9 @@ fn inline_target_internal(
         }
         Some(HitTarget::Note { note_id }) => {
             let note = project.notes.iter().find(|note| note.id == note_id)?;
+            if effective_note_locked(project, note) || effective_note_hidden(project, note) {
+                return None;
+            }
             if layout::note_title_world_rect(note)
                 .inflate(3.0)
                 .contains(world)
@@ -477,6 +509,9 @@ fn inline_target_internal(
         }
         Some(HitTarget::PathLabel { path_id }) => {
             let path = project.paths.iter().find(|path| path.id == path_id)?;
+            if effective_path_locked(project, path) || effective_path_hidden(project, path) {
+                return None;
+            }
             let label = labels.iter().find(|label| label.path_id == path_id)?;
             let widths = part_widths
                 .and_then(|widths| widths.get(&path_id).copied())
@@ -484,6 +519,35 @@ fn inline_target_internal(
             path_inline_target(&path_id, world, label, widths)
         }
         _ => None,
+    }
+}
+
+/// Можно ли редактировать поле цели: объект существует и не скрыт/не заблокирован
+/// (замок и скрытость наследуются от группы).
+fn inline_target_editable(project: &Project, target: &InlineTarget) -> bool {
+    match target {
+        InlineTarget::LocationTitle(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .is_some_and(|location| {
+                !effective_location_locked(project, location)
+                    && !effective_location_hidden(project, location)
+            }),
+        InlineTarget::NoteTitle(id) | InlineTarget::NoteText(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .is_some_and(|note| {
+                !effective_note_locked(project, note) && !effective_note_hidden(project, note)
+            }),
+        InlineTarget::PathName(id) | InlineTarget::PathDuration(id) => project
+            .paths
+            .iter()
+            .find(|path| &path.id == id)
+            .is_some_and(|path| {
+                !effective_path_locked(project, path) && !effective_path_hidden(project, path)
+            }),
     }
 }
 
@@ -501,7 +565,7 @@ pub fn inline_target_at_world(
     world: [f32; 2],
     labels: &[PathLabel],
 ) -> Option<InlineTarget> {
-    inline_target_internal(project, world, labels, None, None)
+    inline_target_internal(project, world, labels, None, None, false)
 }
 
 /// То же, что [`inline_target_at_world`], но с измеренными ширинами полей подписи
@@ -517,7 +581,7 @@ pub fn inline_target_at_world_with_widths(
     labels: &[PathLabel],
     part_widths: &layout::LabelPartWidths,
 ) -> Option<InlineTarget> {
-    inline_target_internal(project, world, labels, Some(part_widths), None)
+    inline_target_internal(project, world, labels, Some(part_widths), None, false)
 }
 
 /// То же, что [`inline_target_at_world_with_widths`], но с измеренными высотами
@@ -531,7 +595,35 @@ pub fn inline_target_at_world_with_widths_and_note_heights(
     part_widths: &layout::LabelPartWidths,
     note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> Option<InlineTarget> {
-    inline_target_internal(project, world, labels, Some(part_widths), note_heights)
+    inline_target_internal(
+        project,
+        world,
+        labels,
+        Some(part_widths),
+        note_heights,
+        false,
+    )
+}
+
+/// То же, что [`inline_target_at_world_with_widths_and_note_heights`], с учётом
+/// режима показа скрытых объектов `show_hidden`.
+#[must_use]
+pub fn inline_target_at_world_with_widths_and_note_heights_and_hidden(
+    project: &Project,
+    world: [f32; 2],
+    labels: &[PathLabel],
+    part_widths: &layout::LabelPartWidths,
+    note_heights: Option<&HashMap<NoteId, f32>>,
+    show_hidden: bool,
+) -> Option<InlineTarget> {
+    inline_target_internal(
+        project,
+        world,
+        labels,
+        Some(part_widths),
+        note_heights,
+        show_hidden,
+    )
 }
 
 /// То же, что [`inline_target_at_world`], с измеренными высотами заметок и
@@ -543,7 +635,20 @@ pub fn inline_target_at_world_with_note_heights(
     labels: &[PathLabel],
     note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> Option<InlineTarget> {
-    inline_target_internal(project, world, labels, None, note_heights)
+    inline_target_internal(project, world, labels, None, note_heights, false)
+}
+
+/// То же, что [`inline_target_at_world_with_note_heights`], с учётом режима
+/// показа скрытых объектов `show_hidden`.
+#[must_use]
+pub fn inline_target_at_world_with_note_heights_and_hidden(
+    project: &Project,
+    world: [f32; 2],
+    labels: &[PathLabel],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+    show_hidden: bool,
+) -> Option<InlineTarget> {
+    inline_target_internal(project, world, labels, None, note_heights, show_hidden)
 }
 
 /// То же, что [`inline_target_at_world`], с измерением ширин полей подписи через
@@ -570,7 +675,14 @@ pub fn inline_target_at_world_measured(
             )
         })
         .collect();
-    inline_target_internal(project, world, labels, Some(&widths), Some(&note_heights))
+    inline_target_internal(
+        project,
+        world,
+        labels,
+        Some(&widths),
+        Some(&note_heights),
+        false,
+    )
 }
 
 // ----------------------------------------------------------------------
@@ -717,11 +829,16 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
             return outcome;
         }
         InlineKeyAction::Commit if !opened_fresh => {
-            let _ = commit_inline_edit(tab);
+            if inline_target_editable(&tab.project, &target) {
+                let _ = commit_inline_edit(tab);
+                outcome.committed = true;
+            } else {
+                let _ = cancel_inline_edit(tab);
+                outcome.cancelled = true;
+            }
             ctx.data_mut(|data| {
                 data.remove_temp::<bool>(marker_id);
             });
-            outcome.committed = true;
             outcome.repaint = true;
             return outcome;
         }
@@ -730,6 +847,15 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
     let Some(edit) = tab.inline_edit.clone() else {
         return outcome;
     };
+    if !inline_target_editable(&tab.project, &target) {
+        let _ = cancel_inline_edit(tab);
+        ctx.data_mut(|data| {
+            data.remove_temp::<bool>(marker_id);
+        });
+        outcome.cancelled = true;
+        outcome.repaint = true;
+        return outcome;
+    }
     let Some(mut rect) = inline_text_rect(ctx, &tab.project, tab.camera, viewport, &target) else {
         // Объект исчез (например, после Undo) — отменяем редактирование.
         let _ = cancel_inline_edit(tab);
@@ -829,17 +955,24 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
         outcome.repaint = true;
     }
     if let Some(new_text) = edited_text
+        && inline_target_editable(&tab.project, &target)
         && update_inline_edit(tab, new_text)
     {
         outcome.changed = true;
         outcome.repaint = true;
     }
     if lost_focus {
-        let _ = commit_inline_edit(tab);
+        let editable = inline_target_editable(&tab.project, &target);
+        if editable {
+            let _ = commit_inline_edit(tab);
+            outcome.committed = true;
+        } else {
+            let _ = cancel_inline_edit(tab);
+            outcome.cancelled = true;
+        }
         ctx.data_mut(|data| {
             data.remove_temp::<bool>(marker_id);
         });
-        outcome.committed = true;
         outcome.shown = false;
         outcome.repaint = true;
     }

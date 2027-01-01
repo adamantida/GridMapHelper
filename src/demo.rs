@@ -104,6 +104,8 @@ pub fn demo_project() -> Project {
                 ],
                 z_index: DEFAULT_BLOCK_Z,
                 group_id: Some(group_id.clone()),
+                hidden: false,
+                locked: false,
             },
             Location {
                 id: LocationId::from(DEMO_HARBOR_ID),
@@ -120,6 +122,8 @@ pub fn demo_project() -> Project {
                 ],
                 z_index: DEFAULT_BLOCK_Z,
                 group_id: None,
+                hidden: false,
+                locked: false,
             },
             Location {
                 id: LocationId::from(DEMO_OBSERVATORY_ID),
@@ -136,6 +140,8 @@ pub fn demo_project() -> Project {
                 ],
                 z_index: DEFAULT_BLOCK_Z,
                 group_id: None,
+                hidden: false,
+                locked: false,
             },
         ],
         paths: vec![
@@ -154,6 +160,8 @@ pub fn demo_project() -> Project {
                 waypoints: Vec::new(),
                 description: "Караванная дорога вдоль северных ворот. На заставе берут пошлину — 5 золотых с повозки.".to_owned(),
                 z_index: DEFAULT_PATH_Z,
+                hidden: false,
+                locked: false,
             },
             Path {
                 id: PathId::from(DEMO_SMUGGLERS_TRAIL_ID),
@@ -170,6 +178,8 @@ pub fn demo_project() -> Project {
                 waypoints: Vec::new(),
                 description: "Ночной спуск по скалам. Без проводника легко сбиться с пути.".to_owned(),
                 z_index: DEFAULT_PATH_Z,
+                hidden: false,
+                locked: false,
             },
             Path {
                 id: PathId::from(DEMO_FORGOTTEN_TRAIL_ID),
@@ -186,6 +196,8 @@ pub fn demo_project() -> Project {
                 waypoints: Vec::new(),
                 description: "Видна только при свете луны. Астроном ждёт гостей к полнолунию.".to_owned(),
                 z_index: DEFAULT_PATH_Z,
+                hidden: false,
+                locked: false,
             },
         ],
         notes: vec![
@@ -205,6 +217,8 @@ pub fn demo_project() -> Project {
                     u: rumor_u,
                     v: rumor_v,
                 }),
+                hidden: false,
+                locked: false,
             },
             Note {
                 id: NoteId::from(DEMO_SECRET_NOTE_ID),
@@ -218,12 +232,17 @@ pub fn demo_project() -> Project {
                 z_index: DEFAULT_BLOCK_Z,
                 group_id: None,
                 attachment: None,
+                hidden: false,
+                locked: false,
             },
         ],
         groups: vec![Group {
             id: group_id,
             name: DEMO_GROUP_NAME.to_owned(),
             color: GroupColor::Gold,
+            parent_id: None,
+            hidden: false,
+            locked: false,
         }],
     }
 }

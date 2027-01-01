@@ -24,6 +24,9 @@ fn group(id: &str, name: &str, color: GroupColor) -> Group {
         id: GroupId::from(id),
         name: name.to_owned(),
         color,
+        parent_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -48,6 +51,8 @@ fn node(id: &str, src: String, anchors: Vec<AnchorDto>) -> NodeDto {
         aspect: 1.0,
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
+        hidden: false,
+        locked: false,
         anchors,
     }
 }
@@ -68,6 +73,8 @@ fn road(id: &str, from: &str, to: &str) -> RoadDto {
         waypoints: Vec::new(),
         description: String::new(),
         z_index: DEFAULT_PATH_Z,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -86,6 +93,8 @@ fn free_note(id: &str) -> NoteDto {
         attached_to: None,
         attach_u: 0.0,
         attach_v: 0.0,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -109,6 +118,8 @@ fn valid_file() -> ProjectFile {
                     aspect: 1.4,
                     z_index: 0,
                     group_id: Some(GroupId::from("grp-north")),
+                    hidden: false,
+                    locked: false,
                     anchors: vec![anchor("pin-a", 0.84, 0.3), anchor("pin-b", 0.64, 0.8)],
                 },
                 NodeDto {
@@ -122,6 +133,8 @@ fn valid_file() -> ProjectFile {
                     aspect: 0.8,
                     z_index: 0,
                     group_id: None,
+                    hidden: false,
+                    locked: false,
                     anchors: vec![anchor("pin-c", 0.35, 0.4)],
                 },
             ],
@@ -143,6 +156,8 @@ fn valid_file() -> ProjectFile {
                 }],
                 description: "Караванная дорога.".to_owned(),
                 z_index: DEFAULT_PATH_Z,
+                hidden: false,
+                locked: false,
             }],
             notes: vec![NoteDto {
                 id: NoteId::from("note-rumor"),
@@ -158,6 +173,8 @@ fn valid_file() -> ProjectFile {
                 attached_to: Some(LocationId::from("loc-pass")),
                 attach_u: 0.25,
                 attach_v: -1.5,
+                hidden: false,
+                locked: false,
             }],
         },
         viewport: Some(Viewport {
@@ -239,6 +256,8 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     assert_eq!(node.z_index, 0);
     assert_eq!(node.group_id, None);
     assert_eq!(node.anchors.len(), 2);
+    assert!(!node.hidden, "legacy NodeDto must default hidden=false");
+    assert!(!node.locked, "legacy NodeDto must default locked=false");
 
     let road = &project.roads[0];
     assert_eq!(road.travel_hours, None);
@@ -249,6 +268,8 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     assert!(road.waypoints.is_empty());
     assert_eq!(road.z_index, 5);
     assert_eq!(road.resolved_travel_hours(), 72.0);
+    assert!(!road.hidden, "legacy RoadDto must default hidden=false");
+    assert!(!road.locked, "legacy RoadDto must default locked=false");
 
     let note = &project.notes[0];
     assert_eq!(note.z_index, 0);
@@ -258,6 +279,8 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     assert_eq!(note.attach_v, 0.0);
     assert_eq!(note.width, None);
     assert_eq!(note.height, None);
+    assert!(!note.hidden, "legacy NoteDto must default hidden=false");
+    assert!(!note.locked, "legacy NoteDto must default locked=false");
 
     validate_project_file(&file).expect("legacy DTO must validate");
     let loaded = file.to_domain().expect("legacy DTO must convert to domain");
@@ -271,6 +294,20 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     assert_eq!(loaded.project.notes[0].width, NOTE_DEFAULT_WIDTH);
     assert_eq!(loaded.project.notes[0].height, None);
     assert_eq!(loaded.saved_at, "2026-12-20T00:00:00Z");
+    assert!(!loaded.project.locations[0].hidden);
+    assert!(!loaded.project.locations[0].locked);
+    assert!(!loaded.project.paths[0].hidden);
+    assert!(!loaded.project.paths[0].locked);
+    assert!(!loaded.project.notes[0].hidden);
+    assert!(!loaded.project.notes[0].locked);
+
+    let value = serde_json::to_value(&file).expect("legacy DTO must serialize");
+    assert!(value["project"]["nodes"][0].get("hidden").is_none());
+    assert!(value["project"]["nodes"][0].get("locked").is_none());
+    assert!(value["project"]["roads"][0].get("hidden").is_none());
+    assert!(value["project"]["roads"][0].get("locked").is_none());
+    assert!(value["project"]["notes"][0].get("hidden").is_none());
+    assert!(value["project"]["notes"][0].get("locked").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -490,6 +527,14 @@ fn dto_serializes_in_layout_camel_case_and_roundtrips() {
     assert_eq!(node["aspect"], json!(1.4_f32));
     assert_eq!(node["zIndex"], json!(0));
     assert_eq!(node["groupId"], json!("grp-north"));
+    assert!(
+        node.get("hidden").is_none(),
+        "default hidden must be omitted: {node}"
+    );
+    assert!(
+        node.get("locked").is_none(),
+        "default locked must be omitted: {node}"
+    );
     assert_eq!(node["anchors"][0]["u"], json!(0.84_f32));
     assert_eq!(node["anchors"][0]["v"], json!(0.3_f32));
     assert!(node.get("z_index").is_none());
@@ -505,6 +550,14 @@ fn dto_serializes_in_layout_camel_case_and_roundtrips() {
     assert_eq!(road["zIndex"], json!(5));
     assert!(road.get("travel_hours").is_none());
     assert!(road.get("z_index").is_none());
+    assert!(
+        road.get("hidden").is_none(),
+        "default hidden must be omitted: {road}"
+    );
+    assert!(
+        road.get("locked").is_none(),
+        "default locked must be omitted: {road}"
+    );
 
     let note = &project["notes"][0];
     assert_eq!(note["tone"], json!("parchment"));
@@ -517,6 +570,32 @@ fn dto_serializes_in_layout_camel_case_and_roundtrips() {
     assert!(note.get("attach_u").is_none());
     assert!(note.get("attach_v").is_none());
     assert!(note.get("attachment").is_none());
+    assert!(
+        note.get("hidden").is_none(),
+        "default hidden must be omitted: {note}"
+    );
+    assert!(
+        note.get("locked").is_none(),
+        "default locked must be omitted: {note}"
+    );
+    let group_json = &project["groups"][0];
+    assert_eq!(group_json["color"], json!("gold"));
+    assert!(
+        group_json.get("parentId").is_none(),
+        "default parentId must be omitted: {group_json}"
+    );
+    assert!(
+        group_json.get("parent_id").is_none(),
+        "Rust field name parent_id must not leak"
+    );
+    assert!(
+        group_json.get("hidden").is_none(),
+        "default hidden must be omitted: {group_json}"
+    );
+    assert!(
+        group_json.get("locked").is_none(),
+        "default locked must be omitted: {group_json}"
+    );
 
     let decoded: ProjectFile =
         serde_json::from_value(value).expect("serialized ProjectFile must deserialize");
@@ -765,7 +844,7 @@ fn validation_rejects_duplicate_and_invalid_ids() {
 }
 
 #[test]
-fn validation_rejects_unknown_references_and_duplicate_paths() {
+fn validation_rejects_unknown_references() {
     let mut file = valid_file();
     file.project.roads[0].from = AnchorId::from("pin-missing");
     let error = expect_error(&file);
@@ -805,26 +884,57 @@ fn validation_rejects_unknown_references_and_duplicate_paths() {
         matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == "loc-missing"),
         "{error:?}"
     );
+}
 
+#[test]
+fn parallel_and_reversed_paths_between_the_same_anchor_pair_are_accepted() {
+    // Параллельные пути одной пары якорей (то же направление).
     let mut file = valid_file();
-    file.project.roads.push(road("way-dup", "pin-a", "pin-c"));
-    let error = expect_error(&file);
-    assert!(
-        matches!(&error, LoadError::DuplicatePath { id, from, to } if id == "way-dup" && from == "pin-a" && to == "pin-c"),
-        "{error:?}"
-    );
+    file.project
+        .roads
+        .push(road("way-parallel", "pin-a", "pin-c"));
+    validate_project_file(&file).expect("parallel paths between the same pair must be accepted");
+    let loaded = file.to_domain().expect("parallel paths must map to domain");
+    assert_eq!(loaded.project.paths.len(), 2);
+    assert_eq!(loaded.project.paths[1].id, PathId::from("way-parallel"));
+    assert_eq!(loaded.project.paths[1].from, AnchorId::from("pin-a"));
+    assert_eq!(loaded.project.paths[1].to, AnchorId::from("pin-c"));
 
+    let mut third = road("way-parallel-fast", "pin-a", "pin-c");
+    third.travel_hours = Some(0.5);
+    third.duration = "30 мин".to_owned();
+    file.project.roads.push(third);
+    validate_project_file(&file).expect("three parallel paths must be accepted");
+    let loaded = file
+        .to_domain()
+        .expect("three parallel paths must map to domain");
+    assert_eq!(loaded.project.paths.len(), 3);
+    assert_eq!(loaded.project.paths[2].travel_hours, 0.5);
+
+    // Обратные пути той же пары.
     let mut file = valid_file();
-    file.project.roads.push(road("way-dup", "pin-c", "pin-a"));
-    let error = expect_error(&file);
-    assert!(
-        matches!(&error, LoadError::DuplicatePath { id, .. } if id == "way-dup"),
-        "a reversed anchor pair must also be rejected: {error:?}"
-    );
+    file.project
+        .roads
+        .push(road("way-reversed", "pin-c", "pin-a"));
+    validate_project_file(&file).expect("reversed path between the same pair must be accepted");
+    let loaded = file.to_domain().expect("reversed path must map to domain");
+    assert_eq!(loaded.project.paths.len(), 2);
+    assert_eq!(loaded.project.paths[1].from, AnchorId::from("pin-c"));
+    assert_eq!(loaded.project.paths[1].to, AnchorId::from("pin-a"));
 
+    // Другая пара якорей по-прежнему допустима.
     let mut file = valid_file();
     file.project.roads.push(road("way-extra", "pin-b", "pin-c"));
     validate_project_file(&file).expect("a different anchor pair must be allowed");
+
+    // Дубликат ID пути всё ещё отклоняется: уникальность ID не ослаблена.
+    let mut file = valid_file();
+    file.project.roads.push(road("way-salt", "pin-b", "pin-c"));
+    let error = expect_error(&file);
+    assert!(
+        matches!(&error, LoadError::DuplicateId { entity, id } if *entity == "roads" && id == "way-salt"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -1367,5 +1477,259 @@ fn from_domain_maps_all_fields_uses_avif_and_requires_assets() {
     assert!(
         matches!(&error, LoadError::MissingAsset { location_id, asset_id: missing } if location_id.as_str() == "loc-pass" && missing.as_str() == asset_id.as_str()),
         "{error:?}"
+    );
+}
+
+#[test]
+fn legacy_group_json_without_new_fields_defaults_and_omits_on_write() {
+    let legacy = json!({
+        "id": "grp-old",
+        "name": "Старая группа",
+        "color": "mint"
+    });
+    let group: Group =
+        serde_json::from_value(legacy.clone()).expect("legacy Group JSON must deserialize");
+    assert_eq!(group.id, GroupId::from("grp-old"));
+    assert_eq!(group.color, GroupColor::Mint);
+    assert_eq!(
+        group.parent_id, None,
+        "legacy Group must default parentId=null"
+    );
+    assert!(!group.hidden, "legacy Group must default hidden=false");
+    assert!(!group.locked, "legacy Group must default locked=false");
+
+    let serialized = serde_json::to_value(&group).expect("legacy Group must serialize");
+    assert!(
+        serialized.get("parentId").is_none(),
+        "parentId=None must be omitted: {serialized}"
+    );
+    assert!(
+        serialized.get("hidden").is_none(),
+        "hidden=false must be omitted: {serialized}"
+    );
+    assert!(
+        serialized.get("locked").is_none(),
+        "locked=false must be omitted: {serialized}"
+    );
+    assert_eq!(serialized, legacy);
+}
+
+#[test]
+fn validation_rejects_invalid_group_parent_self_and_cycles() {
+    // Несуществующий parentId.
+    let mut file = valid_file();
+    file.project.groups[0].parent_id = Some(GroupId::from("grp-missing"));
+    let error = expect_error(&file);
+    assert!(
+        matches!(&error, LoadError::UnknownReference { field, id } if *field == "groups.parentId" && id == "grp-missing"),
+        "{error:?}"
+    );
+
+    // Группа не может быть родителем самой себе.
+    let mut file = valid_file();
+    file.project.groups[0].parent_id = Some(GroupId::from("grp-north"));
+    let error = expect_error(&file);
+    assert!(
+        matches!(&error, LoadError::InvalidGroupParent { group, reason } if group == "grp-north" && reason.contains("сам")),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("родител"),
+        "error message must mention the group parent: {error}"
+    );
+
+    // Цикл из двух групп: A -> B -> A.
+    let mut file = valid_file();
+    file.project
+        .groups
+        .push(group("grp-second", "Вторая", GroupColor::Mint));
+    file.project.groups[0].parent_id = Some(GroupId::from("grp-second"));
+    file.project.groups[1].parent_id = Some(GroupId::from("grp-north"));
+    let error = expect_error(&file);
+    assert!(
+        matches!(&error, LoadError::InvalidGroupParent { group, reason } if (group == "grp-north" || group == "grp-second") && reason.contains("цикл")),
+        "{error:?}"
+    );
+
+    // Цикл из трёх групп: A -> B -> C -> A.
+    let mut file = valid_file();
+    let mut second = group("grp-b", "Вторая", GroupColor::Sky);
+    second.parent_id = Some(GroupId::from("grp-north"));
+    file.project.groups.push(second);
+    let mut third = group("grp-c", "Третья", GroupColor::Violet);
+    third.parent_id = Some(GroupId::from("grp-b"));
+    file.project.groups.push(third);
+    file.project.groups[0].parent_id = Some(GroupId::from("grp-c"));
+    let error = expect_error(&file);
+    assert!(
+        matches!(&error, LoadError::InvalidGroupParent { reason, .. } if reason.contains("цикл")),
+        "{error:?}"
+    );
+
+    // Корректное вложенное дерево валидно и отображается в домен.
+    let mut file = valid_file();
+    let mut child = group("grp-child", "Дочерняя", GroupColor::Mint);
+    child.parent_id = Some(GroupId::from("grp-north"));
+    child.hidden = true;
+    child.locked = true;
+    file.project.groups.push(child);
+    validate_project_file(&file).expect("valid nested group tree must pass validation");
+    let loaded = file
+        .to_domain()
+        .expect("nested group tree must map to domain");
+    assert_eq!(loaded.project.groups.len(), 2);
+    assert_eq!(loaded.project.groups[0].parent_id, None);
+    assert!(!loaded.project.groups[0].hidden);
+    assert!(!loaded.project.groups[0].locked);
+    let child = &loaded.project.groups[1];
+    assert_eq!(child.id, GroupId::from("grp-child"));
+    assert_eq!(child.parent_id, Some(GroupId::from("grp-north")));
+    assert!(child.hidden);
+    assert!(child.locked);
+}
+
+#[test]
+fn hidden_locked_and_group_parent_fields_default_omit_and_roundtrip() {
+    // Дефолтный DTO не пишет hidden/locked/parentId.
+    let file = valid_file();
+    let value = serde_json::to_value(&file).expect("DTO must serialize");
+    let project = &value["project"];
+    for node in project["nodes"].as_array().expect("nodes must be an array") {
+        assert!(
+            node.get("hidden").is_none(),
+            "default node hidden must be omitted: {node}"
+        );
+        assert!(
+            node.get("locked").is_none(),
+            "default node locked must be omitted: {node}"
+        );
+    }
+    for road in project["roads"].as_array().expect("roads must be an array") {
+        assert!(
+            road.get("hidden").is_none(),
+            "default road hidden must be omitted: {road}"
+        );
+        assert!(
+            road.get("locked").is_none(),
+            "default road locked must be omitted: {road}"
+        );
+    }
+    for note in project["notes"].as_array().expect("notes must be an array") {
+        assert!(
+            note.get("hidden").is_none(),
+            "default note hidden must be omitted: {note}"
+        );
+        assert!(
+            note.get("locked").is_none(),
+            "default note locked must be omitted: {note}"
+        );
+    }
+    for group in project["groups"]
+        .as_array()
+        .expect("groups must be an array")
+    {
+        assert!(
+            group.get("hidden").is_none(),
+            "default group hidden must be omitted: {group}"
+        );
+        assert!(
+            group.get("locked").is_none(),
+            "default group locked must be omitted: {group}"
+        );
+        assert!(
+            group.get("parentId").is_none(),
+            "default group parentId must be omitted: {group}"
+        );
+    }
+
+    // Установленные значения пишутся и переживают DTO -> JSON -> DTO -> domain -> DTO.
+    let mut file = valid_file();
+    file.project.nodes[0].hidden = true;
+    file.project.nodes[0].locked = true;
+    file.project.roads[0].hidden = true;
+    file.project.roads[0].locked = true;
+    file.project.notes[0].hidden = true;
+    file.project.notes[0].locked = true;
+    let mut child = group("grp-child", "Дочерняя", GroupColor::Sky);
+    child.parent_id = Some(GroupId::from("grp-north"));
+    child.hidden = true;
+    child.locked = true;
+    file.project.groups.push(child);
+
+    validate_project_file(&file).expect("new fields must validate");
+    let value = serde_json::to_value(&file).expect("DTO with new fields must serialize");
+    assert_eq!(value["project"]["nodes"][0]["hidden"], json!(true));
+    assert_eq!(value["project"]["nodes"][0]["locked"], json!(true));
+    assert_eq!(value["project"]["roads"][0]["hidden"], json!(true));
+    assert_eq!(value["project"]["roads"][0]["locked"], json!(true));
+    assert_eq!(value["project"]["notes"][0]["hidden"], json!(true));
+    assert_eq!(value["project"]["notes"][0]["locked"], json!(true));
+    assert_eq!(
+        value["project"]["groups"][1]["parentId"],
+        json!("grp-north")
+    );
+    assert!(
+        value["project"]["groups"][1].get("parent_id").is_none(),
+        "Rust field name parent_id must not leak into JSON"
+    );
+    assert_eq!(value["project"]["groups"][1]["hidden"], json!(true));
+    assert_eq!(value["project"]["groups"][1]["locked"], json!(true));
+    // Дефолтные сущности в том же документе остаются без новых ключей.
+    assert!(value["project"]["nodes"][1].get("hidden").is_none());
+    assert!(value["project"]["nodes"][1].get("locked").is_none());
+    assert!(value["project"]["groups"][0].get("hidden").is_none());
+    assert!(value["project"]["groups"][0].get("locked").is_none());
+    assert!(value["project"]["groups"][0].get("parentId").is_none());
+
+    let restored: ProjectFile = serde_json::from_value(value).expect("JSON must roundtrip");
+    assert_eq!(restored, file);
+    let loaded = restored.to_domain().expect("DTO must map to domain");
+    let pass = &loaded.project.locations[0];
+    assert!(pass.hidden && pass.locked);
+    let harbor = &loaded.project.locations[1];
+    assert!(!harbor.hidden && !harbor.locked);
+    let road = &loaded.project.paths[0];
+    assert!(road.hidden && road.locked);
+    let note = &loaded.project.notes[0];
+    assert!(note.hidden && note.locked);
+    assert_eq!(loaded.project.groups.len(), 2);
+    assert_eq!(loaded.project.groups[0].parent_id, None);
+    assert!(!loaded.project.groups[0].hidden && !loaded.project.groups[0].locked);
+    assert_eq!(
+        loaded.project.groups[1].parent_id,
+        Some(GroupId::from("grp-north"))
+    );
+    assert!(loaded.project.groups[1].hidden && loaded.project.groups[1].locked);
+
+    let roundtrip = ProjectFile::from_domain(&loaded.project, &loaded.assets, None)
+        .expect("from_domain must succeed");
+    assert!(roundtrip.project.nodes[0].hidden && roundtrip.project.nodes[0].locked);
+    assert!(!roundtrip.project.nodes[1].hidden && !roundtrip.project.nodes[1].locked);
+    assert!(roundtrip.project.roads[0].hidden && roundtrip.project.roads[0].locked);
+    assert!(roundtrip.project.notes[0].hidden && roundtrip.project.notes[0].locked);
+    assert_eq!(roundtrip.project.groups, loaded.project.groups);
+    let roundtrip_value = serde_json::to_value(&roundtrip).expect("roundtrip DTO must serialize");
+    assert_eq!(
+        roundtrip_value["project"]["nodes"][0]["hidden"],
+        json!(true)
+    );
+    assert!(
+        roundtrip_value["project"]["nodes"][1]
+            .get("hidden")
+            .is_none()
+    );
+    assert!(
+        roundtrip_value["project"]["nodes"][1]
+            .get("locked")
+            .is_none()
+    );
+    assert!(
+        roundtrip_value["project"]["groups"][0]
+            .get("parentId")
+            .is_none()
+    );
+    assert_eq!(
+        roundtrip_value["project"]["groups"][1]["parentId"],
+        json!("grp-north")
     );
 }

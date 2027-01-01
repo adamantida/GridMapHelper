@@ -17,7 +17,7 @@ pub mod decode;
 pub mod pipeline;
 
 pub use crate::model::TabId;
-pub use avif::{AVIF_QUALITY, AVIF_SPEED, AvifError};
+pub use avif::{AVIF_QUALITY, AVIF_QUALITY_MAX, AVIF_QUALITY_MIN, AVIF_SPEED, AvifError};
 pub use avif::{decode_avif, encode_avif, encode_avif_rgba};
 pub use decode::{DecodeError, decode_image, probe_image_dimensions, sniff_image_media_type};
 pub use pipeline::{ApplyOutcome, JobToken, PipelineEvent};

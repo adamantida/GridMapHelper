@@ -265,6 +265,47 @@ fn demo_project_has_expected_composition() {
     assert_eq!(group.name, DEMO_GROUP_NAME);
     assert_eq!(group.name, "Северный путь");
     assert_eq!(group.color, GroupColor::Gold);
+    assert_eq!(group.parent_id, None, "демо-группа должна быть корневой");
+    assert!(
+        !group.hidden,
+        "демо-группа не должна быть скрыта по умолчанию"
+    );
+    assert!(
+        !group.locked,
+        "демо-группа не должна быть заблокирована по умолчанию"
+    );
+    for location in &project.locations {
+        assert!(
+            !location.hidden,
+            "демо-локация {} не должна быть скрыта",
+            location.id
+        );
+        assert!(
+            !location.locked,
+            "демо-локация {} не должна быть заблокирована",
+            location.id
+        );
+    }
+    for path in &project.paths {
+        assert!(!path.hidden, "демо-путь {} не должен быть скрыт", path.id);
+        assert!(
+            !path.locked,
+            "демо-путь {} не должен быть заблокирован",
+            path.id
+        );
+    }
+    for note in &project.notes {
+        assert!(
+            !note.hidden,
+            "демо-заметка {} не должна быть скрыта",
+            note.id
+        );
+        assert!(
+            !note.locked,
+            "демо-заметка {} не должна быть заблокирована",
+            note.id
+        );
+    }
     let grouped_locations: Vec<&str> = project
         .locations
         .iter()
@@ -515,6 +556,18 @@ fn demo_project_is_a_valid_gridmap_v1_document() {
     assert_eq!(file.project.notes[1].attach_v, 0.0);
     assert_eq!(file.project.groups[0].id.as_str(), DEMO_GROUP_ID);
     assert_eq!(file.project.groups[0].color, GroupColor::Gold);
+    assert_eq!(file.project.groups[0].parent_id, None);
+    assert!(!file.project.groups[0].hidden);
+    assert!(!file.project.groups[0].locked);
+    for node in &file.project.nodes {
+        assert!(!node.hidden && !node.locked);
+    }
+    for road in &file.project.roads {
+        assert!(!road.hidden && !road.locked);
+    }
+    for note in &file.project.notes {
+        assert!(!note.hidden && !note.locked);
+    }
 
     // JSON wire-roundtrip и обратное преобразование в домен сохраняют демо-данные.
     let json = serde_json::to_string(&file).expect("DTO должен сериализоваться в JSON");
@@ -536,6 +589,72 @@ fn demo_project_is_a_valid_gridmap_v1_document() {
             "после загрузки локация {} должна ссылаться на декодированный ассет",
             location.id
         );
+    }
+}
+
+#[test]
+fn demo_new_fields_are_default_and_omitted_from_wire_json() {
+    let project = demo_project();
+    for location in &project.locations {
+        assert!(!location.hidden, "{}", location.id);
+        assert!(!location.locked, "{}", location.id);
+    }
+    for path in &project.paths {
+        assert!(!path.hidden, "{}", path.id);
+        assert!(!path.locked, "{}", path.id);
+    }
+    for note in &project.notes {
+        assert!(!note.hidden, "{}", note.id);
+        assert!(!note.locked, "{}", note.id);
+    }
+    for group in &project.groups {
+        assert!(!group.hidden, "{}", group.id);
+        assert!(!group.locked, "{}", group.id);
+        assert_eq!(group.parent_id, None, "{}", group.id);
+    }
+
+    let file = ProjectFile::from_domain(&project, &demo_assets(), Some(demo_viewport()))
+        .expect("демо-проект должен преобразовываться в DTO");
+    validate_project_file(&file).expect("демо-DTO с дефолтными новыми полями должен быть валиден");
+    let value = serde_json::to_value(&file).expect("демо-DTO должен сериализоваться");
+    for collection in ["nodes", "roads", "notes", "groups"] {
+        for entity in value["project"][collection]
+            .as_array()
+            .expect("коллекция демо-DTO должна быть массивом")
+        {
+            assert!(
+                entity.get("hidden").is_none(),
+                "hidden=false не должен писаться в JSON демо: {entity}"
+            );
+            assert!(
+                entity.get("locked").is_none(),
+                "locked=false не должен писаться в JSON демо: {entity}"
+            );
+            assert!(
+                entity.get("parentId").is_none(),
+                "parentId=null не должен писаться в JSON демо: {entity}"
+            );
+        }
+    }
+
+    let parsed: ProjectFile =
+        serde_json::from_value(value).expect("JSON демо-проекта должен разбираться обратно");
+    let loaded = parsed
+        .to_domain()
+        .expect("разобранный демо-DTO должен преобразовываться в домен");
+    assert_eq!(loaded.project, project);
+    for location in &loaded.project.locations {
+        assert!(!location.hidden && !location.locked);
+    }
+    for path in &loaded.project.paths {
+        assert!(!path.hidden && !path.locked);
+    }
+    for note in &loaded.project.notes {
+        assert!(!note.hidden && !note.locked);
+    }
+    for group in &loaded.project.groups {
+        assert!(!group.hidden && !group.locked);
+        assert_eq!(group.parent_id, None);
     }
 }
 

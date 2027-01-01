@@ -49,6 +49,8 @@ fn project_with_image(image: AssetId, aspect: f32) -> Project {
             anchors: Vec::new(),
             z_index: 0,
             group_id: None,
+            hidden: false,
+            locked: false,
         }],
         paths: Vec::new(),
         notes: Vec::new(),
@@ -69,6 +71,8 @@ fn location_with_image(id: &str, image: AssetId, aspect: f32) -> Location {
         anchors: Vec::new(),
         z_index: 0,
         group_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -283,13 +287,80 @@ fn result_count(events: &[PipelineEvent]) -> usize {
         .count()
 }
 
+fn decoded_png_data_url(image: &DecodedImage) -> String {
+    let rgba = RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+        .expect("source RGBA buffer must match its dimensions");
+    encode_data_url(
+        "image/png",
+        &encode_image(&DynamicImage::ImageRgba8(rgba), ImageFormat::Png),
+    )
+}
+
+fn mean_abs_diff(expected: &DecodedImage, actual: &DecodedImage) -> f64 {
+    assert_eq!(
+        (expected.width, expected.height),
+        (actual.width, actual.height),
+        "decoded image dimensions must match the source"
+    );
+    assert_eq!(expected.rgba.len(), actual.rgba.len());
+    let sum: u64 = expected
+        .rgba
+        .iter()
+        .zip(actual.rgba.iter())
+        .map(|(left, right)| u64::from(left.abs_diff(*right)))
+        .sum();
+    sum as f64 / expected.rgba.len() as f64
+}
+
+fn decoded_avif_from_event(event: &PipelineEvent) -> DecodedImage {
+    match event {
+        PipelineEvent::AvifEncoded { avif_data_url, .. } => {
+            let payload = decode_data_url(avif_data_url).expect("AVIF data URL must parse");
+            assert_eq!(payload.media_type, "image/avif");
+            assert_avif_container(&payload.bytes);
+            decode_avif(&payload.bytes).expect("pipeline AVIF must decode")
+        }
+        other => panic!("expected AvifEncoded, got {other:?}"),
+    }
+}
+
+fn assert_quality_reaches_encoder(
+    label: &str,
+    source: &DecodedImage,
+    low_event: &PipelineEvent,
+    high_event: &PipelineEvent,
+    sync_low_error: f64,
+    sync_high_error: f64,
+) {
+    let low_decoded = decoded_avif_from_event(low_event);
+    let high_decoded = decoded_avif_from_event(high_event);
+    let low_error = mean_abs_diff(source, &low_decoded);
+    let high_error = mean_abs_diff(source, &high_decoded);
+    assert!(
+        high_error + 1.0 < low_error,
+        "{label}: q100 error {high_error:.3} must be clearly lower than q1 error {low_error:.3}"
+    );
+    assert!(
+        (low_error - sync_low_error).abs() <= 1.0,
+        "{label}: pipeline q1 error {low_error:.3} must match synchronous {sync_low_error:.3}"
+    );
+    assert!(
+        (high_error - sync_high_error).abs() <= 1.0,
+        "{label}: pipeline q100 error {high_error:.3} must match synchronous {sync_high_error:.3}"
+    );
+}
+
 #[test]
 fn avif_constants_match_the_contract() {
     let quality = AVIF_QUALITY;
+    let quality_min = AVIF_QUALITY_MIN;
+    let quality_max = AVIF_QUALITY_MAX;
     let speed = AVIF_SPEED;
     let thumbnail_max_side = THUMBNAIL_MAX_SIDE;
     let worker_thread_limit = WORKER_THREAD_LIMIT;
     assert_eq!(quality, 75.0);
+    assert_eq!(quality_min, 1.0);
+    assert_eq!(quality_max, 100.0);
     assert_eq!(speed, 6);
     assert_eq!(thumbnail_max_side, 160);
     assert_eq!(worker_thread_limit, 4);
@@ -298,7 +369,8 @@ fn avif_constants_match_the_contract() {
 #[test]
 fn encode_avif_produces_ftyp_avif_container_and_roundtrips_rgba() {
     let source = avif_sample_image();
-    let bytes = encode_avif(&source).expect("encode_avif must encode the sample RGBA image");
+    let bytes =
+        encode_avif(&source, AVIF_QUALITY).expect("encode_avif must encode the sample RGBA image");
     assert!(!bytes.is_empty());
     assert_avif_container(&bytes);
 
@@ -307,7 +379,7 @@ fn encode_avif_produces_ftyp_avif_container_and_roundtrips_rgba() {
     assert_eq!(decoded.rgba.len(), 48 * 48 * 4);
     assert_lossy_match(&source, &decoded);
 
-    let from_rgba = encode_avif_rgba(&source.rgba, source.width, source.height)
+    let from_rgba = encode_avif_rgba(&source.rgba, source.width, source.height, AVIF_QUALITY)
         .expect("encode_avif_rgba must encode the same RGBA buffer");
     assert_avif_container(&from_rgba);
     let decoded_rgba = decode_avif(&from_rgba).expect("encode_avif_rgba output must decode");
@@ -317,28 +389,28 @@ fn encode_avif_produces_ftyp_avif_container_and_roundtrips_rgba() {
 #[test]
 fn encode_avif_rgba_rejects_invalid_dimensions_and_buffers() {
     assert_eq!(
-        encode_avif_rgba(&[], 0, 10),
+        encode_avif_rgba(&[], 0, 10, AVIF_QUALITY),
         Err(AvifError::InvalidDimensions {
             width: 0,
             height: 10
         })
     );
     assert_eq!(
-        encode_avif_rgba(&[], 10, 0),
+        encode_avif_rgba(&[], 10, 0, AVIF_QUALITY),
         Err(AvifError::InvalidDimensions {
             width: 10,
             height: 0
         })
     );
     assert_eq!(
-        encode_avif_rgba(&[], u32::MAX, u32::MAX),
+        encode_avif_rgba(&[], u32::MAX, u32::MAX, AVIF_QUALITY),
         Err(AvifError::InvalidDimensions {
             width: u32::MAX,
             height: u32::MAX
         })
     );
     assert_eq!(
-        encode_avif_rgba(&[0; 15], 2, 2),
+        encode_avif_rgba(&[0; 15], 2, 2, AVIF_QUALITY),
         Err(AvifError::BufferSizeMismatch {
             width: 2,
             height: 2,
@@ -347,7 +419,7 @@ fn encode_avif_rgba_rejects_invalid_dimensions_and_buffers() {
         })
     );
     assert_eq!(
-        encode_avif_rgba(&[0; 17], 2, 2),
+        encode_avif_rgba(&[0; 17], 2, 2, AVIF_QUALITY),
         Err(AvifError::BufferSizeMismatch {
             width: 2,
             height: 2,
@@ -356,14 +428,14 @@ fn encode_avif_rgba_rejects_invalid_dimensions_and_buffers() {
         })
     );
     assert_eq!(
-        encode_avif(&DecodedImage::new(0, 0, Vec::new())),
+        encode_avif(&DecodedImage::new(0, 0, Vec::new()), AVIF_QUALITY),
         Err(AvifError::InvalidDimensions {
             width: 0,
             height: 0
         })
     );
     assert_eq!(
-        encode_avif(&DecodedImage::new(2, 2, vec![0; 3])),
+        encode_avif(&DecodedImage::new(2, 2, vec![0; 3]), AVIF_QUALITY),
         Err(AvifError::BufferSizeMismatch {
             width: 2,
             height: 2,
@@ -385,7 +457,7 @@ fn encode_avif_rgba_rejects_invalid_dimensions_and_buffers() {
 fn encode_avif_reports_ravif_error_for_oversized_width() {
     let width = u32::from(u16::MAX) + 1;
     let rgba = vec![255u8; width as usize * 4];
-    let error = encode_avif_rgba(&rgba, width, 1)
+    let error = encode_avif_rgba(&rgba, width, 1, AVIF_QUALITY)
         .expect_err("rav1e must reject a width above the AV1 limit of 65535");
     assert!(
         matches!(&error, AvifError::Encode(message) if !message.is_empty()),
@@ -397,7 +469,8 @@ fn encode_avif_reports_ravif_error_for_oversized_width() {
         "encode error must be explained in Russian: {message}"
     );
     let image = DecodedImage::new(width, 1, rgba);
-    let via_image = encode_avif(&image).expect_err("encode_avif must propagate the encoder error");
+    let via_image = encode_avif(&image, AVIF_QUALITY)
+        .expect_err("encode_avif must propagate the encoder error");
     assert!(matches!(&via_image, AvifError::Encode(_)));
 }
 
@@ -412,8 +485,11 @@ fn decode_avif_rejects_empty_garbage_and_truncated_streams() {
     let ftyp_only = b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00";
     assert!(matches!(decode_avif(ftyp_only), Err(AvifError::Decode(_))));
 
-    let valid = encode_avif(&DecodedImage::new(16, 16, [120, 80, 40, 255].repeat(256)))
-        .expect("solid image must encode");
+    let valid = encode_avif(
+        &DecodedImage::new(16, 16, [120, 80, 40, 255].repeat(256)),
+        AVIF_QUALITY,
+    )
+    .expect("solid image must encode");
     let truncated = &valid[..valid.len() / 2];
     let error = decode_avif(truncated).expect_err("truncated AVIF must fail");
     assert!(
@@ -709,7 +785,7 @@ fn enqueue_encode_emits_avif_encoded_and_updates_store() {
 
     let pool = WorkerPool::with_worker_count(1);
     let tab = TabId::new(5);
-    let token = pool.enqueue_encode(tab, id.clone(), original.clone());
+    let token = pool.enqueue_encode(tab, id.clone(), original.clone(), AVIF_QUALITY);
     assert_eq!((token.tab_id, token.generation), (tab, 1));
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2);
@@ -780,7 +856,7 @@ fn enqueue_encode_asset_marks_encoding_then_ready_or_failed() {
     let pool = WorkerPool::with_worker_count(1);
     let tab = TabId::new(15);
     let pending_token = pool
-        .enqueue_encode_asset(tab, &pending_id, &mut store)
+        .enqueue_encode_asset(tab, &pending_id, &mut store, AVIF_QUALITY)
         .expect("Pending asset without AVIF must be scheduled");
     assert_eq!(
         store[&pending_id].status,
@@ -789,7 +865,7 @@ fn enqueue_encode_asset_marks_encoding_then_ready_or_failed() {
     );
     let snapshot = store.clone();
     assert_eq!(
-        pool.enqueue_encode_asset(tab, &pending_id, &mut store),
+        pool.enqueue_encode_asset(tab, &pending_id, &mut store, AVIF_QUALITY),
         None,
         "an Encoding asset must not be scheduled twice"
     );
@@ -798,13 +874,13 @@ fn enqueue_encode_asset_marks_encoding_then_ready_or_failed() {
         "skipped Encoding asset must not be mutated"
     );
     let failed_token = pool
-        .enqueue_encode_asset(tab, &failed_id, &mut store)
+        .enqueue_encode_asset(tab, &failed_id, &mut store, AVIF_QUALITY)
         .expect("Failed asset without AVIF must be scheduled");
     assert_eq!(store[&failed_id].status, AssetStatus::Encoding);
     let missing = AssetId::from("asset-missing");
     let snapshot = store.clone();
     assert_eq!(
-        pool.enqueue_encode_asset(tab, &missing, &mut store),
+        pool.enqueue_encode_asset(tab, &missing, &mut store, AVIF_QUALITY),
         None,
         "missing asset must not be scheduled"
     );
@@ -906,14 +982,14 @@ fn enqueue_encode_asset_skips_missing_ready_encoding_and_avif_assets() {
     let before = store.clone();
     for id in &ids {
         assert_eq!(
-            pool.enqueue_encode_asset(tab, id, &mut store),
+            pool.enqueue_encode_asset(tab, id, &mut store, AVIF_QUALITY),
             None,
             "asset {id:?} must be skipped"
         );
     }
     let missing = AssetId::from("asset-missing");
     assert_eq!(
-        pool.enqueue_encode_asset(tab, &missing, &mut store),
+        pool.enqueue_encode_asset(tab, &missing, &mut store, AVIF_QUALITY),
         None,
         "missing asset must be skipped"
     );
@@ -962,8 +1038,11 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
     );
     let avif_url = encode_data_url(
         "image/avif",
-        &encode_avif(&DecodedImage::new(16, 16, [50, 60, 70, 255].repeat(256)))
-            .expect("AVIF original must encode"),
+        &encode_avif(
+            &DecodedImage::new(16, 16, [50, 60, 70, 255].repeat(256)),
+            AVIF_QUALITY,
+        )
+        .expect("AVIF original must encode"),
     );
     let avif_original_id =
         insert_image_from_data_url(&mut store, &avif_url).expect("AVIF original must insert");
@@ -972,7 +1051,7 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
 
     let pool = WorkerPool::with_worker_count(2);
     let tab = TabId::new(6);
-    let tokens = pool.enqueue_pending(tab, &mut store);
+    let tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(
         tokens.len(),
         2,
@@ -1053,11 +1132,15 @@ fn enqueue_pending_encodes_only_pending_and_failed_assets_without_avif() {
     assert_eq!(dto.project.nodes[1].src.as_str(), png_url.as_str());
 
     assert!(
-        pool.enqueue_pending(tab, &mut store).is_empty(),
+        pool.enqueue_pending(tab, &mut store, AVIF_QUALITY)
+            .is_empty(),
         "nothing is left to schedule after the batch"
     );
     let mut empty = AssetStore::new();
-    assert!(pool.enqueue_pending(tab, &mut empty).is_empty());
+    assert!(
+        pool.enqueue_pending(tab, &mut empty, AVIF_QUALITY)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1083,7 +1166,7 @@ fn enqueue_pending_failure_falls_back_to_original_and_marks_failed() {
 
     let pool = WorkerPool::with_worker_count(2);
     let tab = TabId::new(8);
-    let tokens = pool.enqueue_pending(tab, &mut store);
+    let tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(tokens.len(), 2);
     assert_eq!(store[&broken_id].status, AssetStatus::Encoding);
     assert_eq!(store[&thumb_id].status, AssetStatus::Encoding);
@@ -1137,7 +1220,7 @@ fn enqueue_pending_failure_falls_back_to_original_and_marks_failed() {
         .get_mut(&broken_id)
         .expect("broken asset must exist")
         .original_data_url = png_url.clone();
-    let retry_tokens = pool.enqueue_pending(tab, &mut store);
+    let retry_tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(retry_tokens.len(), 2, "Failed assets must be retried");
     assert!(
         retry_tokens
@@ -1206,7 +1289,7 @@ fn avif_encode_error_on_valid_source_keeps_original_for_project_save() {
 
     let pool = WorkerPool::with_worker_count(1);
     let tab = TabId::new(13);
-    let tokens = pool.enqueue_pending(tab, &mut store);
+    let tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(tokens.len(), 1);
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2, "one result + one progress event expected");
@@ -1264,7 +1347,7 @@ fn pipeline_avif_output_roundtrips_through_project_file() {
     let id = insert_image_from_data_url(&mut store, &original_url).expect("PNG must insert");
     let pool = WorkerPool::with_worker_count(1);
     let tab = TabId::new(14);
-    let tokens = pool.enqueue_pending(tab, &mut store);
+    let tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(tokens.len(), 1);
     let events = collect_events(&pool);
     assert_eq!(events.len(), 2);
@@ -1335,8 +1418,8 @@ fn pipeline_avif_output_roundtrips_through_project_file() {
 fn project_file_uses_avif_only_for_ready_assets() {
     let png_url = png_data_url(32, 24, [120, 80, 40, 255]);
     let rgba = [120, 80, 40, 255].repeat(16 * 16);
-    let avif_bytes =
-        encode_avif(&DecodedImage::new(16, 16, rgba)).expect("valid AVIF payload must encode");
+    let avif_bytes = encode_avif(&DecodedImage::new(16, 16, rgba), AVIF_QUALITY)
+        .expect("valid AVIF payload must encode");
     let avif_url = encode_data_url("image/avif", &avif_bytes);
     let mut store = AssetStore::new();
     let ready_id = AssetId::from("asset-ready-avif");
@@ -1422,7 +1505,7 @@ fn project_file_uses_avif_only_for_ready_assets() {
 #[test]
 fn avif_data_url_can_be_reloaded_as_a_ready_asset() {
     let source = avif_sample_image();
-    let avif_bytes = encode_avif(&source).expect("sample must encode");
+    let avif_bytes = encode_avif(&source, AVIF_QUALITY).expect("sample must encode");
     let avif_url = encode_data_url("image/avif", &avif_bytes);
     let mut store = AssetStore::new();
     let id = insert_image_from_data_url(&mut store, &avif_url).expect("AVIF must reload");
@@ -1464,14 +1547,15 @@ fn dedup_by_content_hash_keeps_one_pending_asset_through_the_pipeline() {
 
     let pool = WorkerPool::with_worker_count(1);
     let tab = TabId::new(9);
-    let tokens = pool.enqueue_pending(tab, &mut store);
+    let tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(
         tokens.len(),
         1,
         "one deduplicated asset means one encode job"
     );
     assert!(
-        pool.enqueue_pending(tab, &mut store).is_empty(),
+        pool.enqueue_pending(tab, &mut store, AVIF_QUALITY)
+            .is_empty(),
         "an Encoding asset must not be scheduled twice"
     );
     let events = collect_events(&pool);
@@ -1540,8 +1624,11 @@ fn batch_pipeline_encodes_png_jpeg_webp_bmp_gif_and_keeps_avif_ready() {
     }
     let avif_original = encode_data_url(
         "image/avif",
-        &encode_avif(&DecodedImage::new(16, 16, [11, 22, 33, 255].repeat(256)))
-            .expect("AVIF original must encode"),
+        &encode_avif(
+            &DecodedImage::new(16, 16, [11, 22, 33, 255].repeat(256)),
+            AVIF_QUALITY,
+        )
+        .expect("AVIF original must encode"),
     );
     let avif_id =
         insert_image_from_data_url(&mut store, &avif_original).expect("AVIF original must insert");
@@ -1551,11 +1638,12 @@ fn batch_pipeline_encodes_png_jpeg_webp_bmp_gif_and_keeps_avif_ready() {
     let pool = WorkerPool::with_worker_count(2);
     assert_eq!(pool.worker_count(), 2);
     let tab = TabId::new(10);
-    let tokens = pool.enqueue_pending(tab, &mut store);
+    let tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(tokens.len(), 6);
     assert!(pool.active_jobs() <= tokens.len());
     assert!(
-        pool.enqueue_pending(tab, &mut store).is_empty(),
+        pool.enqueue_pending(tab, &mut store, AVIF_QUALITY)
+            .is_empty(),
         "Encoding assets must not be scheduled a second time"
     );
     let token_set: HashSet<JobToken> = tokens.iter().copied().collect();
@@ -1647,7 +1735,7 @@ fn progress_total_accumulates_across_enqueue_calls_in_one_generation() {
     let pool = WorkerPool::with_worker_count(1);
     let tab = TabId::new(11);
     let decode_token = pool.enqueue_decode(tab, None, png_data_url(16, 16, [1, 2, 3, 255]));
-    let encode_token = pool.enqueue_encode(tab, id.clone(), url);
+    let encode_token = pool.enqueue_encode(tab, id.clone(), url, AVIF_QUALITY);
     assert_eq!((decode_token.job_id, encode_token.job_id), (1, 2));
     assert_eq!((decode_token.generation, encode_token.generation), (1, 1));
     let events = collect_events(&pool);
@@ -1673,7 +1761,7 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
     }
     let pool = WorkerPool::with_worker_count(1);
     let tab = TabId::new(7);
-    let old_tokens = pool.enqueue_pending(tab, &mut store);
+    let old_tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(old_tokens.len(), 3);
     assert!(
         old_tokens
@@ -1718,7 +1806,7 @@ fn cancel_tab_discards_old_generation_events_and_new_generation_succeeds() {
         .map(|token| token.job_id)
         .max()
         .unwrap_or(0);
-    let new_tokens = pool.enqueue_pending(tab, &mut store);
+    let new_tokens = pool.enqueue_pending(tab, &mut store, AVIF_QUALITY);
     assert_eq!(new_tokens.len(), 3);
     assert!(
         new_tokens.iter().all(|token| token.tab_id == tab
@@ -1767,8 +1855,8 @@ fn cancel_tab_rejects_late_events_only_for_the_closed_tab() {
         insert_image_from_data_url(&mut store_b, &url).expect("PNG must insert");
     }
     let pool = WorkerPool::with_worker_count(1);
-    let tokens_a = pool.enqueue_pending(TAB_A, &mut store_a);
-    let tokens_b = pool.enqueue_pending(TAB_B, &mut store_b);
+    let tokens_a = pool.enqueue_pending(TAB_A, &mut store_a, AVIF_QUALITY);
+    let tokens_b = pool.enqueue_pending(TAB_B, &mut store_b, AVIF_QUALITY);
     assert_eq!(tokens_a.len(), 2);
     assert_eq!(tokens_b.len(), 2);
     assert!(
@@ -1841,7 +1929,7 @@ fn cancel_tab_rejects_late_events_only_for_the_closed_tab() {
     for asset in store_b.values_mut() {
         asset.status = AssetStatus::Pending;
     }
-    let retry_tokens = pool.enqueue_pending(TAB_B, &mut store_b);
+    let retry_tokens = pool.enqueue_pending(TAB_B, &mut store_b, AVIF_QUALITY);
     assert_eq!(retry_tokens.len(), 2);
     assert!(
         retry_tokens
@@ -2118,7 +2206,7 @@ fn dropping_pool_with_queued_jobs_joins_workers_within_timeout() {
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let handle = std::thread::spawn(move || {
         let pool = WorkerPool::with_worker_count(1);
-        let tokens = pool.enqueue_pending(TabId::new(9), &mut store);
+        let tokens = pool.enqueue_pending(TabId::new(9), &mut store, AVIF_QUALITY);
         assert_eq!(tokens.len(), 3);
         assert!(pool.active_jobs() <= tokens.len());
         drop(pool);
@@ -2130,4 +2218,264 @@ fn dropping_pool_with_queued_jobs_joins_workers_within_timeout() {
         .recv_timeout(WAIT)
         .expect("WorkerPool::drop must not hang with queued jobs");
     assert!(handle.join().is_ok(), "pool drop thread must not panic");
+}
+
+#[test]
+fn worker_pool_propagates_requested_quality_through_every_enqueue_path() {
+    let source = avif_sample_image();
+    let original = decoded_png_data_url(&source);
+    let sync_low =
+        decode_avif(&encode_avif(&source, AVIF_QUALITY_MIN).expect("synchronous q1 must encode"))
+            .expect("synchronous q1 output must decode");
+    let sync_high =
+        decode_avif(&encode_avif(&source, AVIF_QUALITY_MAX).expect("synchronous q100 must encode"))
+            .expect("synchronous q100 output must decode");
+    let sync_low_error = mean_abs_diff(&source, &sync_low);
+    let sync_high_error = mean_abs_diff(&source, &sync_high);
+    assert!(
+        sync_low_error > sync_high_error + 1.0,
+        "test source must distinguish q1 ({sync_low_error:.3}) from q100 ({sync_high_error:.3})"
+    );
+
+    let pool = WorkerPool::with_worker_count(2);
+    let mut tab_counter = 100u64;
+    let next_tab = |counter: &mut u64| {
+        *counter += 1;
+        TabId::new(*counter)
+    };
+
+    // 1. Низкоуровневый enqueue_encode передаёт quality в задачу.
+    let tab_low = next_tab(&mut tab_counter);
+    let mut store = AssetStore::new();
+    let id = insert_image_from_data_url(&mut store, &original).expect("PNG must insert");
+    let token_low = pool.enqueue_encode(tab_low, id.clone(), original.clone(), AVIF_QUALITY_MIN);
+    let low_events = collect_events(&pool);
+    assert_eq!(result_count(&low_events), 1);
+    let low_event = low_events
+        .iter()
+        .find(|event| event.job() == Some(token_low))
+        .expect("AvifEncoded event for enqueue_encode(q1)");
+    let tab_high = next_tab(&mut tab_counter);
+    let token_high = pool.enqueue_encode(tab_high, id.clone(), original.clone(), AVIF_QUALITY_MAX);
+    let high_events = collect_events(&pool);
+    assert_eq!(result_count(&high_events), 1);
+    let high_event = high_events
+        .iter()
+        .find(|event| event.job() == Some(token_high))
+        .expect("AvifEncoded event for enqueue_encode(q100)");
+    assert_quality_reaches_encoder(
+        "enqueue_encode",
+        &source,
+        low_event,
+        high_event,
+        sync_low_error,
+        sync_high_error,
+    );
+
+    // 2. enqueue_encode_asset передаёт quality и переводит ассет в Ready.
+    let tab_low = next_tab(&mut tab_counter);
+    let mut low_store = AssetStore::new();
+    let low_id = insert_image_from_data_url(&mut low_store, &original).expect("PNG must insert");
+    let low_token = pool
+        .enqueue_encode_asset(tab_low, &low_id, &mut low_store, AVIF_QUALITY_MIN)
+        .expect("Pending asset must be scheduled");
+    let low_events = collect_events(&pool);
+    let low_event = low_events
+        .iter()
+        .find(|event| event.job() == Some(low_token))
+        .expect("AvifEncoded event for enqueue_encode_asset(q1)");
+    assert_eq!(
+        pool.apply_event(&mut low_store, low_event),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(low_store[&low_id].status, AssetStatus::Ready);
+    let tab_high = next_tab(&mut tab_counter);
+    let mut high_store = AssetStore::new();
+    let high_id = insert_image_from_data_url(&mut high_store, &original).expect("PNG must insert");
+    let high_token = pool
+        .enqueue_encode_asset(tab_high, &high_id, &mut high_store, AVIF_QUALITY_MAX)
+        .expect("Pending asset must be scheduled");
+    let high_events = collect_events(&pool);
+    let high_event = high_events
+        .iter()
+        .find(|event| event.job() == Some(high_token))
+        .expect("AvifEncoded event for enqueue_encode_asset(q100)");
+    assert_eq!(
+        pool.apply_event(&mut high_store, high_event),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(high_store[&high_id].status, AssetStatus::Ready);
+    assert_quality_reaches_encoder(
+        "enqueue_encode_asset",
+        &source,
+        low_event,
+        high_event,
+        sync_low_error,
+        sync_high_error,
+    );
+
+    // 3. enqueue_pending передаёт quality каждой поставленной задаче.
+    let tab_low = next_tab(&mut tab_counter);
+    let mut low_store = AssetStore::new();
+    let low_id = insert_image_from_data_url(&mut low_store, &original).expect("PNG must insert");
+    let low_tokens = pool.enqueue_pending(tab_low, &mut low_store, AVIF_QUALITY_MIN);
+    assert_eq!(low_tokens.len(), 1);
+    let low_events = collect_events(&pool);
+    let low_event = low_events
+        .iter()
+        .find(|event| event.job() == Some(low_tokens[0]))
+        .expect("AvifEncoded event for enqueue_pending(q1)");
+    let tab_high = next_tab(&mut tab_counter);
+    let mut high_store = AssetStore::new();
+    let high_id = insert_image_from_data_url(&mut high_store, &original).expect("PNG must insert");
+    let high_tokens = pool.enqueue_pending(tab_high, &mut high_store, AVIF_QUALITY_MAX);
+    assert_eq!(high_tokens.len(), 1);
+    let high_events = collect_events(&pool);
+    let high_event = high_events
+        .iter()
+        .find(|event| event.job() == Some(high_tokens[0]))
+        .expect("AvifEncoded event for enqueue_pending(q100)");
+    assert_eq!(
+        pool.apply_event(&mut low_store, low_event),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(
+        pool.apply_event(&mut high_store, high_event),
+        ApplyOutcome::Applied
+    );
+    assert_eq!(low_store[&low_id].status, AssetStatus::Ready);
+    assert_eq!(high_store[&high_id].status, AssetStatus::Ready);
+    assert_quality_reaches_encoder(
+        "enqueue_pending",
+        &source,
+        low_event,
+        high_event,
+        sync_low_error,
+        sync_high_error,
+    );
+}
+
+#[test]
+fn worker_pool_rejects_invalid_quality_on_every_enqueue_path_and_keeps_original() {
+    let source = avif_sample_image();
+    let original = decoded_png_data_url(&source);
+    let pool = WorkerPool::with_worker_count(2);
+    let mut tab_counter = 300u64;
+    let next_tab = |counter: &mut u64| {
+        *counter += 1;
+        TabId::new(*counter)
+    };
+
+    for invalid in [
+        0.0_f32,
+        100.5,
+        -3.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        // enqueue_encode
+        let tab = next_tab(&mut tab_counter);
+        let mut store = AssetStore::new();
+        let id = insert_image_from_data_url(&mut store, &original).expect("PNG must insert");
+        let token = pool.enqueue_encode(tab, id.clone(), original.clone(), invalid);
+        let events = collect_events(&pool);
+        assert_eq!(
+            result_count(&events),
+            1,
+            "invalid quality {invalid}: one result"
+        );
+        let failure = events
+            .iter()
+            .find(|event| event.job() == Some(token))
+            .expect("AvifFailed event for enqueue_encode with invalid quality");
+        match failure {
+            PipelineEvent::AvifFailed {
+                asset_id, error, ..
+            } => {
+                assert_eq!(asset_id, &id);
+                assert_russian_warning(error);
+                assert!(
+                    error.contains("качество"),
+                    "invalid quality warning must mention quality: {error}"
+                );
+            }
+            other => panic!("expected AvifFailed, got {other:?}"),
+        }
+        assert_eq!(pool.apply_event(&mut store, failure), ApplyOutcome::Applied);
+        let asset = &store[&id];
+        assert_eq!(asset.status, AssetStatus::Failed);
+        assert!(asset.avif_data_url.is_none());
+        assert_eq!(
+            asset.original_data_url, original,
+            "original must be preserved"
+        );
+        assert!(asset.thumbnail.is_none());
+
+        // enqueue_encode_asset
+        let tab = next_tab(&mut tab_counter);
+        let mut store = AssetStore::new();
+        let id = insert_image_from_data_url(&mut store, &original).expect("PNG must insert");
+        let token = pool
+            .enqueue_encode_asset(tab, &id, &mut store, invalid)
+            .expect("Pending asset must still be scheduled for validation");
+        assert_eq!(store[&id].status, AssetStatus::Encoding);
+        let events = collect_events(&pool);
+        assert_eq!(
+            result_count(&events),
+            1,
+            "invalid quality {invalid}: one result"
+        );
+        let failure = events
+            .iter()
+            .find(|event| event.job() == Some(token))
+            .expect("AvifFailed event for enqueue_encode_asset with invalid quality");
+        assert!(matches!(failure, PipelineEvent::AvifFailed { .. }));
+        assert_eq!(pool.apply_event(&mut store, failure), ApplyOutcome::Applied);
+        let asset = &store[&id];
+        assert_eq!(asset.status, AssetStatus::Failed);
+        assert!(asset.avif_data_url.is_none());
+        assert_eq!(
+            asset.original_data_url, original,
+            "original must be preserved"
+        );
+        assert!(asset.thumbnail.is_none());
+
+        // enqueue_pending
+        let tab = next_tab(&mut tab_counter);
+        let mut store = AssetStore::new();
+        let id = insert_image_from_data_url(&mut store, &original).expect("PNG must insert");
+        let tokens = pool.enqueue_pending(tab, &mut store, invalid);
+        assert_eq!(tokens.len(), 1, "one pending asset must be scheduled");
+        assert_eq!(store[&id].status, AssetStatus::Encoding);
+        let events = collect_events(&pool);
+        assert_eq!(
+            result_count(&events),
+            1,
+            "invalid quality {invalid}: one result"
+        );
+        let failure = events
+            .iter()
+            .find(|event| event.job() == Some(tokens[0]))
+            .expect("AvifFailed event for enqueue_pending with invalid quality");
+        match failure {
+            PipelineEvent::AvifFailed {
+                asset_id, error, ..
+            } => {
+                assert_eq!(asset_id, &id);
+                assert_russian_warning(error);
+                assert!(error.contains("качество"));
+            }
+            other => panic!("expected AvifFailed, got {other:?}"),
+        }
+        assert_eq!(pool.apply_event(&mut store, failure), ApplyOutcome::Applied);
+        let asset = &store[&id];
+        assert_eq!(asset.status, AssetStatus::Failed);
+        assert!(asset.avif_data_url.is_none());
+        assert_eq!(
+            asset.original_data_url, original,
+            "original must be preserved"
+        );
+        assert!(asset.thumbnail.is_none());
+    }
 }

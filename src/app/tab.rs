@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::assets::AssetStore;
 use crate::geometry::Camera;
-use crate::model::{AnchorId, PathId, Project};
+use crate::model::{AnchorId, PathId, Project, effective_path_hidden};
 
 use super::history::History;
 use super::state::{
@@ -200,13 +200,19 @@ impl AtlasTab {
         self.selection = next;
     }
 
-    /// Убирает из подсветки маршрута пути, которых больше нет в проекте.
+    /// Убирает из подсветки маршрута отсутствующие и эффективно скрытые пути.
     pub fn prune_route_highlight(&mut self) {
-        let paths = &self.project.paths;
+        let visible: HashSet<PathId> = self
+            .project
+            .paths
+            .iter()
+            .filter(|path| !effective_path_hidden(&self.project, path))
+            .map(|path| path.id.clone())
+            .collect();
         let Some(highlight) = &mut self.route_highlight else {
             return;
         };
-        highlight.retain(|path_id| paths.iter().any(|path| &path.id == path_id));
+        highlight.retain(|path_id| visible.contains(path_id));
         if highlight.is_empty() {
             self.route_highlight = None;
         }
@@ -301,9 +307,6 @@ impl AtlasTab {
     fn after_history_change(&mut self) {
         self.drag = None;
         self.inline_edit = None;
-        if self.tool == Tool::Road {
-            self.tool = Tool::Select;
-        }
         self.normalize_selection();
         self.prune_route_highlight();
     }

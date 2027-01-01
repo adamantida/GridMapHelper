@@ -12,13 +12,14 @@
 //! «Добавить изображение» — намерение `add_image_requested` для `App`.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Painter, Pos2, Rect, Response,
-    RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, Context, CornerRadius, Frame, Layout, Margin, Painter, Pos2, Rect,
+    Response, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
-use crate::app::state::Tool;
+use crate::app::state::{PATH_TEMPLATE_NAMES, Tool};
 use crate::app::tab::AtlasTab;
 use crate::geometry::Camera;
+use crate::model::{PathRouting, PathShape, effective_location_hidden};
 use crate::theme::palette::{ANCHOR_RADIUS, CONTROL_RADIUS, PANEL_RADIUS};
 use crate::theme::{FontRole, palette};
 use crate::ui::widgets::{
@@ -72,6 +73,10 @@ pub const FIT_BUTTON_PADDING: f32 = 8.0;
 pub const STATUS_ICON_SIZE: f32 = 16.0;
 /// Отступ tooltip дока вправо от кнопки (px).
 pub const DOCK_TOOLTIP_GAP: f32 = 8.0;
+/// Ширина компактной панели шаблонов путей (px).
+pub const PATH_TEMPLATE_PANEL_WIDTH: f32 = 430.0;
+/// Отступ панели шаблонов от края области полотна (px).
+pub const PATH_TEMPLATE_PANEL_MARGIN: f32 = 12.0;
 
 // ----------------------------------------------------------------------
 // Чистая модель
@@ -305,6 +310,179 @@ pub fn paint_anchor_ghost(painter: &Painter, viewport: Rect, camera: Camera, gho
     let stroke = Stroke::new(1.6 * zoom, p.pin_ghost_plus);
     painter.line_segment([center + vec2(-arm, 0.0), center + vec2(arm, 0.0)], stroke);
     painter.line_segment([center + vec2(0.0, -arm), center + vec2(0.0, arm)], stroke);
+}
+
+// ----------------------------------------------------------------------
+// Панель шаблонов путей (инструмент Road)
+// ----------------------------------------------------------------------
+
+const fn path_shape_label(shape: PathShape) -> &'static str {
+    match shape {
+        PathShape::Curved => "Изгибистая",
+        PathShape::Flex => "Гибкая",
+        PathShape::Angular => "Угловая",
+    }
+}
+
+const fn path_routing_label(routing: PathRouting) -> &'static str {
+    match routing {
+        PathRouting::Over => "По картинке",
+        PathRouting::Around => "В обход",
+    }
+}
+
+/// Компактная панель шаблонов путей поверх полотна (инструмент `Tool::Road`).
+///
+/// `App` вызывает её после `render_canvas` при активном инструменте пути.
+/// Панель живёт на переднем слое egui (`Order::Foreground`), поэтому
+/// `read_canvas_input` игнорирует указатель над ней. Три кнопки-шаблона
+/// (`PATH_TEMPLATE_NAMES`), выбор формы/прохождения и переключатель направления
+/// для выбранного шаблона пишут в `state.path_templates`/`selected_path_template`.
+pub fn show_path_template_panel(
+    ctx: &Context,
+    viewport: Rect,
+    state: &mut CanvasState,
+) -> InputOutcome {
+    let p = palette();
+    let mut outcome = InputOutcome::default();
+    if viewport.width() < 240.0 || viewport.height() < 96.0 || state.pending_delete.is_some() {
+        return outcome;
+    }
+    let width = PATH_TEMPLATE_PANEL_WIDTH
+        .min((viewport.width() - 2.0 * PATH_TEMPLATE_PANEL_MARGIN).max(220.0));
+    let pos = pos2(
+        viewport.left() + PATH_TEMPLATE_PANEL_MARGIN,
+        viewport.top() + PATH_TEMPLATE_PANEL_MARGIN,
+    );
+    let area = egui::Area::new(egui::Id::unique("gridmap_path_template_panel"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .movable(false)
+        .interactable(true)
+        .constrain(false);
+    area.show(ctx, |ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+        Frame::new()
+            .fill(p.panel_2)
+            .stroke(Stroke::new(1.0, p.line))
+            .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
+            .inner_margin(Margin::same(8))
+            .shadow(Shadow {
+                offset: [0, 6],
+                blur: 16,
+                spread: 0,
+                color: p.floating_shadow,
+            })
+            .show(ui, |ui| {
+                ui.set_width(width);
+                ui.label(
+                    RichText::new("Шаблон пути")
+                        .font(FontRole::SansMedium.font_id(11.5))
+                        .color(p.muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                    let button_width = ((width - 2.0 * 4.0) / 3.0).max(48.0);
+                    for (index, name) in PATH_TEMPLATE_NAMES.iter().enumerate() {
+                        let selected = state.selected_path_template.min(2) == index;
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(button_width, 26.0), Sense::click());
+                        let hovered = response.hovered();
+                        let keyboard = keyboard_activated(ui, &response);
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                true,
+                                selected,
+                                *name,
+                            )
+                        });
+                        let painter = ui.painter();
+                        let fill = if selected {
+                            p.accent_soft
+                        } else if hovered {
+                            p.surface_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+                        painter.rect_filled(rect, radius, fill);
+                        if selected {
+                            painter.rect_stroke(
+                                rect,
+                                radius,
+                                Stroke::new(1.0, p.accent_border),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if response.has_focus() {
+                            paint_focus_ring(painter, rect, CONTROL_RADIUS);
+                        }
+                        painter.text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            *name,
+                            FontRole::SansMedium.font_id(11.5),
+                            if selected { p.accent } else { p.text_2 },
+                        );
+                        if (response.clicked() || keyboard) && state.selected_path_template != index
+                        {
+                            state.selected_path_template = index;
+                            outcome.repaint = true;
+                        }
+                    }
+                });
+                let selected_index = state.selected_path_template.min(2);
+                let original = state.path_templates[selected_index];
+                let mut template = original;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    ui.label(
+                        RichText::new("Форма")
+                            .font(FontRole::Sans.font_id(11.5))
+                            .color(p.muted),
+                    );
+                    egui::ComboBox::from_id_salt("gridmap_path_template_shape")
+                        .width(104.0)
+                        .selected_text(path_shape_label(template.shape))
+                        .show_ui(ui, |ui| {
+                            for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+                                ui.selectable_value(
+                                    &mut template.shape,
+                                    shape,
+                                    path_shape_label(shape),
+                                );
+                            }
+                        });
+                    ui.label(
+                        RichText::new("Прохождение")
+                            .font(FontRole::Sans.font_id(11.5))
+                            .color(p.muted),
+                    );
+                    egui::ComboBox::from_id_salt("gridmap_path_template_routing")
+                        .width(104.0)
+                        .selected_text(path_routing_label(template.routing))
+                        .show_ui(ui, |ui| {
+                            for routing in [PathRouting::Over, PathRouting::Around] {
+                                ui.selectable_value(
+                                    &mut template.routing,
+                                    routing,
+                                    path_routing_label(routing),
+                                );
+                            }
+                        });
+                    let mut bidirectional = template.bidirectional;
+                    if ui.checkbox(&mut bidirectional, "В обе стороны").changed() {
+                        template.bidirectional = bidirectional;
+                    }
+                });
+                if template != original {
+                    state.path_templates[selected_index] = template;
+                    outcome.repaint = true;
+                }
+            });
+    });
+    outcome
 }
 
 // ----------------------------------------------------------------------
@@ -664,14 +842,18 @@ pub fn show_status_bar(
     let hint_left = rect.left() + STATUS_PADDING;
     let hint_max_w = right_left - STATUS_HINT_GAP - hint_left;
     if hint_max_w >= 16.0 {
-        let has_anchors = tab
-            .project
-            .locations
-            .iter()
-            .any(|location| !location.anchors.is_empty());
+        let has_anchors = tab.project.locations.iter().any(|location| {
+            !effective_location_hidden(&tab.project, location) && !location.anchors.is_empty()
+        });
         let hint = hint_text(tab.tool, state.draft.is_some(), has_anchors);
+        let hint = if tab.tool == Tool::Road {
+            let name = PATH_TEMPLATE_NAMES[state.selected_path_template.min(2)];
+            format!("{hint} · шаблон «{name}»")
+        } else {
+            hint.to_owned()
+        };
         let font = FontRole::Sans.font_id(11.5);
-        let text = truncate_text(&painter, hint, font.clone(), hint_max_w);
+        let text = truncate_text(&painter, &hint, font.clone(), hint_max_w);
         let galley = painter.layout_no_wrap(text, font, p.muted);
         painter.galley(
             pos2(hint_left, rect.center().y - galley.size().y * 0.5),

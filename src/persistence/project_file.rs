@@ -79,6 +79,10 @@ pub struct NodeDto {
     pub z_index: i32,
     #[serde(default)]
     pub group_id: Option<GroupId>,
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub locked: bool,
     #[serde(default)]
     pub anchors: Vec<AnchorDto>,
 }
@@ -119,6 +123,10 @@ pub struct RoadDto {
     pub description: String,
     #[serde(default = "default_path_z")]
     pub z_index: i32,
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub locked: bool,
 }
 
 impl RoadDto {
@@ -158,6 +166,10 @@ pub struct NoteDto {
     pub attach_u: f32,
     #[serde(default)]
     pub attach_v: f32,
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub locked: bool,
 }
 
 fn default_block_z() -> i32 {
@@ -220,6 +232,8 @@ impl ProjectFile {
                 aspect: location.aspect,
                 z_index: location.z_index,
                 group_id: location.group_id.clone(),
+                hidden: location.hidden,
+                locked: location.locked,
                 anchors,
             });
         }
@@ -242,6 +256,8 @@ impl ProjectFile {
                 waypoints: path.waypoints.clone(),
                 description: path.description.clone(),
                 z_index: path.z_index,
+                hidden: path.hidden,
+                locked: path.locked,
             })
             .collect();
 
@@ -275,6 +291,8 @@ impl ProjectFile {
                     attached_to,
                     attach_u,
                     attach_v,
+                    hidden: note.hidden,
+                    locked: note.locked,
                 }
             })
             .collect();
@@ -336,6 +354,8 @@ impl ProjectFile {
                 anchors,
                 z_index: node.z_index,
                 group_id: node.group_id.clone(),
+                hidden: node.hidden,
+                locked: node.locked,
             });
         }
 
@@ -358,6 +378,8 @@ impl ProjectFile {
                 waypoints: road.waypoints.clone(),
                 description: road.description.clone(),
                 z_index: road.z_index,
+                hidden: road.hidden,
+                locked: road.locked,
             })
             .collect();
 
@@ -381,6 +403,8 @@ impl ProjectFile {
                     u: note.attach_u,
                     v: note.attach_v,
                 }),
+                hidden: note.hidden,
+                locked: note.locked,
             })
             .collect();
 
@@ -427,44 +451,48 @@ pub fn write_project_file(
     validate_project_file(&file)?;
     let mut json = serde_json::to_string_pretty(&file)?;
     json.push('\n');
-    write_atomic(path, json.as_bytes())
+    if path.file_name().is_none() {
+        return Err(LoadError::InvalidPath(path.to_path_buf()));
+    }
+    write_file_atomic(path, json.as_bytes()).map_err(|source| LoadError::IoWrite {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), LoadError> {
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| LoadError::InvalidPath(path.to_path_buf()))?;
+/// Атомарно записывает байты в файл: временный файл рядом с целевым → `sync_all` → rename.
+///
+/// При ошибке записи или rename существующий файл не изменяется, временный файл
+/// удаляется. Это единственный канонический писатель атомарных файлов в проекте
+/// (используется и `write_project_file`, и файловыми помощниками приложения).
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "некорректный путь файла: отсутствует имя файла",
+        )
+    })?;
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let (temp_path, mut file) = create_temp_file(parent, file_name, path)?;
+    let (temp_path, mut file) = create_temp_file(parent, file_name)?;
 
-    if let Err(source) = write_temp_contents(&mut file, contents) {
+    if let Err(source) = write_temp_contents(&mut file, bytes) {
         drop(file);
         let _ = fs::remove_file(&temp_path);
-        return Err(LoadError::IoWrite {
-            path: path.to_path_buf(),
-            source,
-        });
+        return Err(source);
     }
     drop(file);
 
     if let Err(source) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
-        return Err(LoadError::IoWrite {
-            path: path.to_path_buf(),
-            source,
-        });
+        return Err(source);
     }
     Ok(())
 }
 
-fn create_temp_file(
-    parent: &Path,
-    file_name: &OsStr,
-    target: &Path,
-) -> Result<(PathBuf, File), LoadError> {
+fn create_temp_file(parent: &Path, file_name: &OsStr) -> io::Result<(PathBuf, File)> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -484,21 +512,13 @@ fn create_temp_file(
         {
             Ok(file) => return Ok((candidate, file)),
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(source) => {
-                return Err(LoadError::IoWrite {
-                    path: target.to_path_buf(),
-                    source,
-                });
-            }
+            Err(source) => return Err(source),
         }
     }
-    Err(LoadError::IoWrite {
-        path: target.to_path_buf(),
-        source: io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "не удалось создать временный файл рядом с целевым",
-        ),
-    })
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "не удалось создать временный файл рядом с целевым",
+    ))
 }
 
 fn write_temp_contents(file: &mut File, contents: &[u8]) -> io::Result<()> {

@@ -19,26 +19,31 @@ use std::collections::HashMap;
 
 use egui::{Context, Event, Key, PointerButton, Pos2, Rect, Vec2};
 
-use crate::app::actions::{self, PathError};
+use crate::app::actions;
 use crate::app::state::{
-    BlockRef, DragKind, InlineTarget, SelectModifiers, Selection, Toast, Tool, group_of_block,
+    BlockRef, DragKind, InlineTarget, PathTemplate, SelectModifiers, Selection, Toast, Tool,
+    default_path_templates, group_of_block,
 };
 use crate::app::tab::AtlasTab;
 use crate::geometry::base::Rect as WorldRect;
 use crate::geometry::hit_test::{
-    HitTarget, RESIZE_HANDLE_RADIUS, hit_test_anchor, hit_test_with_labels,
-    hit_test_with_labels_and_note_heights,
+    HitTarget, RESIZE_HANDLE_RADIUS, hit_test_anchor_with_hidden,
+    hit_test_with_labels_note_heights_and_hidden,
 };
 use crate::geometry::labels::PathLabel;
 use crate::geometry::{
     DEFAULT_ZOOM, layout_path_labels, location_card_rect, location_image_rect, note_height,
     note_rect, note_width, wheel_zoom_factor,
 };
-use crate::model::{AnchorId, LocationId, NoteId, PathId, Project};
+use crate::model::{
+    AnchorId, LocationId, NoteId, PathId, Project, effective_group_locked,
+    effective_location_hidden, effective_location_locked, effective_note_hidden,
+    effective_note_locked, effective_path_hidden, effective_path_locked,
+};
 
 use super::context_menu::{
     ContextMenuState, MenuKeyAction, apply_context_command, context_menu_for,
-    context_target_for_click_with_note_heights, menu_key_action, selection_group_id,
+    context_target_for_click_with_metrics, menu_key_action, selection_group_id,
 };
 use super::render::{CanvasOverlay, DraftPath};
 
@@ -386,6 +391,14 @@ pub struct InputOutcome {
     pub add_image_requested: bool,
     /// Нужно показать инспектор («Открыть свойства», «Переименовать» группу).
     pub reveal_inspector: bool,
+    /// Запрошено копирование выделения (`Ctrl+C`); выполняет `App`.
+    pub copy_requested: bool,
+    /// Запрошена вставка из внутреннего буфера (`Ctrl+V`); выполняет `App`.
+    pub paste_requested: bool,
+    /// Запрошено дублирование выделения (`Ctrl+D`); выполняет `App`.
+    pub duplicate_requested: bool,
+    /// Запрошено открытие палитры поиска (`Ctrl+F`); выполняет `App`.
+    pub search_requested: bool,
     /// Тост для показа пользователю.
     pub toast: Option<Toast>,
 }
@@ -398,6 +411,10 @@ impl InputOutcome {
         self.open_requested |= other.open_requested;
         self.add_image_requested |= other.add_image_requested;
         self.reveal_inspector |= other.reveal_inspector;
+        self.copy_requested |= other.copy_requested;
+        self.paste_requested |= other.paste_requested;
+        self.duplicate_requested |= other.duplicate_requested;
+        self.search_requested |= other.search_requested;
         if other.toast.is_some() {
             self.toast = other.toast;
         }
@@ -500,7 +517,7 @@ pub struct PendingDelete {
 }
 
 /// Состояние взаимодействия с полотном, не входящее в `AtlasTab`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CanvasState {
     /// Черновик пути (инструмент `R`): от якоря к курсору или наведённому якорю.
     pub draft: Option<DraftPath>,
@@ -525,6 +542,32 @@ pub struct CanvasState {
     /// Показывать ли ручку ресайза заметки (актуальное состояние инструмента из
     /// ввода; `None` — не переопределять флаг `CanvasOverlay::apply_selection`).
     pub show_note_resize_handles: Option<bool>,
+    /// Шаблоны путей (runtime-зеркало настроек приложения).
+    pub path_templates: [PathTemplate; 3],
+    /// Индекс выбранного шаблона пути.
+    pub selected_path_template: usize,
+    /// Показывать скрытые объекты полупрозрачно.
+    pub show_hidden: bool,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            draft: None,
+            ghost: None,
+            hover: CanvasHover::default(),
+            marquee: None,
+            context_menu: None,
+            pending_delete: None,
+            pending_delete_fresh: false,
+            capture: None,
+            space_down: false,
+            show_note_resize_handles: None,
+            path_templates: default_path_templates(),
+            selected_path_template: 0,
+            show_hidden: false,
+        }
+    }
 }
 
 impl CanvasState {
@@ -532,6 +575,15 @@ impl CanvasState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Активный шаблон пути (индекс защищён от выхода за границы).
+    #[must_use]
+    pub fn active_path_template(&self) -> &PathTemplate {
+        let index = self
+            .selected_path_template
+            .min(self.path_templates.len().saturating_sub(1));
+        &self.path_templates[index]
     }
 
     /// Сбрасывает черновик пути, призрак, рамку и наведение (например, при смене инструмента).
@@ -695,9 +747,14 @@ pub fn handle_canvas_input_with_measured_labels(
     viewport: Rect,
     input: &CanvasInput,
 ) -> InputOutcome {
-    let labels = super::render::layout_canvas_labels(ctx, &tab.project);
     let part_widths = measured_part_widths(ctx, &tab.project);
     let note_heights = measured_note_heights(ctx, &tab.project);
+    let labels = super::render::layout_canvas_labels_with_note_heights(
+        ctx,
+        &tab.project,
+        &note_heights,
+        state.show_hidden,
+    );
     let note_metrics = |text: &str, width: f32| {
         super::layout::note_required_height_world_for_text(ctx, text, width)
     };
@@ -871,7 +928,7 @@ fn handle_canvas_input_internal(
                         note_heights,
                     },
                 )),
-                Tool::Point => outcome.merge(point_press(tab, state)),
+                Tool::Point => outcome.merge(point_press(tab, state, world, position)),
                 Tool::Road => outcome.merge(road_press(tab, state, world)),
                 Tool::Note => outcome.merge(note_press(tab, state, world)),
                 Tool::Hand => {}
@@ -900,12 +957,13 @@ fn handle_canvas_input_internal(
         && state.capture.is_none()
         && let Some(world) = pointer_world
     {
-        let target = context_target_for_click_with_note_heights(
+        let target = context_target_for_click_with_metrics(
             tab,
             world,
             input.modifiers,
             labels,
             note_heights,
+            state.show_hidden,
         );
         let model = context_menu_for(&tab.project, &target, &tab.selection);
         state.context_menu = Some(ContextMenuState::open(model, position));
@@ -997,8 +1055,13 @@ pub fn handle_canvas_input_egui(
     }
     let had_pending = state.pending_delete.is_some();
     let had_inline = tab.inline_edit.is_some();
-    let labels = super::render::layout_canvas_labels(ctx, &tab.project);
     let note_heights = measured_note_heights(ctx, &tab.project);
+    let labels = super::render::layout_canvas_labels_with_note_heights(
+        ctx,
+        &tab.project,
+        &note_heights,
+        state.show_hidden,
+    );
     let note_metrics = |text: &str, width: f32| {
         super::layout::note_required_height_world_for_text(ctx, text, width)
     };
@@ -1043,6 +1106,18 @@ pub fn handle_canvas_input_egui(
     }
     if state.hover.resize_handle.is_some() || state.hover.note_resize_handle.is_some() {
         ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    } else if matches!(
+        tab.drag.as_ref().map(|session| &session.kind),
+        Some(DragKind::Anchor { .. })
+    ) {
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if state.hover.anchor.as_ref().is_some_and(|anchor_id| {
+        crate::geometry::find_anchor(&tab.project, anchor_id).is_some_and(|(location, _)| {
+            !effective_location_locked(&tab.project, location)
+                && !effective_location_hidden(&tab.project, location)
+        })
+    }) {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
     }
     outcome
 }
@@ -1066,7 +1141,29 @@ fn selection_context(selection: &Selection) -> (Option<LocationId>, Option<PathI
 /// отступом [`ANCHOR_UV_MARGIN`] от краёв изображения.
 #[must_use]
 pub fn ghost_at(project: &Project, world: [f32; 2], labels: &[PathLabel]) -> Option<AnchorGhost> {
-    let hit = hit_test_with_labels(project, world, None, None, labels);
+    ghost_at_with_hidden_notes(project, world, labels, false, None)
+}
+
+/// То же, что [`ghost_at`], с учётом режима показа скрытых и измеренных высот
+/// заметок: призрак ставится только на видимую локацию, которую не перекрывают
+/// видимые объекты.
+#[must_use]
+pub fn ghost_at_with_hidden_notes(
+    project: &Project,
+    world: [f32; 2],
+    labels: &[PathLabel],
+    show_hidden: bool,
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> Option<AnchorGhost> {
+    let hit = hit_test_with_labels_note_heights_and_hidden(
+        project,
+        world,
+        None,
+        None,
+        labels,
+        note_heights,
+        show_hidden,
+    );
     let Some(HitTarget::Location { location_id }) = hit else {
         return None;
     };
@@ -1074,6 +1171,10 @@ pub fn ghost_at(project: &Project, world: [f32; 2], labels: &[PathLabel]) -> Opt
         .locations
         .iter()
         .find(|location| location.id == location_id)?;
+    if effective_location_locked(project, location) || effective_location_hidden(project, location)
+    {
+        return None;
+    }
     let height = location.width / location.aspect;
     if !(location.width.is_finite() && location.width > 0.0 && height.is_finite() && height > 0.0) {
         return None;
@@ -1122,10 +1223,14 @@ fn update_hover(
     labels: &[PathLabel],
     note_heights: Option<&HashMap<NoteId, f32>>,
 ) {
+    let show_hidden = state.show_hidden;
     state.hover = CanvasHover::default();
     match tab.tool {
         Tool::Select => {
             if let Selection::Note(selected_note) = &tab.selection
+                && let Some(note) = tab.project.notes.iter().find(|n| &n.id == selected_note)
+                && !effective_note_locked(&tab.project, note)
+                && !effective_note_hidden(&tab.project, note)
                 && let Some(note_id) =
                     hit_note_resize_handle(&tab.project, selected_note, world, note_heights)
             {
@@ -1133,19 +1238,42 @@ fn update_hover(
                 return;
             }
             let (selected_location, selected_path) = selection_context(&tab.selection);
-            match hit_test_with_labels_and_note_heights(
+            match hit_test_with_labels_note_heights_and_hidden(
                 &tab.project,
                 world,
                 selected_location.as_ref(),
                 selected_path.as_ref(),
                 labels,
                 note_heights,
+                show_hidden,
             ) {
                 Some(HitTarget::ResizeHandle { location_id }) => {
-                    state.hover.resize_handle = Some(location_id);
+                    let draggable = tab
+                        .project
+                        .locations
+                        .iter()
+                        .find(|location| location.id == location_id)
+                        .is_some_and(|location| {
+                            !effective_location_locked(&tab.project, location)
+                                && !effective_location_hidden(&tab.project, location)
+                        });
+                    if draggable {
+                        state.hover.resize_handle = Some(location_id);
+                    }
                 }
                 Some(HitTarget::Waypoint { path_id, index }) => {
-                    state.hover.waypoint = Some((path_id, index));
+                    let hover = tab
+                        .project
+                        .paths
+                        .iter()
+                        .find(|path| path.id == path_id)
+                        .is_some_and(|path| {
+                            !effective_path_locked(&tab.project, path)
+                                && !effective_path_hidden(&tab.project, path)
+                        });
+                    if hover {
+                        state.hover.waypoint = Some((path_id, index));
+                    }
                 }
                 Some(HitTarget::Anchor { anchor_id, .. }) => {
                     state.hover.anchor = Some(anchor_id);
@@ -1163,19 +1291,30 @@ fn update_hover(
             }
         }
         Tool::Road => {
-            if let Some((anchor_id, _)) = hit_test_anchor(&tab.project, world) {
+            if let Some((anchor_id, _)) = hit_test_anchor_with_hidden(&tab.project, world, false) {
                 state.hover.anchor = Some(anchor_id);
             }
         }
-        Tool::Point | Tool::Note | Tool::Hand => {}
+        Tool::Point => {
+            if let Some((anchor_id, _)) =
+                hit_test_anchor_with_hidden(&tab.project, world, show_hidden)
+            {
+                state.hover.anchor = Some(anchor_id);
+            }
+        }
+        Tool::Note | Tool::Hand => {}
     }
     match tab.tool {
         Tool::Point => {
-            state.ghost = ghost_at(&tab.project, world, labels);
+            state.ghost = if state.hover.anchor.is_some() {
+                None
+            } else {
+                ghost_at_with_hidden_notes(&tab.project, world, labels, show_hidden, note_heights)
+            };
         }
         Tool::Road => {
-            let hovered_anchor =
-                hit_test_anchor(&tab.project, world).map(|(anchor_id, _)| anchor_id);
+            let hovered_anchor = hit_test_anchor_with_hidden(&tab.project, world, false)
+                .map(|(anchor_id, _)| anchor_id);
             if let Some(draft) = &mut state.draft {
                 let target = hovered_anchor.filter(|anchor_id| anchor_id != &draft.from);
                 draft.to_anchor = target;
@@ -1203,19 +1342,24 @@ fn try_double_click_inline(
     note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> InputOutcome {
     let mut outcome = InputOutcome::default();
+    let show_hidden = state.show_hidden;
     let target = match part_widths {
-        Some(widths) => super::inline_edit::inline_target_at_world_with_widths_and_note_heights(
+        Some(widths) => {
+            super::inline_edit::inline_target_at_world_with_widths_and_note_heights_and_hidden(
+                &tab.project,
+                world,
+                labels,
+                widths,
+                note_heights,
+                show_hidden,
+            )
+        }
+        None => super::inline_edit::inline_target_at_world_with_note_heights_and_hidden(
             &tab.project,
             world,
             labels,
-            widths,
             note_heights,
-        ),
-        None => super::inline_edit::inline_target_at_world_with_note_heights(
-            &tab.project,
-            world,
-            labels,
-            note_heights,
+            show_hidden,
         ),
     };
     let Some(target) = target else {
@@ -1257,7 +1401,20 @@ fn select_press(
     let mut outcome = InputOutcome::default();
     let note_handle = match &tab.selection {
         Selection::Note(selected_note) => {
-            hit_note_resize_handle(&tab.project, selected_note, world, note_heights)
+            let editable = tab
+                .project
+                .notes
+                .iter()
+                .find(|note| &note.id == selected_note)
+                .is_some_and(|note| {
+                    !effective_note_locked(&tab.project, note)
+                        && !effective_note_hidden(&tab.project, note)
+                });
+            if editable {
+                hit_note_resize_handle(&tab.project, selected_note, world, note_heights)
+            } else {
+                None
+            }
         }
         _ => None,
     };
@@ -1290,13 +1447,14 @@ fn select_press(
         }
     }
     let (selected_location, selected_path) = selection_context(&tab.selection);
-    let hit = hit_test_with_labels_and_note_heights(
+    let hit = hit_test_with_labels_note_heights_and_hidden(
         &tab.project,
         world,
         selected_location.as_ref(),
         selected_path.as_ref(),
         labels,
         note_heights,
+        state.show_hidden,
     );
     match hit {
         Some(HitTarget::ResizeHandle { location_id }) => {
@@ -1321,8 +1479,25 @@ fn select_press(
                 outcome.repaint = true;
             }
         }
-        Some(HitTarget::Anchor { anchor_id, .. }) => {
-            tab.click_anchor(anchor_id);
+        Some(HitTarget::Anchor {
+            anchor_id,
+            location_id,
+        }) => {
+            tab.click_anchor(anchor_id.clone());
+            if actions::begin_drag(
+                tab,
+                DragKind::Anchor {
+                    anchor_id,
+                    location_id,
+                },
+            ) {
+                state.capture = Some(PointerCapture::Drag {
+                    origin_world: world,
+                    origin_screen: screen,
+                    started: false,
+                });
+                state.hover = CanvasHover::default();
+            }
             outcome.repaint = true;
         }
         Some(HitTarget::PathLabel { path_id }) | Some(HitTarget::Path { path_id }) => {
@@ -1413,8 +1588,35 @@ fn block_press(
     outcome
 }
 
-fn point_press(tab: &mut AtlasTab, state: &mut CanvasState) -> InputOutcome {
+fn point_press(
+    tab: &mut AtlasTab,
+    state: &mut CanvasState,
+    world: [f32; 2],
+    screen: Pos2,
+) -> InputOutcome {
     let mut outcome = InputOutcome::default();
+    if let Some((anchor_id, location_id)) =
+        hit_test_anchor_with_hidden(&tab.project, world, state.show_hidden)
+    {
+        tab.click_anchor(anchor_id.clone());
+        if actions::begin_drag(
+            tab,
+            DragKind::Anchor {
+                anchor_id,
+                location_id,
+            },
+        ) {
+            state.capture = Some(PointerCapture::Drag {
+                origin_world: world,
+                origin_screen: screen,
+                started: false,
+            });
+            state.hover = CanvasHover::default();
+            state.ghost = None;
+            outcome.repaint = true;
+        }
+        return outcome;
+    }
     let Some(ghost) = state.ghost.clone() else {
         return outcome;
     };
@@ -1434,7 +1636,21 @@ fn point_press(tab: &mut AtlasTab, state: &mut CanvasState) -> InputOutcome {
 
 fn road_press(tab: &mut AtlasTab, state: &mut CanvasState, world: [f32; 2]) -> InputOutcome {
     let mut outcome = InputOutcome::default();
-    let Some((anchor_id, _)) = hit_test_anchor(&tab.project, world) else {
+    // В обычном режиме черновик от скрывшегося якоря сбрасывается: скрытые
+    // объекты не должны участвовать в создании пути.
+    if !state.show_hidden
+        && state.draft.as_ref().is_some_and(|draft| {
+            crate::geometry::find_anchor(&tab.project, &draft.from)
+                .is_none_or(|(location, _)| effective_location_hidden(&tab.project, location))
+        })
+    {
+        state.draft = None;
+        state.hover = CanvasHover::default();
+        outcome.repaint = true;
+        return outcome;
+    }
+    // Путь нельзя начать/закончить на скрытом якоре даже в ghost-режиме.
+    let Some((anchor_id, _)) = hit_test_anchor_with_hidden(&tab.project, world, false) else {
         // Клик мимо якоря отменяет черновик, как в макете.
         if state.draft.take().is_some() {
             state.hover = CanvasHover::default();
@@ -1459,24 +1675,23 @@ fn road_press(tab: &mut AtlasTab, state: &mut CanvasState, world: [f32; 2]) -> I
             state.hover = CanvasHover::default();
             outcome.repaint = true;
         }
-        Some(draft) => match actions::add_path(tab, &draft.from, &anchor_id) {
-            Ok(path_id) => {
-                state.draft = None;
-                state.hover = CanvasHover::default();
-                // Автофокус названия пути после создания (как в макете).
-                let _ = actions::begin_inline_edit(tab, InlineTarget::PathName(path_id));
-                outcome.repaint = true;
-                outcome.toast = Some(Toast::success("Путь создан — подпишите стрелку и время"));
+        Some(draft) => {
+            let template = *state.active_path_template();
+            match actions::add_path_with_template(tab, &draft.from, &anchor_id, &template) {
+                Ok(_) => {
+                    // Инструмент остаётся Road для следующего пути; inline-редактор
+                    // названия не открывается.
+                    state.draft = None;
+                    state.hover = CanvasHover::default();
+                    outcome.repaint = true;
+                    outcome.toast = Some(Toast::success("Путь создан"));
+                }
+                Err(error) => {
+                    outcome.toast = Some(Toast::alert(error.to_string()));
+                    outcome.repaint = true;
+                }
             }
-            Err(error) => {
-                let message = match error {
-                    PathError::Duplicate => "Эти точки уже соединены — выберите другую".to_owned(),
-                    other => other.to_string(),
-                };
-                outcome.toast = Some(Toast::alert(message));
-                outcome.repaint = true;
-            }
-        },
+        }
     }
     outcome
 }
@@ -1586,13 +1801,31 @@ pub fn blocks_in_marquee_with_note_heights(
     marquee: WorldRect,
     note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> Vec<BlockRef> {
+    blocks_in_marquee_with_note_heights_and_hidden(project, marquee, note_heights, false)
+}
+
+/// То же, что [`blocks_in_marquee_with_note_heights`], с учётом режима показа
+/// скрытых: при `include_hidden = false` эффективно скрытые блоки пропускаются.
+#[must_use]
+pub fn blocks_in_marquee_with_note_heights_and_hidden(
+    project: &Project,
+    marquee: WorldRect,
+    note_heights: Option<&HashMap<NoteId, f32>>,
+    include_hidden: bool,
+) -> Vec<BlockRef> {
     let mut blocks = Vec::new();
     for location in &project.locations {
+        if !include_hidden && effective_location_hidden(project, location) {
+            continue;
+        }
         if marquee.overlap_area(&location_card_rect(location), 0.0) > 0.0 {
             blocks.push(BlockRef::Location(location.id.clone()));
         }
     }
     for note in &project.notes {
+        if !include_hidden && effective_note_hidden(project, note) {
+            continue;
+        }
         let height = note_heights
             .and_then(|heights| heights.get(&note.id).copied())
             .unwrap_or_else(|| note_height(note));
@@ -1627,7 +1860,12 @@ fn finish_capture(
         }
         PointerCapture::Marquee { additive, .. } => {
             if let Some(rect) = state.marquee.take() {
-                let blocks = blocks_in_marquee_with_note_heights(&tab.project, rect, note_heights);
+                let blocks = blocks_in_marquee_with_note_heights_and_hidden(
+                    &tab.project,
+                    rect,
+                    note_heights,
+                    state.show_hidden,
+                );
                 tab.select_blocks(blocks, additive);
                 outcome.repaint = true;
             }
@@ -1746,6 +1984,10 @@ fn handle_hotkey(
             Key::Y => outcome.merge(redo_action(tab, state)),
             Key::S => outcome.save_requested = true,
             Key::O => outcome.open_requested = true,
+            Key::C if !key.shift => outcome.copy_requested = true,
+            Key::V if !key.shift => outcome.paste_requested = true,
+            Key::D if !key.shift => outcome.duplicate_requested = true,
+            Key::F if !key.shift => outcome.search_requested = true,
             Key::G if key.shift => outcome.merge(ungroup_selection_action(tab)),
             Key::G => outcome.merge(group_selection_action(tab)),
             Key::CloseBracket if actions::bring_to_front(tab) => outcome.repaint = true,
@@ -1876,6 +2118,21 @@ fn find_location<'a>(project: &'a Project, id: &LocationId) -> Option<&'a crate:
     project.locations.iter().find(|location| &location.id == id)
 }
 
+fn block_effectively_locked(project: &Project, block: &BlockRef) -> bool {
+    match block {
+        BlockRef::Location(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .is_some_and(|location| effective_location_locked(project, location)),
+        BlockRef::Note(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .is_some_and(|note| effective_note_locked(project, note)),
+    }
+}
+
 /// Запрашивает удаление текущего выделения (`Delete`/`Backspace`).
 ///
 /// Локация, группа и множество блоков всегда требуют подтверждения (каскады);
@@ -1888,9 +2145,16 @@ pub fn request_delete_selection(tab: &mut AtlasTab, state: &mut CanvasState) -> 
         Selection::Note(id) => request_delete_note(tab, state, &id),
         Selection::Group(group_id) => request_delete_group(tab, state, &group_id),
         Selection::Multi(blocks) => {
-            let mut blocks: Vec<BlockRef> = blocks.into_iter().collect();
+            let mut blocks: Vec<BlockRef> = blocks
+                .into_iter()
+                .filter(|block| !block_effectively_locked(&tab.project, block))
+                .collect();
             blocks.sort();
-            request_delete_blocks(tab, state, blocks)
+            if blocks.is_empty() {
+                InputOutcome::default()
+            } else {
+                request_delete_blocks(tab, state, blocks)
+            }
         }
         Selection::None => InputOutcome::default(),
     }
@@ -1906,6 +2170,9 @@ pub fn request_delete_location(
     let Some(location) = find_location(&tab.project, location_id) else {
         return outcome;
     };
+    if effective_location_locked(&tab.project, location) {
+        return outcome;
+    }
     let title = if location.title.trim().is_empty() {
         "Без названия"
     } else {
@@ -1978,9 +2245,12 @@ pub fn request_delete_anchor(
     anchor_id: &AnchorId,
 ) -> InputOutcome {
     let mut outcome = InputOutcome::default();
-    let Some((_, anchor)) = crate::geometry::find_anchor(&tab.project, anchor_id) else {
+    let Some((location, anchor)) = crate::geometry::find_anchor(&tab.project, anchor_id) else {
         return outcome;
     };
+    if effective_location_locked(&tab.project, location) {
+        return outcome;
+    }
     let name = if anchor.name.trim().is_empty() {
         "Точка"
     } else {
@@ -2081,6 +2351,15 @@ pub fn request_delete_group(
     else {
         return outcome;
     };
+    if effective_group_locked(&tab.project, group_id)
+        || actions::group_has_locked_deletion_targets(&tab.project, group_id)
+    {
+        outcome.toast = Some(Toast::alert(
+            "В группе есть заблокированные объекты — разблокируйте их",
+        ));
+        outcome.repaint = true;
+        return outcome;
+    }
     let members = Selection::Group(group_id.clone()).blocks(&tab.project);
     if members.is_empty() {
         return outcome;

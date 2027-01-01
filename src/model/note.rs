@@ -27,6 +27,12 @@ pub struct Note {
     pub group_id: Option<GroupId>,
     #[serde(default)]
     pub attachment: Option<NoteAttachment>,
+    /// Заметка скрыта (наследуется от группы).
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub hidden: bool,
+    /// Заметка заблокирована для изменений (наследуется от группы).
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub locked: bool,
 }
 
 /// Тон заметки.

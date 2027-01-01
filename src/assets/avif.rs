@@ -7,14 +7,21 @@ use thiserror::Error;
 
 use crate::assets::DecodedImage;
 
-/// Качество AVIF-кодирования (0–100).
+/// Минимальное допустимое качество AVIF-кодирования.
+pub const AVIF_QUALITY_MIN: f32 = 1.0;
+
+/// Максимальное допустимое качество AVIF-кодирования.
+pub const AVIF_QUALITY_MAX: f32 = 100.0;
+
+/// Качество AVIF-кодирования по умолчанию (допустимый диапазон
+/// [`AVIF_QUALITY_MIN`]..=[`AVIF_QUALITY_MAX`]).
 pub const AVIF_QUALITY: f32 = 75.0;
 
 /// Скорость AVIF-кодирования (`ravif`: меньше — медленнее и лучше).
 pub const AVIF_SPEED: u8 = 6;
 
 /// Ошибки AVIF-кодирования и декодирования.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, PartialEq, Error)]
 pub enum AvifError {
     #[error("некорректные размеры изображения: {width}×{height}")]
     InvalidDimensions { width: u32, height: u32 },
@@ -25,6 +32,10 @@ pub enum AvifError {
         expected: usize,
         actual: usize,
     },
+    #[error(
+        "некорректное качество AVIF {quality}: ожидается конечное число в диапазоне 1.0..=100.0"
+    )]
+    InvalidQuality { quality: f32 },
     #[error("данные AVIF пусты")]
     Empty,
     #[error("ошибка кодирования AVIF: {0}")]
@@ -35,13 +46,28 @@ pub enum AvifError {
     InvalidRgbaBuffer,
 }
 
-/// Кодирует `DecodedImage` в AVIF с качеством [`AVIF_QUALITY`] и скоростью [`AVIF_SPEED`].
-pub fn encode_avif(image: &DecodedImage) -> Result<Vec<u8>, AvifError> {
-    encode_avif_rgba(&image.rgba, image.width, image.height)
+/// Кодирует `DecodedImage` в AVIF с заданным качеством и скоростью [`AVIF_SPEED`].
+///
+/// `quality` должно быть конечным числом в диапазоне [`AVIF_QUALITY_MIN`]..=[`AVIF_QUALITY_MAX`];
+/// иначе возвращается [`AvifError::InvalidQuality`].
+pub fn encode_avif(image: &DecodedImage, quality: f32) -> Result<Vec<u8>, AvifError> {
+    encode_avif_rgba(&image.rgba, image.width, image.height, quality)
 }
 
-/// Кодирует буфер RGBA8 (`width × height × 4` байт) в AVIF.
-pub fn encode_avif_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, AvifError> {
+/// Кодирует буфер RGBA8 (`width × height × 4` байт) в AVIF с заданным качеством.
+///
+/// `quality` должно быть конечным числом в диапазоне [`AVIF_QUALITY_MIN`]..=[`AVIF_QUALITY_MAX`];
+/// не-`finite` или выходящее за диапазон значение не клампится, а возвращает
+/// [`AvifError::InvalidQuality`]. Для значения по умолчанию используйте [`AVIF_QUALITY`].
+pub fn encode_avif_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: f32,
+) -> Result<Vec<u8>, AvifError> {
+    if !quality.is_finite() || !(AVIF_QUALITY_MIN..=AVIF_QUALITY_MAX).contains(&quality) {
+        return Err(AvifError::InvalidQuality { quality });
+    }
     if width == 0 || height == 0 {
         return Err(AvifError::InvalidDimensions { width, height });
     }
@@ -65,7 +91,7 @@ pub fn encode_avif_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>,
         .map(|pixel| ravif::RGBA8::new(pixel[0], pixel[1], pixel[2], pixel[3]))
         .collect();
     let encoded = ravif::Encoder::new()
-        .with_quality(AVIF_QUALITY)
+        .with_quality(quality)
         .with_speed(AVIF_SPEED)
         .encode_rgba(ravif::Img::new(
             pixels.as_slice(),

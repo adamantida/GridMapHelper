@@ -2,10 +2,11 @@
 //! открытой вкладки по пути, ограниченное чтение изображений и типы отложенного
 //! импорта. Вынесено из `app::mod`, чтобы отделить OS/IO от eframe-интеграции.
 
-use std::fs::File;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::geometry::Rect;
 use crate::model::limits::MAX_IMAGE_BYTES;
 use crate::model::{AssetId, TabId};
 
@@ -69,6 +70,159 @@ pub fn projects_dir() -> PathBuf {
         None => PathBuf::from("."),
     };
     base.join("GridMapHelper")
+}
+
+/// Папка данных приложения: `%APPDATA%/GridMapHelper`, при отсутствии `APPDATA` —
+/// `GridMapHelper` в домашней папке пользователя.
+#[must_use]
+pub fn app_data_dir() -> PathBuf {
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let base = appdata
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("GridMapHelper")
+}
+
+/// Путь к файлу настроек приложения: `<app_data_dir>/settings.json`.
+#[must_use]
+pub fn settings_path() -> PathBuf {
+    app_data_dir().join("settings.json")
+}
+
+/// Папка снимков несохранённых вкладок: `<app_data_dir>/recovery`.
+#[must_use]
+pub fn recovery_dir() -> PathBuf {
+    app_data_dir().join("recovery")
+}
+
+/// Атомарно записывает файл, создавая недостающие родительские папки.
+///
+/// Сам писатель — канонический [`crate::persistence::write_file_atomic`]:
+/// временный файл рядом с целевым → `sync_all` → `rename`; при ошибке
+/// существующий файл не изменяется, временный удаляется.
+pub fn write_file_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    crate::persistence::write_file_atomic(path, contents)
+}
+
+/// Рабочие области всех мониторов в физических пикселях (Windows: Win32
+/// `EnumDisplayMonitors` + `GetMonitorInfoW`, `rcWork` без панели задач).
+/// На не-Windows возвращает пустой список (вызывающий использует fallback).
+#[must_use]
+pub fn monitor_work_areas() -> Vec<Rect> {
+    #[cfg(target_os = "windows")]
+    {
+        win_monitors::work_areas_physical()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_monitors {
+    use std::ffi::c_void;
+
+    use crate::geometry::Rect;
+
+    type Bool = i32;
+    type Hmonitor = *mut c_void;
+    type Hdc = *mut c_void;
+    type Lparam = isize;
+
+    #[repr(C)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+    }
+
+    type MonitorEnumProc = unsafe extern "system" fn(Hmonitor, Hdc, *mut WinRect, Lparam) -> Bool;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: Hdc,
+            clip: *const WinRect,
+            callback: MonitorEnumProc,
+            lparam: Lparam,
+        ) -> Bool;
+        fn GetMonitorInfoW(hmonitor: Hmonitor, info: *mut MonitorInfo) -> Bool;
+    }
+
+    unsafe extern "system" fn collect_monitor(
+        hmonitor: Hmonitor,
+        _hdc: Hdc,
+        _clip: *mut WinRect,
+        lparam: Lparam,
+    ) -> Bool {
+        let monitors = unsafe { &mut *(lparam as *mut Vec<Rect>) };
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        let ok = unsafe { GetMonitorInfoW(hmonitor, &mut info) };
+        if ok != 0 {
+            let work = info.rc_work;
+            let width = (work.right - work.left) as f32;
+            let height = (work.bottom - work.top) as f32;
+            if width > 0.0 && height > 0.0 {
+                monitors.push(Rect::new(work.left as f32, work.top as f32, width, height));
+            }
+        }
+        1
+    }
+
+    pub(super) fn work_areas_physical() -> Vec<Rect> {
+        let mut monitors: Vec<Rect> = Vec::new();
+        let lparam = &mut monitors as *mut Vec<Rect> as Lparam;
+        let ok = unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                collect_monitor,
+                lparam,
+            )
+        };
+        if ok == 0 {
+            monitors.clear();
+        }
+        monitors
+    }
 }
 
 /// Читает файл изображения, не превышая `MAX_IMAGE_BYTES`.

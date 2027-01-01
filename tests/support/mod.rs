@@ -3,6 +3,8 @@
 //! Модуль подключается только интеграционными тестами (`tests/path_geometry.rs`,
 //! `tests/routes.rs`); unit-тесты в `src/**/tests.rs` держат свои минимальные хелперы.
 
+#![allow(dead_code)]
+
 use gridmap_helper::model::*;
 
 /// Допуск сравнения координат и расстояний в интеграционных тестах.
@@ -47,6 +49,8 @@ pub fn location(
         anchors,
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -67,6 +71,39 @@ pub fn path(id: &str, from: &str, to: &str, travel_hours: f32) -> Path {
         waypoints: Vec::new(),
         description: String::new(),
         z_index: DEFAULT_PATH_Z,
+        hidden: false,
+        locked: false,
+    }
+}
+
+/// Заметка с заданным положением, заголовком и текстом.
+pub fn note(id: &str, x: f32, y: f32, title: &str, text: &str) -> Note {
+    Note {
+        id: NoteId::from(id),
+        x,
+        y,
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
+        tone: NoteTone::Parchment,
+        title: title.to_owned(),
+        text: text.to_owned(),
+        z_index: DEFAULT_BLOCK_Z,
+        group_id: None,
+        attachment: None,
+        hidden: false,
+        locked: false,
+    }
+}
+
+/// Группа верхнего уровня с заданным именем и цветом.
+pub fn group(id: &str, name: &str, color: GroupColor) -> Group {
+    Group {
+        id: GroupId::from(id),
+        name: name.to_owned(),
+        color,
+        parent_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 

@@ -127,6 +127,9 @@ fn sample_group() -> Group {
         id: GroupId::from("grp-north"),
         name: "Северный путь".to_owned(),
         color: GroupColor::Gold,
+        parent_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -151,6 +154,8 @@ fn sample_location() -> Location {
         ],
         z_index: 7,
         group_id: Some(GroupId::from("grp-north")),
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -179,6 +184,8 @@ fn sample_path() -> Path {
         ],
         description: "Тайный обход соляных лагун".to_owned(),
         z_index: 9,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -199,6 +206,8 @@ fn sample_note() -> Note {
             u: 0.25,
             v: 0.5,
         }),
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -476,6 +485,14 @@ fn location_deserializes_with_defaults_for_new_fields() {
     assert_eq!(location.z_index, DEFAULT_BLOCK_Z);
     assert_eq!(location.z_index, 0);
     assert_eq!(location.group_id, None);
+    assert!(
+        !location.hidden,
+        "legacy Location must default hidden=false"
+    );
+    assert!(
+        !location.locked,
+        "legacy Location must default locked=false"
+    );
 }
 
 #[test]
@@ -502,6 +519,8 @@ fn path_deserializes_with_defaults_for_new_fields() {
     assert!(path.waypoints.is_empty());
     assert_eq!(path.z_index, DEFAULT_PATH_Z);
     assert_eq!(path.z_index, 5);
+    assert!(!path.hidden, "legacy Path must default hidden=false");
+    assert!(!path.locked, "legacy Path must default locked=false");
 }
 
 #[test]
@@ -521,6 +540,42 @@ fn note_deserializes_with_defaults_for_new_fields() {
     assert_eq!(note.z_index, 0);
     assert_eq!(note.group_id, None);
     assert_eq!(note.attachment, None);
+    assert!(!note.hidden, "legacy Note must default hidden=false");
+    assert!(!note.locked, "legacy Note must default locked=false");
+}
+
+#[test]
+fn group_deserializes_with_defaults_for_new_fields() {
+    let json = r#"{
+        "id": "grp-north",
+        "name": "Северный путь",
+        "color": "gold"
+    }"#;
+    let group: Group = serde_json::from_str(json).expect("minimal Group JSON must deserialize");
+    assert_eq!(group.id, GroupId::from("grp-north"));
+    assert_eq!(group.name, "Северный путь");
+    assert_eq!(group.color, GroupColor::Gold);
+    assert_eq!(
+        group.parent_id, None,
+        "legacy Group must default parentId=null"
+    );
+    assert!(!group.hidden, "legacy Group must default hidden=false");
+    assert!(!group.locked, "legacy Group must default locked=false");
+
+    let explicit: Group = serde_json::from_str(
+        r#"{
+            "id": "grp-child",
+            "name": "Дочерняя",
+            "color": "mint",
+            "parentId": "grp-north",
+            "hidden": true,
+            "locked": true
+        }"#,
+    )
+    .expect("explicit new Group fields must deserialize");
+    assert_eq!(explicit.parent_id, Some(GroupId::from("grp-north")));
+    assert!(explicit.hidden);
+    assert!(explicit.locked);
 }
 
 #[test]
@@ -564,6 +619,14 @@ fn location_roundtrip_uses_camel_case_and_nested_anchors() {
     assert!(
         value.get("src").is_none(),
         "domain field must be `image`, not DTO `src`"
+    );
+    assert!(
+        value.get("hidden").is_none(),
+        "hidden=false must be omitted from Location JSON: {value}"
+    );
+    assert!(
+        value.get("locked").is_none(),
+        "locked=false must be omitted from Location JSON: {value}"
     );
 
     let decoded: Location =
@@ -609,6 +672,14 @@ fn path_roundtrip_uses_camel_case_and_waypoints() {
         value.get("z_index").is_none(),
         "Rust field name z_index must not leak"
     );
+    assert!(
+        value.get("hidden").is_none(),
+        "hidden=false must be omitted from Path JSON: {value}"
+    );
+    assert!(
+        value.get("locked").is_none(),
+        "locked=false must be omitted from Path JSON: {value}"
+    );
 
     let decoded: Path = serde_json::from_value(value).expect("serialized Path must deserialize");
     assert_eq!(decoded, path);
@@ -643,6 +714,14 @@ fn note_roundtrip_uses_nested_attachment_and_camel_case() {
     );
     assert!(value.get("attachU").is_none(), "flat attachU is DTO-only");
     assert!(value.get("attachV").is_none(), "flat attachV is DTO-only");
+    assert!(
+        value.get("hidden").is_none(),
+        "hidden=false must be omitted from Note JSON: {value}"
+    );
+    assert!(
+        value.get("locked").is_none(),
+        "locked=false must be omitted from Note JSON: {value}"
+    );
 
     let decoded: Note = serde_json::from_value(value).expect("serialized Note must deserialize");
     assert_eq!(decoded, note);
@@ -675,9 +754,89 @@ fn group_roundtrip_uses_lowercase_color() {
     assert_eq!(value["id"], json!("grp-north"));
     assert_eq!(value["name"], json!("Северный путь"));
     assert_eq!(value["color"], json!("gold"));
+    assert!(
+        value.get("parentId").is_none(),
+        "parentId=None must be omitted from Group JSON: {value}"
+    );
+    assert!(
+        value.get("hidden").is_none(),
+        "hidden=false must be omitted from Group JSON: {value}"
+    );
+    assert!(
+        value.get("locked").is_none(),
+        "locked=false must be omitted from Group JSON: {value}"
+    );
 
     let decoded: Group = serde_json::from_value(value).expect("serialized Group must deserialize");
     assert_eq!(decoded, group);
+}
+
+#[test]
+fn hidden_locked_and_group_parent_serialize_only_when_set_and_roundtrip() {
+    // Group: parentId/hidden/locked появляются только при заданных значениях.
+    let mut group = sample_group();
+    group.parent_id = Some(GroupId::from("grp-root"));
+    group.hidden = true;
+    group.locked = true;
+    let value = serde_json::to_value(&group).expect("Group must serialize");
+    assert_eq!(value["parentId"], json!("grp-root"));
+    assert_eq!(value["hidden"], json!(true));
+    assert_eq!(value["locked"], json!(true));
+    assert!(
+        value.get("parent_id").is_none(),
+        "Rust field name parent_id must not leak"
+    );
+    let decoded: Group = serde_json::from_value(value).expect("Group must deserialize");
+    assert_eq!(decoded, group);
+
+    // Location: true-флаги пишутся и переживают roundtrip.
+    let mut location = sample_location();
+    location.hidden = true;
+    location.locked = true;
+    let value = serde_json::to_value(&location).expect("Location must serialize");
+    assert_eq!(value["hidden"], json!(true));
+    assert_eq!(value["locked"], json!(true));
+    let decoded: Location = serde_json::from_value(value).expect("Location must deserialize");
+    assert_eq!(decoded, location);
+
+    // Path: true-флаги пишутся и переживают roundtrip.
+    let mut path = sample_path();
+    path.hidden = true;
+    path.locked = true;
+    let value = serde_json::to_value(&path).expect("Path must serialize");
+    assert_eq!(value["hidden"], json!(true));
+    assert_eq!(value["locked"], json!(true));
+    let decoded: Path = serde_json::from_value(value).expect("Path must deserialize");
+    assert_eq!(decoded, path);
+
+    // Note: true-флаги пишутся и переживают roundtrip.
+    let mut note = sample_note();
+    note.hidden = true;
+    note.locked = true;
+    let value = serde_json::to_value(&note).expect("Note must serialize");
+    assert_eq!(value["hidden"], json!(true));
+    assert_eq!(value["locked"], json!(true));
+    let decoded: Note = serde_json::from_value(value).expect("Note must deserialize");
+    assert_eq!(decoded, note);
+
+    // Явные false в старом/новом JSON читаются как false и снова опускаются.
+    let location: Location = serde_json::from_value(json!({
+        "id": "loc-explicit",
+        "title": "Явные флаги",
+        "description": "",
+        "image": "asset-x",
+        "x": 0.0,
+        "y": 0.0,
+        "width": 100.0,
+        "aspect": 1.0,
+        "anchors": [],
+        "hidden": false,
+        "locked": false
+    }))
+    .expect("explicit false flags must deserialize");
+    assert!(!location.hidden && !location.locked);
+    let value = serde_json::to_value(&location).expect("Location must serialize");
+    assert!(value.get("hidden").is_none() && value.get("locked").is_none());
 }
 
 #[test]
@@ -951,4 +1110,437 @@ fn waypoint_from_world_handles_degenerate_chord_without_nan() {
     let world = degenerate.to_world(a, a);
     assert!(world[0].is_finite() && world[1].is_finite());
     assert_point_close(world, a, "zero chord must map to A");
+}
+
+// ---------------------------------------------------------------------------
+// QA: скрытие, блокировка, дерево групп и видимый проект
+// ---------------------------------------------------------------------------
+
+fn group_with(id: &str, parent: Option<&str>, hidden: bool, locked: bool) -> Group {
+    Group {
+        id: GroupId::from(id),
+        name: id.to_owned(),
+        color: GroupColor::Gold,
+        parent_id: parent.map(GroupId::from),
+        hidden,
+        locked,
+    }
+}
+
+fn location_with(
+    id: &str,
+    anchor_ids: &[&str],
+    group_id: Option<&str>,
+    hidden: bool,
+    locked: bool,
+) -> Location {
+    Location {
+        id: LocationId::from(id),
+        title: id.to_owned(),
+        description: String::new(),
+        image: AssetId::from(format!("asset-{id}")),
+        x: 0.0,
+        y: 0.0,
+        width: 100.0,
+        aspect: 1.0,
+        anchors: anchor_ids
+            .iter()
+            .map(|anchor_id| Anchor {
+                id: AnchorId::from(*anchor_id),
+                name: (*anchor_id).to_owned(),
+                u: 0.5,
+                v: 0.5,
+            })
+            .collect(),
+        z_index: DEFAULT_BLOCK_Z,
+        group_id: group_id.map(GroupId::from),
+        hidden,
+        locked,
+    }
+}
+
+fn note_with(id: &str, group_id: Option<&str>, hidden: bool, locked: bool) -> Note {
+    Note {
+        id: NoteId::from(id),
+        x: 0.0,
+        y: 0.0,
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
+        tone: NoteTone::Parchment,
+        title: id.to_owned(),
+        text: String::new(),
+        z_index: DEFAULT_BLOCK_Z,
+        group_id: group_id.map(GroupId::from),
+        attachment: None,
+        hidden,
+        locked,
+    }
+}
+
+fn path_with(id: &str, from: &str, to: &str, hidden: bool, locked: bool) -> Path {
+    Path {
+        id: PathId::from(id),
+        from: AnchorId::from(from),
+        to: AnchorId::from(to),
+        name: id.to_owned(),
+        duration: String::new(),
+        travel_hours: DEFAULT_TRAVEL_HOURS,
+        kind: PathKind::Road,
+        shape: PathShape::Curved,
+        routing: PathRouting::Over,
+        bidirectional: false,
+        bend: 0.0,
+        waypoints: Vec::new(),
+        description: String::new(),
+        z_index: DEFAULT_PATH_Z,
+        hidden,
+        locked,
+    }
+}
+
+#[test]
+fn group_tree_helpers_walk_ancestors_roots_and_descendants() {
+    let project = Project {
+        title: "Дерево".to_owned(),
+        locations: Vec::new(),
+        paths: Vec::new(),
+        notes: Vec::new(),
+        groups: vec![
+            group_with("grp-root", None, false, false),
+            group_with("grp-child", Some("grp-root"), false, false),
+            group_with("grp-grand", Some("grp-child"), false, false),
+            group_with("grp-sibling", Some("grp-root"), false, false),
+            group_with("grp-other", None, false, false),
+        ],
+    };
+    let ancestors = |id: &str| -> Vec<String> {
+        group_ancestor_ids(&project, &GroupId::from(id))
+            .into_iter()
+            .map(|group_id| group_id.to_string())
+            .collect()
+    };
+    let descendants = |id: &str| -> Vec<String> {
+        group_descendant_ids(&project, &GroupId::from(id))
+            .into_iter()
+            .map(|group_id| group_id.to_string())
+            .collect()
+    };
+
+    assert_eq!(ancestors("grp-root"), vec!["grp-root"]);
+    assert_eq!(ancestors("grp-child"), vec!["grp-child", "grp-root"]);
+    assert_eq!(
+        ancestors("grp-grand"),
+        vec!["grp-grand", "grp-child", "grp-root"]
+    );
+    assert_eq!(ancestors("grp-sibling"), vec!["grp-sibling", "grp-root"]);
+    assert_eq!(ancestors("grp-other"), vec!["grp-other"]);
+    assert!(ancestors("grp-missing").is_empty());
+
+    assert_eq!(
+        group_root_id(&project, &GroupId::from("grp-root")),
+        Some(GroupId::from("grp-root"))
+    );
+    assert_eq!(
+        group_root_id(&project, &GroupId::from("grp-grand")),
+        Some(GroupId::from("grp-root"))
+    );
+    assert_eq!(
+        group_root_id(&project, &GroupId::from("grp-sibling")),
+        Some(GroupId::from("grp-root"))
+    );
+    assert_eq!(
+        group_root_id(&project, &GroupId::from("grp-other")),
+        Some(GroupId::from("grp-other"))
+    );
+    assert_eq!(group_root_id(&project, &GroupId::from("grp-missing")), None);
+
+    assert_eq!(
+        descendants("grp-root"),
+        vec!["grp-root", "grp-child", "grp-sibling", "grp-grand"],
+        "BFS order: subtree root, then children in project order"
+    );
+    assert_eq!(descendants("grp-child"), vec!["grp-child", "grp-grand"]);
+    assert_eq!(descendants("grp-grand"), vec!["grp-grand"]);
+    assert_eq!(descendants("grp-sibling"), vec!["grp-sibling"]);
+    assert!(descendants("grp-missing").is_empty());
+}
+
+#[test]
+fn group_tree_helpers_are_cycle_safe() {
+    let mut project = Project {
+        title: "Цикл".to_owned(),
+        locations: Vec::new(),
+        paths: Vec::new(),
+        notes: Vec::new(),
+        groups: vec![
+            group_with("grp-a", Some("grp-b"), false, false),
+            group_with("grp-b", Some("grp-a"), false, false),
+        ],
+    };
+    let a = GroupId::from("grp-a");
+    let b = GroupId::from("grp-b");
+    assert_eq!(
+        group_ancestor_ids(&project, &a)
+            .iter()
+            .map(GroupId::as_str)
+            .collect::<Vec<_>>(),
+        ["grp-a", "grp-b"]
+    );
+    assert_eq!(group_root_id(&project, &a), Some(b.clone()));
+    assert_eq!(
+        group_descendant_ids(&project, &a)
+            .iter()
+            .map(GroupId::as_str)
+            .collect::<Vec<_>>(),
+        ["grp-a", "grp-b"]
+    );
+    assert!(!effective_group_hidden(&project, &a));
+    assert!(!effective_group_locked(&project, &b));
+
+    project.groups[0].hidden = true;
+    project.groups[1].locked = true;
+    assert!(effective_group_hidden(&project, &b));
+    assert!(effective_group_locked(&project, &a));
+}
+
+#[test]
+fn effective_hidden_and_locked_inherit_through_nested_groups() {
+    let project = Project {
+        title: "Наследование".to_owned(),
+        locations: vec![
+            location_with(
+                "loc-in-grand",
+                &["pin-in-grand"],
+                Some("grp-grand"),
+                false,
+                false,
+            ),
+            location_with(
+                "loc-in-other",
+                &["pin-in-other"],
+                Some("grp-other"),
+                false,
+                false,
+            ),
+            location_with("loc-un-grouped", &["pin-un-grouped"], None, false, false),
+            location_with("loc-own-flags", &[], None, true, true),
+        ],
+        paths: Vec::new(),
+        notes: vec![
+            note_with("note-in-child", Some("grp-child"), false, false),
+            note_with("note-in-other", Some("grp-other"), false, false),
+            note_with("note-own-flags", None, true, true),
+        ],
+        groups: vec![
+            group_with("grp-root", None, true, false),
+            group_with("grp-child", Some("grp-root"), false, true),
+            group_with("grp-grand", Some("grp-child"), false, false),
+            group_with("grp-other", None, false, false),
+        ],
+    };
+    assert!(effective_group_hidden(&project, &GroupId::from("grp-root")));
+    assert!(effective_group_hidden(
+        &project,
+        &GroupId::from("grp-child")
+    ));
+    assert!(effective_group_hidden(
+        &project,
+        &GroupId::from("grp-grand")
+    ));
+    assert!(!effective_group_hidden(
+        &project,
+        &GroupId::from("grp-other")
+    ));
+    assert!(!effective_group_locked(
+        &project,
+        &GroupId::from("grp-root")
+    ));
+    assert!(effective_group_locked(
+        &project,
+        &GroupId::from("grp-child")
+    ));
+    assert!(effective_group_locked(
+        &project,
+        &GroupId::from("grp-grand")
+    ));
+    assert!(!effective_group_locked(
+        &project,
+        &GroupId::from("grp-other")
+    ));
+
+    let location = |id: &str| {
+        project
+            .locations
+            .iter()
+            .find(|location| location.id.as_str() == id)
+            .expect("location must exist")
+    };
+    assert!(effective_location_hidden(
+        &project,
+        location("loc-in-grand")
+    ));
+    assert!(effective_location_locked(
+        &project,
+        location("loc-in-grand")
+    ));
+    assert!(!effective_location_hidden(
+        &project,
+        location("loc-in-other")
+    ));
+    assert!(!effective_location_locked(
+        &project,
+        location("loc-in-other")
+    ));
+    assert!(!effective_location_hidden(
+        &project,
+        location("loc-un-grouped")
+    ));
+    assert!(!effective_location_locked(
+        &project,
+        location("loc-un-grouped")
+    ));
+    assert!(effective_location_hidden(
+        &project,
+        location("loc-own-flags")
+    ));
+    assert!(effective_location_locked(
+        &project,
+        location("loc-own-flags")
+    ));
+
+    let note = |id: &str| {
+        project
+            .notes
+            .iter()
+            .find(|note| note.id.as_str() == id)
+            .expect("note must exist")
+    };
+    assert!(effective_note_hidden(&project, note("note-in-child")));
+    assert!(effective_note_locked(&project, note("note-in-child")));
+    assert!(!effective_note_hidden(&project, note("note-in-other")));
+    assert!(!effective_note_locked(&project, note("note-in-other")));
+    assert!(effective_note_hidden(&project, note("note-own-flags")));
+    assert!(effective_note_locked(&project, note("note-own-flags")));
+}
+
+#[test]
+fn effective_path_hidden_checks_own_flag_endpoint_locations_and_missing_anchors() {
+    let project = Project {
+        title: "Пути".to_owned(),
+        locations: vec![
+            location_with("loc-a", &["pin-a"], None, false, false),
+            location_with("loc-b", &["pin-b"], None, false, false),
+            location_with("loc-hidden", &["pin-hidden"], None, true, false),
+            location_with(
+                "loc-group-hidden",
+                &["pin-group-hidden"],
+                Some("grp-hidden"),
+                false,
+                false,
+            ),
+        ],
+        paths: vec![
+            path_with("way-visible", "pin-a", "pin-b", false, false),
+            path_with("way-own-hidden", "pin-a", "pin-b", true, false),
+            path_with("way-own-locked", "pin-a", "pin-b", false, true),
+            path_with("way-to-hidden", "pin-a", "pin-hidden", false, false),
+            path_with("way-from-hidden", "pin-hidden", "pin-a", false, false),
+            path_with("way-missing-from", "pin-missing", "pin-a", false, false),
+            path_with("way-missing-to", "pin-a", "pin-missing", false, false),
+            path_with(
+                "way-group-hidden",
+                "pin-a",
+                "pin-group-hidden",
+                false,
+                false,
+            ),
+        ],
+        notes: Vec::new(),
+        groups: vec![group_with("grp-hidden", None, true, false)],
+    };
+    let path = |id: &str| {
+        project
+            .paths
+            .iter()
+            .find(|path| path.id.as_str() == id)
+            .expect("path must exist")
+    };
+
+    assert!(!effective_path_hidden(&project, path("way-visible")));
+    assert!(!effective_path_locked(&project, path("way-visible")));
+    assert!(effective_path_hidden(&project, path("way-own-hidden")));
+    assert!(!effective_path_hidden(&project, path("way-own-locked")));
+    assert!(effective_path_locked(&project, path("way-own-locked")));
+    assert!(effective_path_hidden(&project, path("way-to-hidden")));
+    assert!(effective_path_hidden(&project, path("way-from-hidden")));
+    assert!(effective_path_hidden(&project, path("way-missing-from")));
+    assert!(effective_path_hidden(&project, path("way-missing-to")));
+    assert!(effective_path_hidden(&project, path("way-group-hidden")));
+}
+
+#[test]
+fn visible_project_filters_hidden_objects_and_keeps_groups() {
+    let project = Project {
+        title: "Видимый".to_owned(),
+        locations: vec![
+            location_with("loc-visible", &["pin-a"], None, false, false),
+            location_with("loc-hidden", &["pin-hidden"], None, true, false),
+            location_with(
+                "loc-ghost",
+                &["pin-ghost"],
+                Some("grp-hidden"),
+                false,
+                false,
+            ),
+        ],
+        paths: vec![
+            path_with("way-visible", "pin-a", "pin-a", false, false),
+            path_with("way-to-hidden", "pin-a", "pin-hidden", false, false),
+            path_with("way-own-hidden", "pin-a", "pin-a", true, false),
+            path_with("way-ghost", "pin-a", "pin-ghost", false, false),
+        ],
+        notes: vec![
+            note_with("note-visible", None, false, false),
+            note_with("note-hidden", None, true, false),
+            note_with("note-ghost", Some("grp-hidden"), false, false),
+        ],
+        groups: vec![
+            group_with("grp-visible", None, false, false),
+            group_with("grp-hidden", Some("grp-visible"), true, false),
+        ],
+    };
+
+    let visible = visible_project(&project);
+    assert_eq!(visible.title, "Видимый");
+    assert_eq!(
+        visible
+            .locations
+            .iter()
+            .map(|location| location.id.as_str())
+            .collect::<Vec<_>>(),
+        ["loc-visible"]
+    );
+    assert_eq!(
+        visible
+            .paths
+            .iter()
+            .map(|path| path.id.as_str())
+            .collect::<Vec<_>>(),
+        ["way-visible"]
+    );
+    assert_eq!(
+        visible
+            .notes
+            .iter()
+            .map(|note| note.id.as_str())
+            .collect::<Vec<_>>(),
+        ["note-visible"]
+    );
+    assert_eq!(
+        visible.groups, project.groups,
+        "groups are preserved as-is in visible_project"
+    );
+    assert_eq!(project.locations.len(), 3, "source project is not mutated");
+    assert_eq!(project.paths.len(), 4, "source project is not mutated");
+    assert_eq!(project.notes.len(), 3, "source project is not mutated");
 }

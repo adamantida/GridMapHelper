@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Margin, Rect, Response,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Label, Margin, Pos2, Rect, Response,
     RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
@@ -34,12 +34,20 @@ use crate::app::{
     set_path_bidirectional, set_path_description, set_path_kind, set_path_name, set_path_routing,
     set_path_shape, set_path_time, swap_path_direction, ungroup,
 };
+use crate::app::{
+    path_hidden_endpoint, set_group_hidden_effective, set_group_locked_effective, set_group_parent,
+    set_location_hidden_effective, set_location_locked_effective, set_note_hidden_effective,
+    set_note_locked_effective, set_path_hidden_effective, set_path_locked_effective,
+};
 use crate::assets::DecodedImage;
 use crate::geometry::{MAX_BEND, MIN_BEND, anchor_world_pos_by_id};
 use crate::model::{
     Anchor, AnchorId, AssetId, GroupColor, GroupId, Location, LocationId, MAX_GROUP_NAME_CHARS,
     MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS, NoteId, NoteTone, Path, PathId, PathKind,
-    PathRouting, PathShape, Project, TimeUnit, parse_duration_to_unit,
+    PathRouting, PathShape, Project, TimeUnit, effective_group_hidden, effective_group_locked,
+    effective_location_hidden, effective_location_locked, effective_note_hidden,
+    effective_note_locked, effective_path_hidden, effective_path_locked, group_ancestor_ids,
+    group_descendant_ids, parse_duration_to_unit,
 };
 use crate::theme::{
     BODY_SIZE_MAX, BODY_SIZE_MIN, BUTTON_HEIGHT, CONTROL_RADIUS, DENSE_ROW_HEIGHT, FIELD_HEIGHT,
@@ -764,6 +772,20 @@ fn render_location(
     let Some(location) = tab.project.locations.iter().find(|l| &l.id == id).cloned() else {
         return;
     };
+    let hidden = effective_location_hidden(&tab.project, &location);
+    let locked = effective_location_locked(&tab.project, &location);
+    let inherited_hidden = if !location.hidden {
+        inherited_hidden_group(&tab.project, location.group_id.as_ref())
+            .map(|name| format!("Скрыто группой «{}».", name))
+    } else {
+        None
+    };
+    let inherited_locked = if !location.locked {
+        inherited_locked_group(&tab.project, location.group_id.as_ref())
+            .map(|name| format!("Замок унаследован от группы «{}».", name))
+    } else {
+        None
+    };
     let path_count = tab
         .project
         .paths
@@ -786,6 +808,24 @@ fn render_location(
         "Локация",
         &display_title(&location.title),
         &sub,
+        locked,
+        hidden,
+    );
+    flags_section(
+        ui,
+        tab,
+        state,
+        density,
+        FlagTarget::Location(id),
+        FlagInfo {
+            own_hidden: location.hidden,
+            own_locked: location.locked,
+            effective_hidden: hidden,
+            effective_locked: locked,
+            inherited_hidden: inherited_hidden.as_deref(),
+            inherited_locked: inherited_locked.as_deref(),
+            hidden_endpoint: None,
+        },
     );
 
     if section_header(
@@ -809,6 +849,7 @@ fn render_location(
                 FieldKind::Single {
                     hint: "Например, Старый перевал",
                 },
+                locked,
             );
             field_error(ui, state, &key);
             ui.add_space(8.0);
@@ -825,6 +866,7 @@ fn render_location(
                     hint: "Что здесь происходит? Кто живёт и чем полезно героям?",
                     rows: 3,
                 },
+                locked,
             );
             field_error(ui, state, &key);
             ui.add_space(6.0);
@@ -861,6 +903,7 @@ fn render_location(
                         x_key.clone(),
                         format_number(location.x),
                         FieldKind::Single { hint: "0" },
+                        locked,
                     );
                     field_error(ui, state, &x_key);
                 });
@@ -875,6 +918,7 @@ fn render_location(
                         y_key.clone(),
                         format_number(location.y),
                         FieldKind::Single { hint: "0" },
+                        locked,
                     );
                     field_error(ui, state, &y_key);
                 });
@@ -894,6 +938,7 @@ fn render_location(
                         width_key.clone(),
                         format_number(location.width),
                         FieldKind::Single { hint: "372" },
+                        locked,
                     );
                     field_error(ui, state, &width_key);
                 });
@@ -984,7 +1029,7 @@ fn render_location(
                 density,
                 "Добавить точку",
                 InspButton::Secondary,
-                true,
+                !locked,
             )
             .clicked()
             {
@@ -997,12 +1042,12 @@ fn render_location(
 
     if section_header(ui, state, density, "block.layer", "Слой", None) {
         ui.push_id("block.layer", |ui| {
-            layer_controls(ui, tab);
+            layer_controls(ui, tab, !locked);
         });
     }
 
     actions_separator(ui, density);
-    if full_button(ui, density, "Удалить локацию", InspButton::Danger, true).clicked()
+    if full_button(ui, density, "Удалить локацию", InspButton::Danger, !locked).clicked()
     {
         response.delete_request = Some(InspectorDeleteRequest::Location(id.clone()));
     }
@@ -1030,6 +1075,8 @@ fn render_anchor(
     let Some((location, anchor)) = found else {
         return;
     };
+    let hidden = effective_location_hidden(&tab.project, &location);
+    let locked = effective_location_locked(&tab.project, &location);
     let world = anchor_world_pos_by_id(&tab.project, id).unwrap_or([0.0, 0.0]);
     entity_header(
         ui,
@@ -1037,7 +1084,32 @@ fn render_anchor(
         "Точка привязки",
         &display_title(&anchor.name),
         &format!("На локации «{}»", display_title(&location.title)),
+        locked,
+        hidden,
     );
+    if locked || hidden {
+        ui.add_space(6.0);
+        let text = if locked {
+            format!(
+                "Точка наследует замок локации «{}»: поля только для чтения, удаление и добавление точек недоступны.",
+                display_title(&location.title)
+            )
+        } else {
+            format!(
+                "Точка скрыта вместе с локацией «{}». Покажите локацию, чтобы вернуть её на полотно.",
+                display_title(&location.title)
+            )
+        };
+        info_card(
+            ui,
+            if locked {
+                "Точка заблокирована"
+            } else {
+                "Точка скрыта"
+            },
+            &text,
+        );
+    }
 
     if section_header(ui, state, density, "anchor.main", "Название точки", None) {
         ui.push_id("anchor.main", |ui| {
@@ -1053,6 +1125,7 @@ fn render_anchor(
                 FieldKind::Single {
                     hint: "Например, Северные ворота",
                 },
+                locked,
             );
             field_error(ui, state, &key);
         });
@@ -1171,7 +1244,7 @@ fn render_anchor(
                 density,
                 "Провести путь отсюда",
                 InspButton::Secondary,
-                true,
+                !locked,
             )
             .clicked()
             {
@@ -1181,7 +1254,8 @@ fn render_anchor(
     }
 
     actions_separator(ui, density);
-    if full_button(ui, density, "Удалить точку", InspButton::Danger, true).clicked() {
+    if full_button(ui, density, "Удалить точку", InspButton::Danger, !locked).clicked()
+    {
         response.delete_request = Some(InspectorDeleteRequest::Anchor(id.clone()));
     }
 }
@@ -1213,13 +1287,40 @@ fn render_path(
         render_overview(ui, tab, state, density);
         return;
     };
+    let hidden = effective_path_hidden(&tab.project, &path);
+    let locked = effective_path_locked(&tab.project, &path);
+    let hidden_endpoint = path_hidden_endpoint(&tab.project, &path);
     let sub = format!(
         "{} · {} — {}",
         kind_label(path.kind),
         display_title(&from_loc.title),
         display_title(&to_loc.title)
     );
-    entity_header(ui, density, "Путь", &display_title(&path.name), &sub);
+    entity_header(
+        ui,
+        density,
+        "Путь",
+        &display_title(&path.name),
+        &sub,
+        locked,
+        hidden,
+    );
+    flags_section(
+        ui,
+        tab,
+        state,
+        density,
+        FlagTarget::Path(id),
+        FlagInfo {
+            own_hidden: path.hidden,
+            own_locked: path.locked,
+            effective_hidden: hidden,
+            effective_locked: locked,
+            inherited_hidden: None,
+            inherited_locked: None,
+            hidden_endpoint: hidden_endpoint.as_ref(),
+        },
+    );
 
     if section_header(ui, state, density, "path.label", "Подпись на стрелке", None)
     {
@@ -1236,13 +1337,14 @@ fn render_path(
                 FieldKind::Single {
                     hint: "Например, Соляной тракт",
                 },
+                locked,
             );
             field_error(ui, state, &name_key);
             ui.add_space(8.0);
             field_label(ui, "Время в пути");
             ui.add_space(4.0);
             let time_key = FieldKey::PathTime(id.clone());
-            path_time_editor(ui, tab, state, id, &path);
+            path_time_editor(ui, tab, state, id, &path, locked);
             field_error(ui, state, &time_key);
             ui.add_space(8.0);
             field_label(ui, "Описание пути");
@@ -1258,6 +1360,7 @@ fn render_path(
                     hint: "Сколько идти, где опасность, что нужно знать героям…",
                     rows: 3,
                 },
+                locked,
             );
             field_error(ui, state, &description_key);
             ui.add_space(6.0);
@@ -1292,7 +1395,7 @@ fn render_path(
                 PathKind::Trail => 1,
                 PathKind::Secret => 2,
             };
-            if let Some(index) = segmented(ui, &items, selected) {
+            if let Some(index) = segmented(ui, &items, selected, !locked) {
                 let kind = match index {
                     0 => PathKind::Road,
                     1 => PathKind::Trail,
@@ -1310,11 +1413,11 @@ fn render_path(
                 .filter(|(draft_id, _)| draft_id == id)
                 .map(|(_, value)| *value)
                 .unwrap_or(path.bend);
-            let (new_value, released, changed) = bend_slider(ui, displayed, bend_active);
-            if bend_active && changed {
+            let (new_value, released, changed) = bend_slider(ui, displayed, bend_active && !locked);
+            if bend_active && !locked && changed {
                 state.bend_draft = Some((id.clone(), new_value));
             }
-            if bend_active && released {
+            if bend_active && !locked && released {
                 state.bend_draft = None;
                 set_path_bend(tab, id, new_value);
             }
@@ -1350,7 +1453,7 @@ fn render_path(
                 },
             ];
             let selected = usize::from(path.bidirectional);
-            if let Some(index) = segmented(ui, &items, selected) {
+            if let Some(index) = segmented(ui, &items, selected, !locked) {
                 set_path_bidirectional(tab, id, index == 1);
             }
             ui.add_space(6.0);
@@ -1385,7 +1488,7 @@ fn render_path(
                 PathShape::Flex => 1,
                 PathShape::Angular => 2,
             };
-            if let Some(index) = segmented(ui, &items, selected) {
+            if let Some(index) = segmented(ui, &items, selected, !locked) {
                 let shape = match index {
                     0 => PathShape::Curved,
                     1 => PathShape::Flex,
@@ -1419,7 +1522,7 @@ fn render_path(
                 PathRouting::Over => 0,
                 PathRouting::Around => 1,
             };
-            if let Some(index) = segmented(ui, &items, selected) {
+            if let Some(index) = segmented(ui, &items, selected, !locked) {
                 let routing = if index == 0 {
                     PathRouting::Over
                 } else {
@@ -1453,8 +1556,8 @@ fn render_path(
                 let width = ui.available_width();
                 let gap = 6.0;
                 let half = ((width - gap) / 2.0).max(70.0);
-                let can_add = path.waypoints.len() < MAX_WAYPOINTS;
-                let can_remove = !path.waypoints.is_empty();
+                let can_add = !locked && path.waypoints.len() < MAX_WAYPOINTS;
+                let can_remove = !locked && !path.waypoints.is_empty();
                 let mut action = None;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -1490,7 +1593,7 @@ fn render_path(
                     width,
                     BUTTON_HEIGHT,
                     InspButton::Ghost,
-                    true,
+                    !locked,
                 )
                 .clicked()
                 {
@@ -1533,7 +1636,7 @@ fn render_path(
 
     if section_header(ui, state, density, "path.layer", "Слой", None) {
         ui.push_id("path.layer", |ui| {
-            layer_controls(ui, tab);
+            layer_controls(ui, tab, !locked);
         });
     }
 
@@ -1588,7 +1691,7 @@ fn render_path(
                 density,
                 "Развернуть направление",
                 InspButton::Secondary,
-                true,
+                !locked,
             )
             .clicked()
             {
@@ -1598,7 +1701,7 @@ fn render_path(
     }
 
     actions_separator(ui, density);
-    if full_button(ui, density, "Удалить путь", InspButton::Danger, true).clicked() {
+    if full_button(ui, density, "Удалить путь", InspButton::Danger, !locked).clicked() {
         response.delete_request = Some(InspectorDeleteRequest::Path(id.clone()));
     }
 }
@@ -1618,9 +1721,47 @@ fn render_note(
     let Some(note) = tab.project.notes.iter().find(|n| &n.id == id).cloned() else {
         return;
     };
+    let hidden = effective_note_hidden(&tab.project, &note);
+    let locked = effective_note_locked(&tab.project, &note);
+    let inherited_hidden = if !note.hidden {
+        inherited_hidden_group(&tab.project, note.group_id.as_ref())
+            .map(|name| format!("Скрыто группой «{}».", name))
+    } else {
+        None
+    };
+    let inherited_locked = if !note.locked {
+        inherited_locked_group(&tab.project, note.group_id.as_ref())
+            .map(|name| format!("Замок унаследован от группы «{}».", name))
+    } else {
+        None
+    };
     let meta = note_meta(note.tone);
     let sub = format!("{} · перетаскивается за метку слева", meta.label);
-    entity_header(ui, density, "Заметка", &display_title(&note.title), &sub);
+    entity_header(
+        ui,
+        density,
+        "Заметка",
+        &display_title(&note.title),
+        &sub,
+        locked,
+        hidden,
+    );
+    flags_section(
+        ui,
+        tab,
+        state,
+        density,
+        FlagTarget::Note(id),
+        FlagInfo {
+            own_hidden: note.hidden,
+            own_locked: note.locked,
+            effective_hidden: hidden,
+            effective_locked: locked,
+            inherited_hidden: inherited_hidden.as_deref(),
+            inherited_locked: inherited_locked.as_deref(),
+            hidden_endpoint: None,
+        },
+    );
 
     if section_header(ui, state, density, "note.text", "Текст заметки", None) {
         ui.push_id("note.text", |ui| {
@@ -1636,6 +1777,7 @@ fn render_note(
                 FieldKind::Single {
                     hint: "Например, Слух из таверны",
                 },
+                locked,
             );
             field_error(ui, state, &title_key);
             ui.add_space(8.0);
@@ -1652,6 +1794,7 @@ fn render_note(
                     hint: "Добавьте слух, подсказку, тайну или заметку о сцене…",
                     rows: 5,
                 },
+                locked,
             );
             field_error(ui, state, &text_key);
             ui.add_space(6.0);
@@ -1664,7 +1807,7 @@ fn render_note(
 
     if section_header(ui, state, density, "note.tone", "Тон заметки", None) {
         ui.push_id("note.tone", |ui| {
-            if let Some(tone) = tone_buttons(ui, note.tone) {
+            if let Some(tone) = tone_buttons(ui, note.tone, !locked) {
                 set_note_tone(tab, id, tone);
             }
         });
@@ -1695,35 +1838,40 @@ fn render_note(
             ui.add_space(4.0);
             let width = ui.available_width();
             let mut choice: Option<Option<LocationId>> = None;
-            flat_combo_scope(ui, FIELD_HEIGHT, |ui| {
-                egui::ComboBox::from_id_salt("gridmap_inspector_note_attachment")
-                    .selected_text(selected_text)
-                    .width(width)
-                    .show_ui(ui, |ui| {
-                        let free_selected = current_location.is_none();
-                        if ui
-                            .selectable_label(free_selected, "Свободная")
-                            .clicked()
-                            && !free_selected
-                        {
-                            choice = Some(None);
-                        }
-                        for (location_id, title) in &locations {
-                            let is_current = current_location.as_ref() == Some(location_id);
-                            if ui.selectable_label(is_current, title).clicked() && !is_current {
-                                choice = Some(Some(location_id.clone()));
+            if locked {
+                readonly_value(ui, &selected_text);
+            } else {
+                flat_combo_scope(ui, FIELD_HEIGHT, |ui| {
+                    egui::ComboBox::from_id_salt("gridmap_inspector_note_attachment")
+                        .selected_text(selected_text)
+                        .width(width)
+                        .show_ui(ui, |ui| {
+                            let free_selected = current_location.is_none();
+                            if ui
+                                .selectable_label(free_selected, "Свободная")
+                                .clicked()
+                                && !free_selected
+                            {
+                                choice = Some(None);
                             }
-                        }
-                    });
-            });
-            match choice {
-                Some(None) => {
-                    detach_note(tab, id);
+                            for (location_id, title) in &locations {
+                                let is_current =
+                                    current_location.as_ref() == Some(location_id);
+                                if ui.selectable_label(is_current, title).clicked() && !is_current {
+                                    choice = Some(Some(location_id.clone()));
+                                }
+                            }
+                        });
+                });
+                match choice {
+                    Some(None) => {
+                        detach_note(tab, id);
+                    }
+                    Some(Some(location_id)) => {
+                        attach_note(tab, id, &location_id);
+                    }
+                    None => {}
                 }
-                Some(Some(location_id)) => {
-                    attach_note(tab, id, &location_id);
-                }
-                None => {}
             }
             ui.add_space(8.0);
             if let Some(attachment) = &note.attachment {
@@ -1745,7 +1893,7 @@ fn render_note(
                     density,
                     "Открепить",
                     InspButton::Secondary,
-                    true,
+                    !locked,
                 )
                 .clicked()
                 {
@@ -1769,12 +1917,12 @@ fn render_note(
 
     if section_header(ui, state, density, "block.layer", "Слой", None) {
         ui.push_id("block.layer", |ui| {
-            layer_controls(ui, tab);
+            layer_controls(ui, tab, !locked);
         });
     }
 
     actions_separator(ui, density);
-    if full_button(ui, density, "Удалить заметку", InspButton::Danger, true).clicked()
+    if full_button(ui, density, "Удалить заметку", InspButton::Danger, !locked).clicked()
     {
         response.delete_request = Some(InspectorDeleteRequest::Note(id.clone()));
     }
@@ -1794,10 +1942,47 @@ fn render_group(
     let Some(group) = tab.project.groups.iter().find(|g| &g.id == id).cloned() else {
         return;
     };
+    let hidden = effective_group_hidden(&tab.project, id);
+    let locked = effective_group_locked(&tab.project, id);
+    let inherited_hidden = if !group.hidden {
+        group_hidden_ancestor(&tab.project, id).map(|name| format!("Скрыто группой «{}».", name))
+    } else {
+        None
+    };
+    let inherited_locked = if !group.locked {
+        group_locked_ancestor(&tab.project, id)
+            .map(|name| format!("Замок унаследован от группы «{}».", name))
+    } else {
+        None
+    };
     let selection = Selection::Group(group.id.clone());
     let blocks = selection.blocks(&tab.project);
     let sub = count_label(blocks.len(), "участник", "участника", "участников");
-    entity_header(ui, density, "Группа", &display_title(&group.name), &sub);
+    entity_header(
+        ui,
+        density,
+        "Группа",
+        &display_title(&group.name),
+        &sub,
+        locked,
+        hidden,
+    );
+    flags_section(
+        ui,
+        tab,
+        state,
+        density,
+        FlagTarget::Group(id),
+        FlagInfo {
+            own_hidden: group.hidden,
+            own_locked: group.locked,
+            effective_hidden: hidden,
+            effective_locked: locked,
+            inherited_hidden: inherited_hidden.as_deref(),
+            inherited_locked: inherited_locked.as_deref(),
+            hidden_endpoint: None,
+        },
+    );
 
     if section_header(ui, state, density, "group.main", "Название и цвет", None) {
         ui.push_id("group.main", |ui| {
@@ -1813,13 +1998,155 @@ fn render_group(
                 FieldKind::Single {
                     hint: "Например, Северный путь",
                 },
+                locked,
             );
             field_error(ui, state, &key);
             ui.add_space(12.0);
             field_label(ui, "Цвет группы");
             ui.add_space(6.0);
-            if let Some(color) = color_swatches(ui, group.color) {
+            if let Some(color) = color_swatches(ui, group.color, !locked) {
                 set_group_color(tab, id, color);
+            }
+        });
+    }
+
+    if section_header(
+        ui,
+        state,
+        density,
+        "group.hierarchy",
+        "Иерархия групп",
+        None,
+    ) {
+        ui.push_id("group.hierarchy", |ui| {
+            let descendants: HashSet<GroupId> = group_descendant_ids(&tab.project, id)
+                .into_iter()
+                .collect();
+            let candidates: Vec<(GroupId, String)> = tab
+                .project
+                .groups
+                .iter()
+                .filter(|candidate| !descendants.contains(&candidate.id))
+                .map(|candidate| (candidate.id.clone(), display_title(&candidate.name)))
+                .collect();
+            let current_parent = group
+                .parent_id
+                .as_ref()
+                .filter(|parent_id| tab.project.groups.iter().any(|g| &g.id == *parent_id))
+                .cloned();
+            let selected_text = current_parent
+                .as_ref()
+                .and_then(|parent_id| {
+                    candidates
+                        .iter()
+                        .find(|(candidate_id, _)| candidate_id == parent_id)
+                        .map(|(_, title)| title.clone())
+                })
+                .unwrap_or_else(|| "Без родителя".to_owned());
+            let ancestors = group_ancestor_ids(&tab.project, id);
+
+            field_label(ui, "Родительская группа");
+            ui.add_space(4.0);
+            let width = ui.available_width();
+            let mut new_parent: Option<Option<GroupId>> = None;
+            if locked {
+                readonly_value(ui, &selected_text);
+            } else {
+                flat_combo_scope(ui, FIELD_HEIGHT, |ui| {
+                    egui::ComboBox::from_id_salt("gridmap_inspector_group_parent")
+                        .selected_text(selected_text)
+                        .width(width)
+                        .show_ui(ui, |ui| {
+                            let no_parent_selected = current_parent.is_none();
+                            if ui
+                                .selectable_label(no_parent_selected, "Без родителя")
+                                .clicked()
+                                && !no_parent_selected
+                            {
+                                new_parent = Some(None);
+                            }
+                            for (candidate_id, title) in &candidates {
+                                let is_current = current_parent.as_ref() == Some(candidate_id);
+                                if ui.selectable_label(is_current, title).clicked() && !is_current {
+                                    new_parent = Some(Some(candidate_id.clone()));
+                                }
+                            }
+                        });
+                });
+            }
+            let mut parent_failed = false;
+            if let Some(parent) = new_parent {
+                commit_draft(tab, state);
+                if !set_group_parent(tab, id, parent.as_ref()) {
+                    parent_failed = true;
+                }
+            }
+            if parent_failed {
+                ui.add_space(6.0);
+                error_note(ui, "Не удалось сменить родительскую группу.");
+            }
+            if locked {
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    "Группа заблокирована — снимите замок, чтобы менять родителя.",
+                );
+            }
+
+            if ancestors.len() > 1 {
+                ui.add_space(10.0);
+                field_label(ui, "Цепочка родителей");
+                ui.add_space(4.0);
+                let mut chain: Vec<GroupId> = ancestors;
+                chain.reverse();
+                let last_index = chain.len() - 1;
+                let mut open_group: Option<GroupId> = None;
+                let width = ui.available_width();
+                ui.push_id("group.ancestor_chain", |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (index, ancestor_id) in chain.iter().enumerate() {
+                        let Some(ancestor) = tab
+                            .project
+                            .groups
+                            .iter()
+                            .find(|candidate| &candidate.id == ancestor_id)
+                        else {
+                            continue;
+                        };
+                        let is_current = index == last_index;
+                        let sub = if is_current {
+                            "Текущая группа"
+                        } else {
+                            "Нажмите, чтобы открыть"
+                        };
+                        let row = entity_row(
+                            ui,
+                            width,
+                            &RowIcon::Group(ancestor.color),
+                            &display_title(&ancestor.name),
+                            sub,
+                            None,
+                            is_current,
+                        );
+                        if row.clicked() && !is_current {
+                            open_group = Some(ancestor_id.clone());
+                        }
+                    }
+                });
+                if let Some(open_id) = open_group {
+                    tab.selection = Selection::Group(open_id);
+                }
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    "Нажмите на родителя в цепочке, чтобы открыть его свойства.",
+                );
+            } else {
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    "Группа верхнего уровня. Выберите родителя, чтобы вложить её в другую группу; сама группа и её потомки в списке исключены.",
+                );
             }
         });
     }
@@ -1865,7 +2192,9 @@ fn render_group(
                             if row.clicked() {
                                 open_block = Some(block.clone());
                             }
-                            if icon_button(ui, remove_width, DENSE_ROW_HEIGHT, true).clicked() {
+                            if icon_button(ui, remove_width, DENSE_ROW_HEIGHT, true, !locked)
+                                .clicked()
+                            {
                                 remove_block = Some(block.clone());
                             }
                         });
@@ -1887,12 +2216,12 @@ fn render_group(
 
     if section_header(ui, state, density, "group.layer", "Слой", None) {
         ui.push_id("group.layer", |ui| {
-            layer_controls(ui, tab);
+            layer_controls(ui, tab, !locked);
         });
     }
 
     actions_separator(ui, density);
-    if full_button(ui, density, "Разгруппировать", InspButton::Danger, true).clicked()
+    if full_button(ui, density, "Разгруппировать", InspButton::Danger, !locked).clicked()
     {
         ungroup(tab, id);
     }
@@ -1909,6 +2238,9 @@ fn render_multi(
         render_overview(ui, tab, state, density);
         return;
     }
+    let any_locked = blocks
+        .iter()
+        .any(|block| block_effective_locked(&tab.project, block));
     let locations = blocks
         .iter()
         .filter(|block| matches!(block, BlockRef::Location(_)))
@@ -1925,6 +2257,8 @@ fn render_multi(
         "Несколько объектов",
         &format!("Выбрано блоков: {}", blocks.len()),
         &sub,
+        any_locked,
+        false,
     );
 
     if section_header(ui, state, density, "multi.group", "Группа", None) {
@@ -1934,7 +2268,7 @@ fn render_multi(
                 density,
                 "Сгруппировать",
                 InspButton::Primary,
-                blocks.len() >= 2,
+                blocks.len() >= 2 && !any_locked,
             )
             .clicked()
             {
@@ -1951,6 +2285,9 @@ fn render_multi(
                             crate::app::GroupError::TooManyGroups => {
                                 "Достигнут лимит числа групп в атласе."
                             }
+                            crate::app::GroupError::Locked => {
+                                "Один из выбранных блоков заблокирован — снимите замок, чтобы создать группу."
+                            }
                         });
                     }
                 }
@@ -1964,6 +2301,13 @@ fn render_multi(
                 ui,
                 "В группу войдут выбранные локации и заметки. Ctrl+G — сгруппировать, Ctrl+Shift+G — разгруппировать.",
             );
+            if any_locked {
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    "Среди выбранных есть заблокированный объект: группировка и изменение слоя недоступны до снятия замка.",
+                );
+            }
         });
     }
 
@@ -2000,7 +2344,7 @@ fn render_multi(
 
     if section_header(ui, state, density, "multi.layer", "Слой", None) {
         ui.push_id("multi.layer", |ui| {
-            layer_controls(ui, tab);
+            layer_controls(ui, tab, !any_locked);
         });
     }
 }
@@ -2070,6 +2414,9 @@ fn group_section(
             .and_then(|gid| tab.project.groups.iter().find(|g| &g.id == gid).cloned());
         if let Some(group) = group {
             let p = palette();
+            let block_locked = block_effective_locked(&tab.project, block);
+            let group_locked = effective_group_locked(&tab.project, &group.id);
+            let can_exclude = !block_locked && !group_locked;
             let width = ui.available_width();
             let (row_rect, _) =
                 ui.allocate_exact_size(vec2(width, DENSE_ROW_HEIGHT), Sense::hover());
@@ -2117,7 +2464,7 @@ fn group_section(
                     half,
                     BUTTON_HEIGHT,
                     InspButton::Secondary,
-                    true,
+                    can_exclude,
                 )
                 .clicked()
                 {
@@ -2129,6 +2476,13 @@ fn group_section(
             }
             if exclude {
                 remove_from_group(tab, &group.id, block);
+            }
+            if !can_exclude {
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    "Группа или блок заблокированы — исключение из группы недоступно до снятия замка.",
+                );
             }
         } else {
             field_note(
@@ -2143,7 +2497,7 @@ fn group_section(
 // Слой
 // ----------------------------------------------------------------------
 
-fn layer_controls(ui: &mut Ui, tab: &mut AtlasTab) {
+fn layer_controls(ui: &mut Ui, tab: &mut AtlasTab, enabled: bool) {
     let width = ui.available_width();
     let gap = 6.0;
     let button_width = ((width - gap * 3.0) / 4.0).max(40.0);
@@ -2162,7 +2516,7 @@ fn layer_controls(ui: &mut Ui, tab: &mut AtlasTab) {
                 button_width,
                 BUTTON_HEIGHT,
                 InspButton::Secondary,
-                true,
+                enabled,
             )
             .clicked()
             {
@@ -2174,6 +2528,13 @@ fn layer_controls(ui: &mut Ui, tab: &mut AtlasTab) {
         apply_z_order(tab, z_command);
     }
     ui.add_space(6.0);
+    if !enabled {
+        field_note(
+            ui,
+            "Объект заблокирован — изменение порядка слоёв недоступно.",
+        );
+        ui.add_space(4.0);
+    }
     field_note(ui, &layer_position_text(tab));
 }
 
@@ -2479,6 +2840,7 @@ fn path_time_editor(
     state: &mut TabUiState,
     id: &PathId,
     path: &Path,
+    read_only: bool,
 ) {
     let key = FieldKey::PathTime(id.clone());
     let parsed = parse_duration_to_unit(&path.duration);
@@ -2493,59 +2855,69 @@ fn path_time_editor(
     let current_value = parsed
         .map(|(value, _)| value)
         .unwrap_or_else(|| path.travel_hours / unit.hours_per_unit());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let total = ui.available_width();
-        let unit_width = 104.0;
-        let value_width = (total - unit_width - 8.0).max(80.0);
-        text_field_sized(
-            ui,
-            tab,
-            state,
-            key.clone(),
-            format_number(current_value),
-            FieldKind::Single {
-                hint: "Например, 1",
-            },
-            value_width,
-        );
-        let mut chosen = unit;
-        flat_combo_scope(ui, FIELD_HEIGHT, |ui| {
-            egui::ComboBox::from_id_salt("gridmap_inspector_path_time_unit")
-                .selected_text(unit.label())
-                .width(unit_width)
-                .show_ui(ui, |ui| {
-                    for candidate in TimeUnit::ALL {
-                        ui.selectable_value(&mut chosen, candidate, candidate.label());
-                    }
-                });
-        });
-        if chosen != unit {
-            let draft_value = state
-                .draft
-                .as_ref()
-                .filter(|draft| draft.key == key)
-                .and_then(|draft| parse_number(&draft.text))
-                .filter(|value| value.is_finite() && *value > 0.0);
-            let current_hours = draft_value
-                .map(|value| value * unit.hours_per_unit())
-                .or_else(|| parsed.map(|(value, parsed_unit)| value * parsed_unit.hours_per_unit()))
-                .unwrap_or(path.travel_hours);
-            let new_value = current_hours / chosen.hours_per_unit();
-            if current_hours.is_finite()
-                && current_hours > 0.0
-                && new_value.is_finite()
-                && new_value > 0.0
-            {
-                let _ = set_path_time(tab, id, new_value, chosen);
-                state.time_unit = Some((id.clone(), chosen));
-                state.draft = None;
-                state.error = None;
-            } else {
-                state.error = Some((key.clone(), "Введите положительное число времени."));
+    if !read_only {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let total = ui.available_width();
+            let unit_width = 104.0;
+            let value_width = (total - unit_width - 8.0).max(80.0);
+            text_field_sized(
+                ui,
+                tab,
+                state,
+                key.clone(),
+                format_number(current_value),
+                FieldKind::Single {
+                    hint: "Например, 1",
+                },
+                value_width,
+                false,
+            );
+            let mut chosen = unit;
+            flat_combo_scope(ui, FIELD_HEIGHT, |ui| {
+                egui::ComboBox::from_id_salt("gridmap_inspector_path_time_unit")
+                    .selected_text(unit.label())
+                    .width(unit_width)
+                    .show_ui(ui, |ui| {
+                        for candidate in TimeUnit::ALL {
+                            ui.selectable_value(&mut chosen, candidate, candidate.label());
+                        }
+                    });
+            });
+            if chosen != unit {
+                let draft_value = state
+                    .draft
+                    .as_ref()
+                    .filter(|draft| draft.key == key)
+                    .and_then(|draft| parse_number(&draft.text))
+                    .filter(|value| value.is_finite() && *value > 0.0);
+                let current_hours = draft_value
+                    .map(|value| value * unit.hours_per_unit())
+                    .or_else(|| {
+                        parsed.map(|(value, parsed_unit)| value * parsed_unit.hours_per_unit())
+                    })
+                    .unwrap_or(path.travel_hours);
+                let new_value = current_hours / chosen.hours_per_unit();
+                if current_hours.is_finite()
+                    && current_hours > 0.0
+                    && new_value.is_finite()
+                    && new_value > 0.0
+                {
+                    let _ = set_path_time(tab, id, new_value, chosen);
+                    state.time_unit = Some((id.clone(), chosen));
+                    state.draft = None;
+                    state.error = None;
+                } else {
+                    state.error = Some((key.clone(), "Введите положительное число времени."));
+                }
             }
-        }
-    });
+        });
+    } else {
+        readonly_value(
+            ui,
+            &format!("{} {}", format_number(current_value), unit.label()),
+        );
+    }
     let hours_now = tab
         .project
         .paths
@@ -2571,11 +2943,13 @@ fn text_field(
     key: FieldKey,
     current: String,
     kind: FieldKind,
+    read_only: bool,
 ) {
     let width = ui.available_width();
-    text_field_sized(ui, tab, state, key, current, kind, width);
+    text_field_sized(ui, tab, state, key, current, kind, width, read_only);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn text_field_sized(
     ui: &mut Ui,
     tab: &mut AtlasTab,
@@ -2584,7 +2958,22 @@ fn text_field_sized(
     current: String,
     kind: FieldKind,
     width: f32,
+    read_only: bool,
 ) {
+    if read_only {
+        if state.draft.as_ref().is_some_and(|draft| draft.key == key) {
+            state.draft = None;
+        }
+        if state
+            .error
+            .as_ref()
+            .is_some_and(|(error_key, _)| *error_key == key)
+        {
+            state.error = None;
+        }
+        readonly_field(ui, &current, kind, width);
+        return;
+    }
     let p = palette();
     let limit = field_char_limit(&key);
     let was_focused = state.draft.as_ref().is_some_and(|draft| draft.key == key);
@@ -2717,6 +3106,49 @@ fn text_field_sized(
     }
 }
 
+/// Поле только для чтения (объект заблокирован): тот же размер и рамка, без ввода.
+fn readonly_field(ui: &mut Ui, text: &str, kind: FieldKind, width: f32) {
+    let p = palette();
+    let (multiline, hint, rows) = match kind {
+        FieldKind::Single { hint } => (false, hint, 1),
+        FieldKind::Multiline { hint, rows } => (true, hint, rows),
+    };
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    let font = FontId::new(BODY_SIZE_MAX, FontRole::Sans.family());
+    let body = if text.is_empty() { hint } else { text };
+    let color = if text.is_empty() {
+        p.text_placeholder
+    } else {
+        p.text_2
+    };
+    if multiline {
+        let galley = ui
+            .painter()
+            .layout(body.to_owned(), font, color, (width - 18.0).max(20.0));
+        let min_height = (rows as f32 * 15.0 + 18.0).max(64.0);
+        let height = (galley.size().y + 14.0).max(min_height);
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let _ = response.on_hover_text("Поля только для чтения: объект заблокирован.");
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, radius, p.input_bg_readonly);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        painter.galley(pos2(rect.left() + 9.0, rect.top() + 7.0), galley, color);
+    } else {
+        let (rect, response) = ui.allocate_exact_size(vec2(width, FIELD_HEIGHT), Sense::hover());
+        let _ = response.on_hover_text("Поля только для чтения: объект заблокирован.");
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, radius, p.input_bg_readonly);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        let truncated = truncate_text(&painter, body, font.clone(), (width - 18.0).max(10.0));
+        let galley = painter.layout_no_wrap(truncated, font, color);
+        painter.galley(
+            pos2(rect.left() + 9.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            color,
+        );
+    }
+}
+
 fn field_error(ui: &mut Ui, state: &TabUiState, key: &FieldKey) {
     if let Some((error_key, message)) = &state.error
         && error_key == key
@@ -2788,16 +3220,33 @@ fn anchor_owner<'a>(
     None
 }
 
-fn entity_header(ui: &mut Ui, density: InspectorDensity, kind: &str, title: &str, sub: &str) {
+fn entity_header(
+    ui: &mut Ui,
+    density: InspectorDensity,
+    kind: &str,
+    title: &str,
+    sub: &str,
+    locked: bool,
+    hidden: bool,
+) {
     let p = palette();
-    ui.add(
-        Label::new(
-            RichText::new(kind)
-                .font(FontId::new(BODY_SIZE_MIN, FontRole::SansMedium.family()))
-                .color(p.muted),
-        )
-        .wrap(),
-    );
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(
+            Label::new(
+                RichText::new(kind)
+                    .font(FontId::new(BODY_SIZE_MIN, FontRole::SansMedium.family()))
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        if locked {
+            entity_status_pill(ui, "Замок", true);
+        }
+        if hidden {
+            entity_status_pill(ui, "Скрыт", false);
+        }
+    });
     ui.add_space(3.0);
     ui.add(
         Label::new(
@@ -2819,6 +3268,334 @@ fn entity_header(ui: &mut Ui, density: InspectorDensity, kind: &str, title: &str
         )
         .wrap(),
     );
+}
+
+/// Пилюля статуса объекта в шапке инспектора: замок с линейной иконкой или «Скрыт».
+fn entity_status_pill(ui: &mut Ui, label: &str, locked: bool) {
+    let p = palette();
+    let font = FontId::new(10.0, FontRole::SansMedium.family());
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), p.text)
+        .size()
+        .x;
+    let width = text_w + if locked { 25.0 } else { 14.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    let painter = ui.painter().with_clip_rect(rect.expand(2.0));
+    if locked {
+        painter.rect_filled(rect, radius, p.accent_soft);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, p.accent_border),
+            StrokeKind::Inside,
+        );
+        paint_lock_icon(
+            &painter,
+            pos2(rect.left() + 11.0, rect.center().y),
+            11.0,
+            p.accent_bright,
+        );
+        let galley = painter.layout_no_wrap(label.to_owned(), font, p.accent_bright);
+        painter.galley(
+            pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            p.accent_bright,
+        );
+    } else {
+        painter.rect_filled(rect, radius, p.panel_3);
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, p.line_strong),
+            StrokeKind::Inside,
+        );
+        let galley = painter.layout_no_wrap(label.to_owned(), font, p.text_2);
+        painter.galley(rect.center() - galley.size() * 0.5, galley, p.text_2);
+    }
+}
+
+/// Линейная иконка замка: дужка и корпус с замочной скважиной.
+fn paint_lock_icon(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let stroke = Stroke::new(1.3, color);
+    let body = Rect::from_center_size(
+        pos2(center.x, center.y + size * 0.16),
+        vec2(size * 0.62, size * 0.46),
+    );
+    painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+    let radius = size * 0.20;
+    let arc_center_y = body.top();
+    let mut points = Vec::with_capacity(9);
+    for index in 0..=8 {
+        let angle = std::f32::consts::PI - index as f32 * std::f32::consts::PI / 8.0;
+        points.push(pos2(
+            center.x + angle.cos() * radius,
+            arc_center_y - angle.sin() * radius,
+        ));
+    }
+    painter.add(egui::Shape::line(points, stroke));
+    painter.circle_filled(
+        pos2(center.x, body.center().y),
+        (size * 0.09).max(1.0),
+        color,
+    );
+}
+
+/// Объект, для которого инспектор показывает кнопки скрытия и замка.
+#[derive(Debug, Clone, Copy)]
+enum FlagTarget<'a> {
+    Location(&'a LocationId),
+    Note(&'a NoteId),
+    Path(&'a PathId),
+    Group(&'a GroupId),
+}
+
+impl FlagTarget<'_> {
+    fn set_hidden_effective(self, tab: &mut AtlasTab, hidden: bool) {
+        match self {
+            Self::Location(id) => {
+                set_location_hidden_effective(tab, id, hidden);
+            }
+            Self::Note(id) => {
+                set_note_hidden_effective(tab, id, hidden);
+            }
+            Self::Path(id) => {
+                set_path_hidden_effective(tab, id, hidden);
+            }
+            Self::Group(id) => {
+                set_group_hidden_effective(tab, id, hidden);
+            }
+        }
+    }
+
+    fn set_locked_effective(self, tab: &mut AtlasTab, locked: bool) {
+        match self {
+            Self::Location(id) => {
+                set_location_locked_effective(tab, id, locked);
+            }
+            Self::Note(id) => {
+                set_note_locked_effective(tab, id, locked);
+            }
+            Self::Path(id) => {
+                set_path_locked_effective(tab, id, locked);
+            }
+            Self::Group(id) => {
+                set_group_locked_effective(tab, id, locked);
+            }
+        }
+    }
+}
+
+/// Имя ближайшей скрытой группы в цепочке блока (включая собственную группу блока).
+fn inherited_hidden_group(project: &Project, group_id: Option<&GroupId>) -> Option<String> {
+    let group_id = group_id?;
+    for id in group_ancestor_ids(project, group_id) {
+        if let Some(group) = project.groups.iter().find(|group| group.id == id)
+            && group.hidden
+        {
+            return Some(display_title(&group.name));
+        }
+    }
+    None
+}
+
+/// Имя ближайшей заблокированной группы в цепочке блока.
+fn inherited_locked_group(project: &Project, group_id: Option<&GroupId>) -> Option<String> {
+    let group_id = group_id?;
+    for id in group_ancestor_ids(project, group_id) {
+        if let Some(group) = project.groups.iter().find(|group| group.id == id)
+            && group.locked
+        {
+            return Some(display_title(&group.name));
+        }
+    }
+    None
+}
+
+/// Имя скрытого предка группы (сама группа исключается — её флаг известен отдельно).
+fn group_hidden_ancestor(project: &Project, group_id: &GroupId) -> Option<String> {
+    for id in group_ancestor_ids(project, group_id).into_iter().skip(1) {
+        if let Some(group) = project.groups.iter().find(|group| group.id == id)
+            && group.hidden
+        {
+            return Some(display_title(&group.name));
+        }
+    }
+    None
+}
+
+/// Имя заблокированного предка группы (сама группа исключается).
+fn group_locked_ancestor(project: &Project, group_id: &GroupId) -> Option<String> {
+    for id in group_ancestor_ids(project, group_id).into_iter().skip(1) {
+        if let Some(group) = project.groups.iter().find(|group| group.id == id)
+            && group.locked
+        {
+            return Some(display_title(&group.name));
+        }
+    }
+    None
+}
+
+fn block_effective_locked(project: &Project, block: &BlockRef) -> bool {
+    match block {
+        BlockRef::Location(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .is_some_and(|location| effective_location_locked(project, location)),
+        BlockRef::Note(id) => project
+            .notes
+            .iter()
+            .find(|note| &note.id == id)
+            .is_some_and(|note| effective_note_locked(project, note)),
+    }
+}
+
+/// Собственные и эффективные флаги объекта для секции «Видимость и замок».
+#[derive(Debug, Clone, Copy)]
+struct FlagInfo<'a> {
+    own_hidden: bool,
+    own_locked: bool,
+    effective_hidden: bool,
+    effective_locked: bool,
+    inherited_hidden: Option<&'a str>,
+    inherited_locked: Option<&'a str>,
+    hidden_endpoint: Option<&'a LocationId>,
+}
+
+/// Секция «Видимость и замок»: кнопки «Скрыть/Показать» и «Заблокировать/Разблокировать»,
+/// уведомление о наследовании и подсказка о блокировке.
+fn flags_section(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    target: FlagTarget<'_>,
+    info: FlagInfo<'_>,
+) {
+    ui.add_space(density.section_gap);
+    let mut open_location: Option<LocationId> = None;
+    if info.effective_locked {
+        let mut text = String::from(
+            "Поля только для чтения; перемещение, изменение размера, правка и удаление недоступны. Нажмите «Разблокировать», чтобы снять замок.",
+        );
+        if !info.own_locked
+            && let Some(sentence) = info.inherited_locked
+        {
+            text.push(' ');
+            text.push_str(sentence);
+        }
+        info_card(ui, "Объект заблокирован", &text);
+        ui.add_space(8.0);
+    }
+    if info.effective_hidden {
+        let endpoint = info.hidden_endpoint.and_then(|location_id| {
+            tab.project
+                .locations
+                .iter()
+                .find(|location| &location.id == location_id)
+        });
+        let mut text = String::new();
+        if let Some(location) = endpoint {
+            text.push_str(&format!(
+                "Скрыт вместе с локацией «{}» — откройте локацию.",
+                display_title(&location.title)
+            ));
+            if info.own_hidden {
+                text.push_str(" Собственное скрытие пути снимается кнопкой «Снять скрытие пути».");
+            }
+        } else {
+            text.push_str("Объект скрыт на полотне. Нажмите «Показать», чтобы вернуть его.");
+            if !info.own_hidden
+                && let Some(sentence) = info.inherited_hidden
+            {
+                text.push(' ');
+                text.push_str(sentence);
+            }
+        }
+        info_card(ui, "Объект скрыт", &text);
+        if let Some(location) = endpoint {
+            ui.add_space(6.0);
+            let label = format!("Открыть локацию «{}»", display_title(&location.title));
+            if full_button(ui, density, &label, InspButton::Secondary, true).clicked() {
+                open_location = Some(location.id.clone());
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    let endpoint_hidden = info.hidden_endpoint.is_some();
+    let hide_label = if matches!(target, FlagTarget::Path(_)) && info.own_hidden && endpoint_hidden
+    {
+        "Снять скрытие пути"
+    } else if info.effective_hidden {
+        "Показать"
+    } else {
+        "Скрыть"
+    };
+    let hide_enabled = !(endpoint_hidden && !info.own_hidden);
+    let width = ui.available_width();
+    let gap = 6.0;
+    let half = ((width - gap) / 2.0).max(70.0);
+    let lock_label = if info.effective_locked {
+        "Разблокировать"
+    } else {
+        "Заблокировать"
+    };
+    let mut hide_clicked = false;
+    let mut lock_clicked = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        if compact_button(
+            ui,
+            hide_label,
+            half,
+            BUTTON_HEIGHT,
+            InspButton::Secondary,
+            hide_enabled,
+        )
+        .clicked()
+        {
+            hide_clicked = true;
+        }
+        let lock_kind = if info.effective_locked {
+            InspButton::Primary
+        } else {
+            InspButton::Secondary
+        };
+        if compact_button(ui, lock_label, half, BUTTON_HEIGHT, lock_kind, true).clicked() {
+            lock_clicked = true;
+        }
+    });
+    if let Some(location_id) = open_location {
+        tab.selection = Selection::Location(location_id);
+    }
+    if hide_clicked {
+        commit_draft(tab, state);
+        state.bend_draft = None;
+        state.time_unit = None;
+        state.error = None;
+        target.set_hidden_effective(tab, !info.effective_hidden);
+    }
+    if lock_clicked {
+        commit_draft(tab, state);
+        state.bend_draft = None;
+        state.time_unit = None;
+        let next_locked = !info.effective_locked;
+        target.set_locked_effective(tab, next_locked);
+        if next_locked {
+            state.draft = None;
+            state.error = None;
+        }
+    }
+    if hide_clicked || lock_clicked {
+        ui.add_space(4.0);
+        field_note(
+            ui,
+            "Видимость и замок применяются сразу и записываются в историю (Ctrl+Z).",
+        );
+    }
 }
 
 fn section_header(
@@ -3161,15 +3938,28 @@ fn insp_button(
         );
     }
     response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.to_owned()));
+    response
 }
 
-fn icon_button(ui: &mut Ui, width: f32, height: f32, danger: bool) -> Response {
+fn icon_button(ui: &mut Ui, width: f32, height: f32, danger: bool, enabled: bool) -> Response {
     let p = palette();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let hovered = response.hovered();
-    let pressed = response.is_pointer_button_down_on();
-    let focused = response.has_focus();
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let response = if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let focused = enabled && response.has_focus();
     let painter = ui.painter().with_clip_rect(rect.expand(3.0));
     let radius = CornerRadius::same(CONTROL_RADIUS as u8);
     if hovered || pressed {
@@ -3183,7 +3973,9 @@ fn icon_button(ui: &mut Ui, width: f32, height: f32, danger: bool) -> Response {
             },
         );
     }
-    let color = if danger {
+    let color = if !enabled {
+        p.faint
+    } else if danger {
         if hovered || pressed {
             p.danger_hover
         } else {
@@ -3219,7 +4011,11 @@ fn icon_button(ui: &mut Ui, width: f32, height: f32, danger: bool) -> Response {
             StrokeKind::Inside,
         );
     }
-    response.on_hover_text("Исключить из группы")
+    if enabled {
+        response.on_hover_text("Исключить из группы")
+    } else {
+        response.on_hover_text("Объект или группа заблокированы")
+    }
 }
 
 struct SegItem<'a> {
@@ -3228,7 +4024,7 @@ struct SegItem<'a> {
     diamond: bool,
 }
 
-fn segmented(ui: &mut Ui, items: &[SegItem<'_>], selected: usize) -> Option<usize> {
+fn segmented(ui: &mut Ui, items: &[SegItem<'_>], selected: usize, enabled: bool) -> Option<usize> {
     let p = palette();
     let width = ui.available_width();
     let outer_height = BUTTON_HEIGHT;
@@ -3262,13 +4058,21 @@ fn segmented(ui: &mut Ui, items: &[SegItem<'_>], selected: usize) -> Option<usiz
         let response = ui.interact(
             seg_rect,
             ui.scope_id().with(("inspector_segment", index)),
-            Sense::click(),
+            if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
-        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        let response = if enabled {
+            response.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            response
+        };
         let active = index == selected;
-        let hovered = response.hovered();
-        let pressed = response.is_pointer_button_down_on();
-        let focused = response.has_focus();
+        let hovered = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let focused = enabled && response.has_focus();
         let fill = if active {
             p.segmented_active
         } else if pressed {
@@ -3290,7 +4094,9 @@ fn segmented(ui: &mut Ui, items: &[SegItem<'_>], selected: usize) -> Option<usiz
                 StrokeKind::Inside,
             );
         }
-        let text_color = if active {
+        let text_color = if !enabled {
+            if active { p.text_2 } else { p.muted }
+        } else if active {
             p.segmented_active_text
         } else if hovered || pressed {
             p.text
@@ -3328,14 +4134,14 @@ fn segmented(ui: &mut Ui, items: &[SegItem<'_>], selected: usize) -> Option<usiz
             label_galley,
             text_color,
         );
-        if response.clicked() {
+        if enabled && response.clicked() {
             clicked = Some(index);
         }
     }
     clicked
 }
 
-fn tone_buttons(ui: &mut Ui, current: NoteTone) -> Option<NoteTone> {
+fn tone_buttons(ui: &mut Ui, current: NoteTone, enabled: bool) -> Option<NoteTone> {
     let tones = [NoteTone::Parchment, NoteTone::Ink, NoteTone::Wine];
     let selected = tones.iter().position(|tone| *tone == current).unwrap_or(0);
     let items: Vec<SegItem<'_>> = tones
@@ -3346,10 +4152,10 @@ fn tone_buttons(ui: &mut Ui, current: NoteTone) -> Option<NoteTone> {
             diamond: false,
         })
         .collect();
-    segmented(ui, &items, selected).map(|index| tones[index])
+    segmented(ui, &items, selected, enabled).map(|index| tones[index])
 }
 
-fn color_swatches(ui: &mut Ui, current: GroupColor) -> Option<GroupColor> {
+fn color_swatches(ui: &mut Ui, current: GroupColor, enabled: bool) -> Option<GroupColor> {
     let p = palette();
     let hit_size = 32.0;
     let swatch_size = 24.0;
@@ -3358,12 +4164,22 @@ fn color_swatches(ui: &mut Ui, current: GroupColor) -> Option<GroupColor> {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for color in GROUP_COLORS {
-            let (hit_rect, response) =
-                ui.allocate_exact_size(vec2(hit_size, hit_size), Sense::click());
-            let response = response.on_hover_cursor(CursorIcon::PointingHand);
+            let (hit_rect, response) = ui.allocate_exact_size(
+                vec2(hit_size, hit_size),
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let response = if enabled {
+                response.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                response
+            };
             let active = color == current;
-            let hovered = response.hovered();
-            let focused = response.has_focus();
+            let hovered = enabled && response.hovered();
+            let focused = enabled && response.has_focus();
             let rect = Rect::from_center_size(hit_rect.center(), vec2(swatch_size, swatch_size));
             let painter = ui.painter().with_clip_rect(hit_rect.expand(3.0));
             let radius = CornerRadius::same(CONTROL_RADIUS as u8);
@@ -3389,7 +4205,7 @@ fn color_swatches(ui: &mut Ui, current: GroupColor) -> Option<GroupColor> {
                     StrokeKind::Inside,
                 );
             }
-            if response.clicked() {
+            if enabled && response.clicked() {
                 clicked = Some(color);
             }
         }
@@ -3491,6 +4307,7 @@ enum RowIcon {
     Path(PathKind),
     Note(NoteTone),
     Anchor,
+    Group(GroupColor),
 }
 
 fn thumbnail_texture(
@@ -3637,6 +4454,14 @@ fn paint_row_icon(painter: &egui::Painter, rect: Rect, icon: &RowIcon) {
                 Stroke::new(1.4, p.text_2),
             ));
             painter.circle_filled(center, 2.0, p.text_2);
+        }
+        RowIcon::Group(color) => {
+            painter.rect_filled(rect, radius, p.panel_2);
+            painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+            let center = rect.center();
+            painter.circle_filled(center, 6.0, group_base(*color));
+            painter.circle_stroke(center, 6.0, Stroke::new(1.0, group_bright(*color)));
+            painter.circle_filled(center, 2.0, p.panel_2);
         }
     }
 }

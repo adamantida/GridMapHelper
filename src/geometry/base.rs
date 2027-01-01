@@ -1,8 +1,10 @@
 //! Базовая геометрия: прямоугольники, якоря, кубическая кривая и наконечник.
 
+use std::collections::HashMap;
+
 use crate::model::{
     Anchor, AnchorId, Location, MAX_NOTE_HEIGHT, MAX_NOTE_WIDTH, MIN_NOTE_HEIGHT, MIN_NOTE_WIDTH,
-    NOTE_DEFAULT_WIDTH, NOTE_PAD_X, Note, Project,
+    NOTE_DEFAULT_WIDTH, NOTE_PAD_X, Note, NoteId, Project,
 };
 
 /// Отступ декоративной рамки локации от края изображения (мировые px).
@@ -348,6 +350,18 @@ pub fn note_height(note: &Note) -> f32 {
 /// Оценка прямоугольника заметки в мировых координатах.
 pub fn note_rect(note: &Note) -> Rect {
     Rect::new(note.x, note.y, note_width(note), note_height(note))
+}
+
+/// Прямоугольник заметки с измеренной высотой из `note_heights` (если она есть
+/// и конечна), иначе — оценка [`note_rect`].
+pub(crate) fn note_rect_measured(note: &Note, note_heights: Option<&HashMap<NoteId, f32>>) -> Rect {
+    note_heights
+        .and_then(|heights| heights.get(&note.id))
+        .filter(|height| height.is_finite())
+        .map_or_else(
+            || note_rect(note),
+            |height| Rect::new(note.x, note.y, note_width(note), *height),
+        )
 }
 
 /// Точка на кубической кривой Безье (формула из `cubicGeo` макета).

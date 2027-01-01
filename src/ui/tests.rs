@@ -547,6 +547,9 @@ fn empty_state_is_shown_only_without_locations_paths_and_notes() {
             id: GroupId::from("grp-1"),
             name: "Одна группа".to_owned(),
             color: GroupColor::Mint,
+            parent_id: None,
+            hidden: false,
+            locked: false,
         }],
         ..Project::default()
     };
@@ -715,6 +718,9 @@ fn empty_state_screen_returns_true_only_for_empty_project_headless() {
             id: GroupId::from("grp-1"),
             name: "Одна группа".to_owned(),
             color: GroupColor::Rose,
+            parent_id: None,
+            hidden: false,
+            locked: false,
         }],
         ..Project::default()
     };
@@ -1042,6 +1048,11 @@ fn route_calculator_renders_error_state_without_recalculating() {
     let ctx = headless_ctx();
     let mut tab = demo_tab(TabId::new(1));
     let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+    // Первый кадр фиксирует отпечаток проекта: ошибка расчёта — часть кэша
+    // результата и сбрасывается только при изменении проекта/пары.
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab);
+    });
     let error = RouteError::UnknownSource(LocationId::from("loc-missing"));
     state.error = Some(error.clone());
     run_ui_cleared(&ctx, screen_input(), |ui| {
@@ -1278,6 +1289,8 @@ fn large_project(location_count: usize) -> Project {
                 None
             },
             attachment,
+            hidden: false,
+            locked: false,
         });
     }
 
@@ -1322,6 +1335,8 @@ fn large_project(location_count: usize) -> Project {
             waypoints,
             description: format!("Описание пути номер {}.", index + 1),
             z_index: DEFAULT_PATH_Z,
+            hidden: false,
+            locked: false,
         });
     }
 
@@ -1334,6 +1349,9 @@ fn large_project(location_count: usize) -> Project {
             id: group_id,
             name: "Большая группа".to_owned(),
             color: GroupColor::Violet,
+            parent_id: None,
+            hidden: false,
+            locked: false,
         }],
     }
 }
@@ -3335,7 +3353,8 @@ mod task11_ui_tests {
 
         // A Ready asset with an AVIF data URL writes the AVIF and loads back as AVIF.
         let rgba = [220u8; 8 * 8 * 4];
-        let avif = encode_avif_rgba(&rgba, 8, 8).expect("AVIF encoding must succeed in tests");
+        let avif = encode_avif_rgba(&rgba, 8, 8, crate::assets::AVIF_QUALITY)
+            .expect("AVIF encoding must succeed in tests");
         let avif_url = encode_data_url("image/avif", &avif);
         {
             let asset = tab.assets.get_mut(&first_image).expect("demo asset");
@@ -3903,6 +3922,10 @@ mod task11_ui_tests {
             route_calculator_open: true,
             shortcuts_open: false,
             about_open: false,
+            show_hidden: false,
+            search_open: false,
+            settings_open: false,
+            export_open: false,
             maximized: true,
             encoding: Some((1, 2)),
         };
@@ -6379,4 +6402,2467 @@ fn qa_save_dialog_primary_is_disabled_while_overwrite_pending() {
         "keep-me",
         "writing is App's job, not show_save_dialog's"
     );
+}
+
+// ======================================================================
+// QA: мощные функции редактора — меню, инспектор, диалоги, поиск, калькулятор
+// ======================================================================
+
+mod power_features_ui_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    use crate::app::{
+        AppSettings, DEFAULT_AVIF_QUALITY, PATH_TEMPLATE_NAMES, RecoveryChoice, RecoveryEntry,
+        SavedModalSizes, default_path_templates,
+    };
+    use crate::canvas::ExportScale;
+
+    // ------------------------------------------------------------------
+    // Общие helpers новых UI-тестов
+    // ------------------------------------------------------------------
+
+    fn has_text(shapes: &[egui::epaint::ClippedShape], expected: &str) -> bool {
+        text_shape_positions(shapes)
+            .iter()
+            .any(|shape| shape.text == expected)
+    }
+
+    fn has_text_containing(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        text_shape_positions(shapes)
+            .iter()
+            .any(|shape| shape.text.contains(needle))
+    }
+
+    fn text_center(shapes: &[egui::epaint::ClippedShape], expected: &str) -> Pos2 {
+        let info = text_shape_positions(shapes)
+            .into_iter()
+            .find(|shape| shape.text == expected)
+            .unwrap_or_else(|| panic!("text «{expected}» must be painted"));
+        info.pos + info.size * 0.5
+    }
+
+    fn text_centers(shapes: &[egui::epaint::ClippedShape], expected: &str) -> Vec<Pos2> {
+        text_shape_positions(shapes)
+            .into_iter()
+            .filter(|shape| shape.text == expected)
+            .map(|info| info.pos + info.size * 0.5)
+            .collect()
+    }
+
+    fn send_events<R>(ctx: &Context, events: Vec<Event>, mut show: impl FnMut(&Context) -> R) -> R {
+        let mut input = screen_input();
+        input.events = events;
+        run_ui_cleared(ctx, input, |ui| show(ui.ctx()))
+    }
+
+    fn click_with<R>(ctx: &Context, pos: Pos2, mut show: impl FnMut(&Context) -> R) -> Vec<R> {
+        let mut results = Vec::new();
+        for events in [
+            vec![Event::PointerMoved(pos)],
+            vec![Event::PointerMoved(pos), pointer_button_event(pos, true)],
+            vec![Event::PointerMoved(pos), pointer_button_event(pos, false)],
+            Vec::new(),
+        ] {
+            results.push(send_events(ctx, events, &mut show));
+        }
+        results
+    }
+
+    fn input_field_rect_for_text(
+        shapes: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<Rect> {
+        let input_bg = palette().input_bg;
+        for metrics in text_shape_positions(shapes)
+            .into_iter()
+            .filter(|info| info.text == text)
+        {
+            let text_rect = Rect::from_min_size(metrics.pos, metrics.size);
+            let mut found: Option<Rect> = None;
+            for clipped in shapes {
+                visit_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Rect(rect) = shape
+                        && rect.fill == input_bg
+                        && rect.rect.width() > 100.0
+                        && rect_contains(rect.rect, text_rect)
+                        && found.is_none_or(|current| {
+                            rect.rect.width() * rect.rect.height()
+                                < current.width() * current.height()
+                        })
+                    {
+                        found = Some(rect.rect);
+                    }
+                });
+            }
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
+    fn count_text(shapes: &[egui::epaint::ClippedShape], text: &str) -> usize {
+        text_centers(shapes, text).len()
+    }
+
+    fn new_text_center(
+        before: &[egui::epaint::ClippedShape],
+        after: &[egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Pos2 {
+        let before_positions = text_centers(before, text);
+        text_centers(after, text)
+            .into_iter()
+            .find(|pos| {
+                !before_positions
+                    .iter()
+                    .any(|old| (old.x - pos.x).abs() < 0.5 && (old.y - pos.y).abs() < 0.5)
+            })
+            .unwrap_or_else(|| panic!("new popup option «{text}» must be painted"))
+    }
+
+    // ------------------------------------------------------------------
+    // Шапка окна: новые пункты меню и ChromeAction
+    // ------------------------------------------------------------------
+
+    fn chrome_open_menu(
+        ctx: &Context,
+        tabs: &TabSet,
+        state: &AppUiState,
+        menu: &str,
+        marker: &str,
+    ) -> FrameOutput {
+        let _ = run_ui_cleared(ctx, screen_input(), |ui| window_chrome(ui, tabs, state));
+        let (_, frame) = run_ui_frame(ctx, screen_input(), |ui| window_chrome(ui, tabs, state));
+        let pos = text_center(&frame.shapes, menu);
+        let _ = run_ui_frame(
+            ctx,
+            input_with_events(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, true),
+            ]),
+            |ui| window_chrome(ui, tabs, state),
+        );
+        let _ = run_ui_frame(
+            ctx,
+            input_with_events(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, false),
+            ]),
+            |ui| window_chrome(ui, tabs, state),
+        );
+        for _ in 0..8 {
+            let (_, frame) = run_ui_frame(ctx, screen_input(), |ui| window_chrome(ui, tabs, state));
+            if has_text(&frame.shapes, marker) {
+                return frame;
+            }
+        }
+        panic!("menu «{menu}» must open and paint «{marker}»");
+    }
+
+    fn chrome_click_item(
+        ctx: &Context,
+        tabs: &TabSet,
+        state: &AppUiState,
+        item: &str,
+    ) -> ChromeAction {
+        let (_, frame) = run_ui_frame(ctx, screen_input(), |ui| window_chrome(ui, tabs, state));
+        let pos = text_center(&frame.shapes, item);
+        let press = run_ui_cleared(
+            ctx,
+            input_with_events(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, true),
+            ]),
+            |ui| window_chrome(ui, tabs, state),
+        );
+        let release = run_ui_cleared(
+            ctx,
+            input_with_events(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, false),
+            ]),
+            |ui| window_chrome(ui, tabs, state),
+        );
+        if release.is_some() { release } else { press }
+    }
+
+    fn menu_item_paint_signature(
+        ctx: &Context,
+        state: &AppUiState,
+        item: &str,
+    ) -> Vec<(egui::Color32, Rect)> {
+        let mut tabs = TabSet::new();
+        let id = tabs.new_tab();
+        *tabs.active_mut().expect("new tab must be active") = demo_tab(id);
+        let frame = chrome_open_menu(ctx, &tabs, state, "Вид", item);
+        let info = text_shape_positions(&frame.shapes)
+            .into_iter()
+            .find(|shape| shape.text == item)
+            .unwrap_or_else(|| panic!("menu item «{item}» must be painted"));
+        let target = info.pos + info.size * 0.5;
+        let mut paints = Vec::new();
+        for clipped in &frame.shapes {
+            visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Rect(rect) = shape
+                    && rect.rect.contains(target)
+                    && rect.fill.a() > 0
+                {
+                    paints.push((rect.fill, rect.rect));
+                }
+            });
+        }
+        paints
+    }
+
+    #[test]
+    fn chrome_menus_expose_new_actions_and_show_hidden_mark() {
+        let mut tabs = TabSet::new();
+        let id = tabs.new_tab();
+        *tabs.active_mut().expect("new tab must be active") = demo_tab(id);
+        let state = AppUiState::default();
+
+        let ctx = headless_ctx();
+        let file = chrome_open_menu(&ctx, &tabs, &state, "Файл", "Настройки…");
+        for item in [
+            "Создать проект",
+            "Открыть…",
+            "Сохранить…",
+            "Экспорт PNG…",
+            "Настройки…",
+            "Выход",
+        ] {
+            assert!(
+                has_text(&file.shapes, item),
+                "«Файл» menu must paint «{item}»"
+            );
+        }
+        assert_eq!(
+            chrome_click_item(&ctx, &tabs, &state, "Настройки…"),
+            ChromeAction::OpenSettings
+        );
+
+        let ctx = headless_ctx();
+        let _ = chrome_open_menu(&ctx, &tabs, &state, "Файл", "Экспорт PNG…");
+        assert_eq!(
+            chrome_click_item(&ctx, &tabs, &state, "Экспорт PNG…"),
+            ChromeAction::ExportPng
+        );
+
+        let ctx = headless_ctx();
+        let view = chrome_open_menu(&ctx, &tabs, &state, "Вид", "Найти…");
+        for item in [
+            "Найти…",
+            "Показать скрытые",
+            "Приблизить",
+            "Отдалить",
+            "Вписать всё",
+            "Инспектор",
+            "Калькулятор маршрутов",
+        ] {
+            assert!(
+                has_text(&view.shapes, item),
+                "«Вид» menu must paint «{item}»"
+            );
+        }
+        assert_eq!(
+            chrome_click_item(&ctx, &tabs, &state, "Найти…"),
+            ChromeAction::OpenSearch
+        );
+
+        let ctx = headless_ctx();
+        let _ = chrome_open_menu(&ctx, &tabs, &state, "Вид", "Показать скрытые");
+        assert_eq!(
+            chrome_click_item(&ctx, &tabs, &state, "Показать скрытые"),
+            ChromeAction::ToggleShowHidden
+        );
+
+        // Пустой набор вкладок: действия, требующие активной вкладки, disabled.
+        let empty = TabSet::new();
+        let ctx = headless_ctx();
+        let file = chrome_open_menu(&ctx, &empty, &state, "Файл", "Экспорт PNG…");
+        assert!(has_text(&file.shapes, "Экспорт PNG…"));
+        assert_eq!(
+            chrome_click_item(&ctx, &empty, &state, "Экспорт PNG…"),
+            ChromeAction::None
+        );
+        let ctx = headless_ctx();
+        let _ = chrome_open_menu(&ctx, &empty, &state, "Файл", "Настройки…");
+        assert_eq!(
+            chrome_click_item(&ctx, &empty, &state, "Настройки…"),
+            ChromeAction::OpenSettings
+        );
+        let ctx = headless_ctx();
+        let _ = chrome_open_menu(&ctx, &empty, &state, "Вид", "Найти…");
+        assert_eq!(
+            chrome_click_item(&ctx, &empty, &state, "Найти…"),
+            ChromeAction::None
+        );
+
+        // show_hidden отражается отметкой выбранного пункта «Показать скрытые».
+        let ctx_off = headless_ctx();
+        let off_state = AppUiState::default();
+        let off = menu_item_paint_signature(&ctx_off, &off_state, "Показать скрытые");
+        let ctx_on = headless_ctx();
+        let on_state = AppUiState {
+            show_hidden: true,
+            ..AppUiState::default()
+        };
+        let on = menu_item_paint_signature(&ctx_on, &on_state, "Показать скрытые");
+        assert_ne!(
+            off, on,
+            "«Показать скрытые» must look selected when show_hidden is true"
+        );
+    }
+
+    #[test]
+    fn app_ui_state_defaults_and_new_chrome_action_helpers() {
+        let state = AppUiState::default();
+        assert!(state.inspector_open);
+        assert!(!state.route_calculator_open);
+        assert!(!state.shortcuts_open);
+        assert!(!state.about_open);
+        assert!(!state.show_hidden);
+        assert!(!state.search_open);
+        assert!(!state.settings_open);
+        assert!(!state.export_open);
+        assert!(!state.maximized);
+        assert_eq!(state.encoding, None);
+
+        assert_eq!(ChromeAction::default(), ChromeAction::None);
+        assert!(!ChromeAction::None.is_some());
+        for action in [
+            ChromeAction::OpenSearch,
+            ChromeAction::ExportPng,
+            ChromeAction::OpenSettings,
+            ChromeAction::ToggleShowHidden,
+        ] {
+            assert!(action.is_some(), "{action:?} must be a real action");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Инспектор: скрыть/показать, замок/разблокировка, иерархия групп
+    // ------------------------------------------------------------------
+
+    #[derive(Clone)]
+    enum FlagEntity {
+        Location(LocationId),
+        Note(NoteId),
+        Path(PathId),
+        Group(GroupId),
+    }
+
+    impl FlagEntity {
+        fn selection(&self) -> Selection {
+            match self {
+                Self::Location(id) => Selection::Location(id.clone()),
+                Self::Note(id) => Selection::Note(id.clone()),
+                Self::Path(id) => Selection::Path(id.clone()),
+                Self::Group(id) => Selection::Group(id.clone()),
+            }
+        }
+
+        fn hidden_flag(&self, tab: &AtlasTab) -> bool {
+            match self {
+                Self::Location(id) => {
+                    tab.project
+                        .locations
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("location must exist")
+                        .hidden
+                }
+                Self::Note(id) => {
+                    tab.project
+                        .notes
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("note must exist")
+                        .hidden
+                }
+                Self::Path(id) => {
+                    tab.project
+                        .paths
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("path must exist")
+                        .hidden
+                }
+                Self::Group(id) => {
+                    tab.project
+                        .groups
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("group must exist")
+                        .hidden
+                }
+            }
+        }
+
+        fn locked_flag(&self, tab: &AtlasTab) -> bool {
+            match self {
+                Self::Location(id) => {
+                    tab.project
+                        .locations
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("location must exist")
+                        .locked
+                }
+                Self::Note(id) => {
+                    tab.project
+                        .notes
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("note must exist")
+                        .locked
+                }
+                Self::Path(id) => {
+                    tab.project
+                        .paths
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("path must exist")
+                        .locked
+                }
+                Self::Group(id) => {
+                    tab.project
+                        .groups
+                        .iter()
+                        .find(|item| &item.id == id)
+                        .expect("group must exist")
+                        .locked
+                }
+            }
+        }
+    }
+
+    fn all_flag_entities() -> Vec<(&'static str, FlagEntity)> {
+        vec![
+            (
+                "location",
+                FlagEntity::Location(LocationId::from(DEMO_PASS_ID)),
+            ),
+            ("note", FlagEntity::Note(NoteId::from(DEMO_RUMOR_NOTE_ID))),
+            ("path", FlagEntity::Path(PathId::from(DEMO_SALT_ROAD_ID))),
+            ("group", FlagEntity::Group(GroupId::from(DEMO_GROUP_ID))),
+        ]
+    }
+
+    fn inspector_click_text(
+        ctx: &Context,
+        tab: &mut AtlasTab,
+        state: &mut InspectorState,
+        label: &str,
+    ) -> FrameOutput {
+        let (_, frame) = inspector_frame(ctx, tall_screen_input(), tab, state);
+        let pos = text_center(&frame.shapes, label);
+        click_inspector(ctx, pos, tab, state)
+    }
+
+    #[test]
+    fn inspector_hide_and_show_buttons_toggle_entities_and_history() {
+        let ctx = headless_ctx();
+        for (name, entity) in all_flag_entities() {
+            let mut tab = demo_tab(TabId::new(1));
+            let original = tab.project.clone();
+            let mut state = InspectorState::default();
+            tab.selection = entity.selection();
+            let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+            assert!(has_text(&frame.shapes, "Скрыть"), "{name}: hide button");
+            assert!(
+                has_text(&frame.shapes, "Заблокировать"),
+                "{name}: lock button"
+            );
+            assert!(
+                !has_text(&frame.shapes, "Объект скрыт"),
+                "{name}: not hidden initially"
+            );
+            assert!(
+                !has_text(&frame.shapes, "Объект заблокирован"),
+                "{name}: not locked initially"
+            );
+
+            let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Скрыть");
+            assert!(entity.hidden_flag(&tab), "{name}: hide must set hidden");
+            assert_eq!(
+                tab.selection,
+                Selection::None,
+                "{name}: hidden object must be dropped from selection"
+            );
+            assert_eq!(
+                tab.history.undo_len(),
+                1,
+                "{name}: hide must be recorded in history"
+            );
+
+            tab.selection = entity.selection();
+            let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+            assert!(
+                has_text(&frame.shapes, "Объект скрыт"),
+                "{name}: hidden info card"
+            );
+            assert!(has_text(&frame.shapes, "Показать"), "{name}: show button");
+            assert!(
+                has_text(&frame.shapes, "Заблокировать"),
+                "{name}: lock button while hidden"
+            );
+            assert!(
+                !has_text(&frame.shapes, "Скрыть"),
+                "{name}: hide label replaced by show"
+            );
+
+            let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Показать");
+            assert!(!entity.hidden_flag(&tab), "{name}: show must clear hidden");
+            assert_eq!(
+                tab.selection,
+                entity.selection(),
+                "{name}: shown object stays selected"
+            );
+            assert_eq!(tab.project, original, "{name}: show restores project");
+            assert_eq!(
+                tab.history.undo_len(),
+                2,
+                "{name}: show must be recorded in history"
+            );
+            let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+            assert!(has_text(&frame.shapes, "Скрыть"));
+            assert!(!has_text(&frame.shapes, "Объект скрыт"));
+        }
+    }
+
+    #[test]
+    fn inspector_lock_and_unlock_enforce_readonly_fields_for_entities() {
+        let ctx = headless_ctx();
+        for (name, entity) in all_flag_entities() {
+            let mut tab = demo_tab(TabId::new(1));
+            let original = tab.project.clone();
+            let mut state = InspectorState::default();
+            tab.selection = entity.selection();
+            let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+            let editable = input_field_rects(&frame.shapes);
+            assert!(
+                !editable.is_empty(),
+                "{name}: editable fields must render before lock"
+            );
+
+            let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Заблокировать");
+            assert!(entity.locked_flag(&tab), "{name}: lock must set locked");
+            assert_eq!(tab.history.undo_len(), 1, "{name}: lock recorded");
+            let locked_project = tab.project.clone();
+            let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+            assert!(
+                has_text(&frame.shapes, "Объект заблокирован"),
+                "{name}: locked info card"
+            );
+            assert!(
+                has_text_containing(&frame.shapes, "Поля только для чтения"),
+                "{name}: readonly hint"
+            );
+            assert!(
+                has_text(&frame.shapes, "Разблокировать"),
+                "{name}: unlock button"
+            );
+            assert!(
+                has_text(&frame.shapes, "Скрыть"),
+                "{name}: hide still available while locked"
+            );
+            assert!(
+                input_field_rects(&frame.shapes).len() < editable.len(),
+                "{name}: editable text fields must become readonly while locked"
+            );
+            let readonly_rects =
+                painted_rects_with_fill(&frame.shapes, palette().input_bg_readonly);
+            let readonly_field = readonly_rects
+                .iter()
+                .copied()
+                .find(|rect| rect.width() > 100.0)
+                .unwrap_or_else(|| panic!("{name}: readonly fields must be painted"));
+            let title_text = match &entity {
+                FlagEntity::Location(_) => "Старый перевал",
+                FlagEntity::Note(_) => "Слух из таверны",
+                FlagEntity::Path(_) => "Соляной тракт",
+                FlagEntity::Group(_) => "Северный путь",
+            };
+            let readonly_fill = palette().input_bg_readonly;
+            let _ = text_inside_field_matching(&frame.shapes, title_text, |painted| {
+                painted == readonly_fill
+            });
+
+            // Клик и ввод текста в заблокированное поле не меняют проект.
+            let _ = click_inspector(&ctx, readonly_field.center(), &mut tab, &mut state);
+            let _ = inspector_frame(
+                &ctx,
+                raw_events_tall(vec![text_event("Взлом")]),
+                &mut tab,
+                &mut state,
+            );
+            assert_eq!(
+                tab.project, locked_project,
+                "{name}: locked object must ignore editing"
+            );
+            assert!(
+                !state.commit_pending(&mut tab),
+                "{name}: no draft may exist for a locked object"
+            );
+            assert_eq!(
+                tab.history.undo_len(),
+                1,
+                "{name}: rejected edit must not add history"
+            );
+
+            let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Разблокировать");
+            assert!(
+                !entity.locked_flag(&tab),
+                "{name}: unlock must clear locked"
+            );
+            assert_eq!(
+                tab.project, original,
+                "{name}: unlock restores original project"
+            );
+            assert_eq!(tab.history.undo_len(), 2, "{name}: unlock recorded");
+            let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+            assert!(!has_text(&frame.shapes, "Объект заблокирован"));
+            assert!(
+                input_field_rects(&frame.shapes).len() == editable.len(),
+                "{name}: editable fields must return after unlock"
+            );
+        }
+    }
+
+    #[test]
+    fn inspector_reports_inherited_group_lock_and_hidden_hints() {
+        let ctx = headless_ctx();
+        let mut project = demo_project();
+        let group_id = GroupId::from(DEMO_GROUP_ID);
+        project
+            .groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .expect("demo group")
+            .locked = true;
+        let mut tab = AtlasTab::with_project(TabId::new(1), project);
+        tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+        let mut state = InspectorState::default();
+
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Объект заблокирован"));
+        assert!(
+            has_text_containing(
+                &frame.shapes,
+                "Замок унаследован от группы «Северный путь»."
+            ),
+            "inherited lock hint must name the group"
+        );
+        assert!(has_text(&frame.shapes, "Разблокировать"));
+        assert!(input_field_rects(&frame.shapes).is_empty());
+        let pass = tab
+            .project
+            .locations
+            .iter()
+            .find(|location| location.id.as_str() == DEMO_PASS_ID)
+            .expect("pass location");
+        assert!(effective_location_locked(&tab.project, pass));
+
+        // «Разблокировать» у участника снимает наследованный замок группы.
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Разблокировать");
+        let group = tab
+            .project
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .expect("demo group");
+        assert!(!group.locked, "effective unlock must clear the group lock");
+        let pass = tab
+            .project
+            .locations
+            .iter()
+            .find(|location| location.id.as_str() == DEMO_PASS_ID)
+            .expect("pass location");
+        assert!(!effective_location_locked(&tab.project, pass));
+        assert_eq!(tab.history.undo_len(), 1);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(!has_text(&frame.shapes, "Объект заблокирован"));
+
+        // Скрытая группа делает участника эффективно скрытым.
+        let group = tab
+            .project
+            .groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .expect("demo group");
+        group.hidden = true;
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(
+            has_text(&frame.shapes, "Объект скрыт"),
+            "inherited hidden must show hidden card"
+        );
+        assert!(
+            has_text_containing(&frame.shapes, "Скрыто группой «Северный путь»."),
+            "inherited hidden hint must name the group"
+        );
+        assert!(has_text(&frame.shapes, "Показать"));
+        let pass = tab
+            .project
+            .locations
+            .iter()
+            .find(|location| location.id.as_str() == DEMO_PASS_ID)
+            .expect("pass location");
+        assert!(!pass.hidden, "own hidden flag stays false");
+        assert!(effective_location_hidden(&tab.project, pass));
+
+        // «Показать» у участника снимает наследованное скрытие группы.
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Показать");
+        let group = tab
+            .project
+            .groups
+            .iter()
+            .find(|group| group.id == group_id)
+            .expect("demo group");
+        assert!(
+            !group.hidden,
+            "effective show must clear the group hidden flag"
+        );
+        let pass = tab
+            .project
+            .locations
+            .iter()
+            .find(|location| location.id.as_str() == DEMO_PASS_ID)
+            .expect("pass location");
+        assert!(!effective_location_hidden(&tab.project, pass));
+        assert_eq!(tab.history.undo_len(), 2);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(!has_text(&frame.shapes, "Объект скрыт"));
+    }
+
+    // ------------------------------------------------------------------
+    // Инспектор группы: выбор родителя без циклов и цепочка родителей
+    // ------------------------------------------------------------------
+
+    fn nested_groups_project() -> Project {
+        let mut project = demo_project();
+        project.groups.push(Group {
+            id: GroupId::from("grp-outer"),
+            name: "Внешняя".to_owned(),
+            color: GroupColor::Gold,
+            parent_id: None,
+            hidden: false,
+            locked: false,
+        });
+        project.groups.push(Group {
+            id: GroupId::from("grp-mid"),
+            name: "Средняя".to_owned(),
+            color: GroupColor::Mint,
+            parent_id: Some(GroupId::from("grp-outer")),
+            hidden: false,
+            locked: false,
+        });
+        project.groups.push(Group {
+            id: GroupId::from("grp-inner"),
+            name: "Внутренняя".to_owned(),
+            color: GroupColor::Rose,
+            parent_id: Some(GroupId::from("grp-mid")),
+            hidden: false,
+            locked: false,
+        });
+        for location in &mut project.locations {
+            if location.id.as_str() == DEMO_PASS_ID {
+                location.group_id = Some(GroupId::from("grp-inner"));
+            }
+        }
+        project
+    }
+
+    fn open_parent_combo(
+        ctx: &Context,
+        tab: &mut AtlasTab,
+        state: &mut InspectorState,
+        selected_text: &str,
+        popup_marker: &str,
+    ) -> FrameOutput {
+        let (_, frame) = inspector_frame(ctx, tall_screen_input(), tab, state);
+        let field = input_field_rect_for_text(&frame.shapes, selected_text)
+            .unwrap_or_else(|| panic!("parent combo «{selected_text}» must be an input field"));
+        let pos = field.center();
+        let _ = inspector_frame(
+            ctx,
+            raw_events_tall(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, true),
+            ]),
+            tab,
+            state,
+        );
+        let _ = inspector_frame(
+            ctx,
+            raw_events_tall(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, false),
+            ]),
+            tab,
+            state,
+        );
+        for _ in 0..8 {
+            let (_, frame) = inspector_frame(ctx, tall_screen_input(), tab, state);
+            if has_text(&frame.shapes, popup_marker) {
+                return frame;
+            }
+        }
+        panic!("parent combo popup must paint «{popup_marker}»");
+    }
+
+    fn click_inside_inspector(
+        ctx: &Context,
+        pos: Pos2,
+        tab: &mut AtlasTab,
+        state: &mut InspectorState,
+    ) -> FrameOutput {
+        let _ = inspector_frame(
+            ctx,
+            raw_events_tall(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, true),
+            ]),
+            tab,
+            state,
+        );
+        inspector_frame(
+            ctx,
+            raw_events_tall(vec![
+                Event::PointerMoved(pos),
+                pointer_button_event(pos, false),
+            ]),
+            tab,
+            state,
+        )
+        .1
+    }
+
+    #[test]
+    fn inspector_group_parent_selector_prevents_cycles_and_chain_opens_parent() {
+        let ctx = headless_ctx();
+        let project = nested_groups_project();
+        let mut tab = AtlasTab::with_project(TabId::new(1), project);
+        tab.selection = Selection::Group(GroupId::from("grp-inner"));
+        let mut state = InspectorState::default();
+
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        for expected in [
+            "Иерархия групп",
+            "Родительская группа",
+            "Цепочка родителей",
+            "Внешняя",
+            "Средняя",
+            "Внутренняя",
+            "Текущая группа",
+        ] {
+            assert!(
+                has_text(&frame.shapes, expected),
+                "group hierarchy must paint «{expected}»"
+            );
+        }
+        let open_links = text_centers(&frame.shapes, "Нажмите, чтобы открыть");
+        assert_eq!(
+            open_links.len(),
+            2,
+            "root and middle parent chain rows must be clickable"
+        );
+        let outer_y = text_centers(&frame.shapes, "Внешняя")
+            .into_iter()
+            .filter(|pos| open_links.iter().any(|link| (link.y - pos.y).abs() < 40.0))
+            .map(|pos| pos.y)
+            .fold(f32::INFINITY, f32::min);
+        let mid_y = text_centers(&frame.shapes, "Средняя")
+            .into_iter()
+            .filter(|pos| open_links.iter().any(|link| (link.y - pos.y).abs() < 40.0))
+            .map(|pos| pos.y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            outer_y < mid_y,
+            "parent chain must go from root to current group"
+        );
+
+        // Открываем выбор родителя у «Внутренней»: потомки/сама группа исключены.
+        let (_, before) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        let frame = open_parent_combo(&ctx, &mut tab, &mut state, "Средняя", "Без родителя");
+        assert!(
+            count_text(&frame.shapes, "Без родителя")
+                == count_text(&before.shapes, "Без родителя") + 1,
+            "parent selector must offer «Без родителя» inside popup"
+        );
+        for option in ["Внешняя", "Средняя", "Северный путь"] {
+            assert_eq!(
+                count_text(&frame.shapes, option),
+                count_text(&before.shapes, option) + 1,
+                "parent selector must offer «{option}» inside popup"
+            );
+        }
+        assert_eq!(
+            count_text(&frame.shapes, "Внутренняя"),
+            count_text(&before.shapes, "Внутренняя"),
+            "group itself must not be offered as its own parent"
+        );
+
+        // Выбираем «Внешняя» как нового родителя.
+        let option_pos = new_text_center(&before.shapes, &frame.shapes, "Внешняя");
+        let _ = click_inside_inspector(&ctx, option_pos, &mut tab, &mut state);
+        let inner = tab
+            .project
+            .groups
+            .iter()
+            .find(|group| group.id.as_str() == "grp-inner")
+            .expect("inner group");
+        assert_eq!(inner.parent_id, Some(GroupId::from("grp-outer")));
+        assert_eq!(tab.history.undo_len(), 1);
+        assert_eq!(tab.selection, Selection::Group(GroupId::from("grp-inner")));
+
+        // Цепочка родителей стала короче: Внешняя -> Внутренняя.
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert_eq!(
+            text_centers(&frame.shapes, "Нажмите, чтобы открыть").len(),
+            1,
+            "only the outer parent remains clickable in the chain"
+        );
+        assert!(
+            !has_text(&frame.shapes, "Средняя"),
+            "middle group must disappear from combo and chain after reparenting"
+        );
+        assert!(has_text(&frame.shapes, "Внешняя"));
+        assert!(has_text(&frame.shapes, "Внутренняя"));
+
+        // Клик по родителю в цепочке открывает его свойства.
+        let chain_outer_y = text_centers(&frame.shapes, "Внешняя")
+            .into_iter()
+            .map(|pos| pos.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let chain_outer = text_centers(&frame.shapes, "Внешняя")
+            .into_iter()
+            .find(|pos| (pos.y - chain_outer_y).abs() < 0.01)
+            .expect("outer chain row");
+        let _ = click_inside_inspector(&ctx, chain_outer, &mut tab, &mut state);
+        assert_eq!(
+            tab.selection,
+            Selection::Group(GroupId::from("grp-outer")),
+            "clicking a parent chain row must open that group"
+        );
+        assert_eq!(
+            tab.history.undo_len(),
+            1,
+            "chain navigation is not a mutation"
+        );
+
+        // У корневой «Внешней» в списке родителей нет её потомков (цикл запрещён).
+        let (_, before) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        let frame = open_parent_combo(&ctx, &mut tab, &mut state, "Без родителя", "Северный путь");
+        assert_eq!(
+            count_text(&frame.shapes, "Без родителя"),
+            count_text(&before.shapes, "Без родителя") + 1,
+            "root can be offered «Без родителя»"
+        );
+        assert_eq!(
+            count_text(&frame.shapes, "Северный путь"),
+            count_text(&before.shapes, "Северный путь") + 1,
+            "root selector must offer the non-descendant group"
+        );
+        for descendant in ["Средняя", "Внутренняя"] {
+            assert_eq!(
+                count_text(&frame.shapes, descendant),
+                count_text(&before.shapes, descendant),
+                "descendant «{descendant}» must not be offered as parent of its ancestor"
+            );
+        }
+        assert_eq!(
+            count_text(&frame.shapes, "Внешняя"),
+            count_text(&before.shapes, "Внешняя"),
+            "group itself must not be offered as parent"
+        );
+
+        // Заблокированная группа: выбор родителя только для чтения + подсказка.
+        let mut tab = AtlasTab::with_project(TabId::new(1), nested_groups_project());
+        let inner = tab
+            .project
+            .groups
+            .iter_mut()
+            .find(|group| group.id.as_str() == "grp-inner")
+            .expect("inner group");
+        inner.parent_id = Some(GroupId::from("grp-outer"));
+        inner.locked = true;
+        tab.selection = Selection::Group(GroupId::from("grp-inner"));
+        let mut state = InspectorState::default();
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Объект заблокирован"));
+        assert!(
+            has_text_containing(&frame.shapes, "Группа заблокирована"),
+            "locked group parent hint must be painted"
+        );
+        assert!(input_field_rect_for_text(&frame.shapes, "Внешняя").is_none());
+        assert!(
+            !text_centers(&frame.shapes, "Внешняя").is_empty(),
+            "readonly parent text must still be painted"
+        );
+        assert!(!has_text(&frame.shapes, "Без родителя"));
+    }
+
+    // ------------------------------------------------------------------
+    // Настройки: ползунок AVIF, три шаблона, возврат изменений, размер
+    // ------------------------------------------------------------------
+
+    fn settings_frame(
+        ctx: &Context,
+        input: RawInput,
+        open: &mut bool,
+        settings: &mut AppSettings,
+    ) -> (bool, FrameOutput) {
+        run_ui_frame(ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), open, settings)
+        })
+    }
+
+    fn settings_frames(ctx: &Context, count: usize, open: &mut bool, settings: &mut AppSettings) {
+        for _ in 0..count {
+            let _ = settings_frame(ctx, screen_input(), open, settings);
+        }
+    }
+
+    fn slider_track(shapes: &[egui::epaint::ClippedShape]) -> (Pos2, Pos2) {
+        let mut found: Option<(Pos2, Pos2, f32)> = None;
+        let mut segments = Vec::new();
+        for clipped in shapes {
+            visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::LineSegment { points, stroke } = shape {
+                    segments.push((stroke.width, stroke.color, points[0], points[1]));
+                    if (stroke.width - 4.0).abs() < 0.01 && (points[0].y - points[1].y).abs() < 0.01
+                    {
+                        let width = (points[1].x - points[0].x).abs();
+                        if found.is_none_or(|(_, _, best)| width > best) {
+                            found = Some((points[0], points[1], width));
+                        }
+                    }
+                }
+            });
+        }
+        found.map(|(a, b, _)| (a, b)).unwrap_or_else(|| {
+            panic!("AVIF quality slider track must be painted; segments: {segments:?}")
+        })
+    }
+
+    #[test]
+    fn settings_dialog_renders_avif_quality_and_three_templates() {
+        let ctx = headless_ctx();
+        let mut open = true;
+        let mut settings = AppSettings::default();
+        assert_eq!(DEFAULT_AVIF_QUALITY, 75);
+        assert_eq!(settings.avif_quality, DEFAULT_AVIF_QUALITY);
+        assert_eq!(settings.path_templates, default_path_templates());
+        assert_eq!(PATH_TEMPLATE_NAMES, ["Дорога", "Тропа", "Тайная тропа"]);
+        assert_eq!(settings.selected_path_template, 0);
+        settings_frames(&ctx, 2, &mut open, &mut settings);
+        let (changed, frame) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        assert!(!changed, "idle frame must not report settings changes");
+        assert!(open);
+        for expected in [
+            "Настройки",
+            "Изображения",
+            "Качество AVIF",
+            "75",
+            "Шаблоны путей",
+            "Дорога",
+            "Тропа",
+            "Тайная тропа",
+            "Изгибистая",
+            "Гибкая",
+            "Угловая",
+            "По картинке",
+            "активный",
+            "В обе стороны",
+        ] {
+            assert!(
+                has_text_containing(&frame.shapes, expected),
+                "settings dialog must paint «{expected}»"
+            );
+        }
+        assert_eq!(count_text(&frame.shapes, "В обе стороны"), 3);
+        assert_eq!(count_text(&frame.shapes, "По картинке"), 3);
+        assert!(!has_text(&frame.shapes, "В обход"));
+        assert_eq!(count_text(&frame.shapes, "активный"), 1);
+
+        // Закрытый диалог ничего не рисует и не сообщает об изменениях.
+        let mut closed = false;
+        let mut untouched = AppSettings::default();
+        let (changed, frame) = settings_frame(&ctx, screen_input(), &mut closed, &mut untouched);
+        assert!(!changed);
+        assert!(!has_text(&frame.shapes, "Настройки"));
+        assert_eq!(untouched, AppSettings::default());
+    }
+
+    #[test]
+    fn settings_dialog_avif_slider_covers_range_clamps_and_reports_changes() {
+        let ctx = headless_ctx();
+        let mut open = true;
+        let mut settings = AppSettings::default();
+        settings_frames(&ctx, 2, &mut open, &mut settings);
+        let (_, frame) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        let (left, right) = slider_track(&frame.shapes);
+        assert!(right.x > left.x + 40.0, "slider track must be wide enough");
+        let y = left.y;
+
+        let results = click_with(&ctx, pos2(left.x, y), |ctx| {
+            show_settings_dialog(ctx, &mut open, &mut settings)
+        });
+        assert!(
+            results.iter().any(|changed| *changed),
+            "slider change must be reported"
+        );
+        assert_eq!(settings.avif_quality, 1, "far left must clamp to 1");
+        assert_eq!(results.last(), Some(&false), "settled frame has no change");
+
+        let results = click_with(&ctx, pos2(right.x, y), |ctx| {
+            show_settings_dialog(ctx, &mut open, &mut settings)
+        });
+        assert!(results.iter().any(|changed| *changed));
+        assert_eq!(settings.avif_quality, 100, "far right must clamp to 100");
+
+        for t in [0.25_f32, 0.75] {
+            let x = left.x + (right.x - left.x) * t;
+            let _ = click_with(&ctx, pos2(x, y), |ctx| {
+                show_settings_dialog(ctx, &mut open, &mut settings)
+            });
+            let expected = (1.0 + t * 99.0).round() as u8;
+            assert_eq!(settings.avif_quality, expected, "slider at t={t}");
+        }
+
+        // Перетаскивание за пределы трека ограничивает значение 1..=100.
+        let (left, right) = {
+            let (_, frame) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+            slider_track(&frame.shapes)
+        };
+        let start = pos2((left.x + right.x) * 0.5, y);
+        let far_right = pos2(right.x + 300.0, y);
+        let mut input = screen_input();
+        input.events = vec![Event::PointerMoved(start)];
+        run_ui_cleared(&ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), &mut open, &mut settings);
+        });
+        let mut input = screen_input();
+        input.events = vec![
+            Event::PointerMoved(start),
+            pointer_button_event(start, true),
+        ];
+        run_ui_cleared(&ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), &mut open, &mut settings);
+        });
+        let mut input = screen_input();
+        input.events = vec![Event::PointerMoved(far_right)];
+        let changed = run_ui_cleared(&ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), &mut open, &mut settings)
+        });
+        assert!(changed, "drag must report change");
+        assert_eq!(
+            settings.avif_quality, 100,
+            "drag beyond right edge clamps to 100"
+        );
+        let mut input = screen_input();
+        input.events = vec![pointer_button_event(far_right, false)];
+        run_ui_cleared(&ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), &mut open, &mut settings);
+        });
+
+        let far_left = pos2(left.x - 300.0, y);
+        let mut input = screen_input();
+        input.events = vec![
+            Event::PointerMoved(pos2(right.x, y)),
+            pointer_button_event(pos2(right.x, y), true),
+        ];
+        run_ui_cleared(&ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), &mut open, &mut settings);
+        });
+        let mut input = screen_input();
+        input.events = vec![Event::PointerMoved(far_left)];
+        let changed = run_ui_cleared(&ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), &mut open, &mut settings)
+        });
+        assert!(changed);
+        assert_eq!(
+            settings.avif_quality, 1,
+            "drag beyond left edge clamps to 1"
+        );
+        let mut input = screen_input();
+        input.events = vec![pointer_button_event(far_left, false)];
+        run_ui_cleared(&ctx, input, |ui| {
+            show_settings_dialog(ui.ctx(), &mut open, &mut settings);
+        });
+
+        // Некорректные значения нормализуются при отрисовке и возвращаются как изменение.
+        settings.avif_quality = 0;
+        let (changed, _) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        assert!(changed);
+        assert_eq!(settings.avif_quality, 1);
+        let (changed, _) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        assert!(!changed);
+        settings.avif_quality = 200;
+        let (changed, _) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        assert!(changed);
+        assert_eq!(settings.avif_quality, 100);
+        assert!(open);
+    }
+
+    #[test]
+    fn settings_dialog_template_toggles_and_combo_edits_are_returned() {
+        let ctx = headless_ctx();
+        // Высокая модалка, чтобы все три карточки шаблонов были в видимой области.
+        restore_modal_sizes(
+            &ctx,
+            &SavedModalSizes {
+                settings: Some([760.0, 868.0]),
+                ..SavedModalSizes::default()
+            },
+        );
+        let mut open = true;
+        let mut settings = AppSettings::default();
+        settings_frames(&ctx, 2, &mut open, &mut settings);
+        let (_, frame) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        let mut toggles = text_centers(&frame.shapes, "В обе стороны");
+        toggles.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(toggles.len(), 3);
+        for (index, pos) in toggles.iter().enumerate() {
+            let results = click_with(&ctx, *pos, |ctx| {
+                show_settings_dialog(ctx, &mut open, &mut settings)
+            });
+            assert!(
+                results.iter().any(|changed| *changed),
+                "toggle {index} must report a settings change: results={results:?} pos={pos:?} templates={:?}",
+                settings.path_templates
+            );
+            assert!(
+                settings.path_templates[index].bidirectional,
+                "template {index} must become bidirectional"
+            );
+            for (other, template) in settings.path_templates.iter().enumerate() {
+                assert_eq!(
+                    template.bidirectional,
+                    other <= index,
+                    "only edited templates change on toggle {index}"
+                );
+            }
+        }
+        let (changed, _) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        assert!(!changed);
+        assert!(settings.path_templates.iter().all(|t| t.bidirectional));
+
+        // Комбобокс вида первого шаблона: Дорога -> Тропа.
+        let (_, before) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        let before_tropa = count_text(&before.shapes, "Тропа");
+        let field = input_field_rect_for_text(&before.shapes, "Дорога")
+            .expect("first template kind combo must be an input field");
+        let _ = click_with(&ctx, field.center(), |ctx| {
+            show_settings_dialog(ctx, &mut open, &mut settings)
+        });
+        let mut popup_frame = None;
+        for _ in 0..8 {
+            let (_, frame) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+            if count_text(&frame.shapes, "Тропа") > before_tropa {
+                popup_frame = Some(frame);
+                break;
+            }
+        }
+        let popup_frame = popup_frame.expect("template kind combo popup must open");
+        let option_pos = new_text_center(&before.shapes, &popup_frame.shapes, "Тропа");
+        let results = click_with(&ctx, option_pos, |ctx| {
+            show_settings_dialog(ctx, &mut open, &mut settings)
+        });
+        assert!(results.iter().any(|changed| *changed));
+        assert_eq!(settings.path_templates[0].kind, PathKind::Trail);
+        assert_eq!(settings.path_templates[1].kind, PathKind::Trail);
+        assert_eq!(settings.path_templates[2].kind, PathKind::Secret);
+
+        // Выбранный шаблон отражается бейджем «активный» на его карточке.
+        settings.selected_path_template = 0;
+        let (_, frame) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        assert_eq!(count_text(&frame.shapes, "активный"), 1);
+        let active_y0 = text_centers(&frame.shapes, "активный")[0].y;
+        settings.selected_path_template = 2;
+        settings.path_templates[0].kind = PathKind::Secret;
+        settings.path_templates[0].shape = PathShape::Angular;
+        settings.path_templates[0].routing = PathRouting::Around;
+        let (changed, frame) = settings_frame(&ctx, screen_input(), &mut open, &mut settings);
+        assert!(!changed, "programmatic settings are not a UI change");
+        assert_eq!(count_text(&frame.shapes, "активный"), 1);
+        let active_y2 = text_centers(&frame.shapes, "активный")[0].y;
+        assert!(
+            active_y2 > active_y0 + 50.0,
+            "active badge must move to the third template card"
+        );
+        assert!(has_text(&frame.shapes, "Угловая"));
+        assert!(has_text(&frame.shapes, "В обход"));
+        assert!(has_text_containing(&frame.shapes, "Тайная тропа"));
+    }
+
+    #[test]
+    fn settings_dialog_resizes_clamps_and_persists_via_modal_sizes_helpers() {
+        let ctx = headless_ctx();
+        let id = "gridmap_settings_dialog";
+        let mut open = true;
+        let mut settings = AppSettings::default();
+        settings_frames(&ctx, 2, &mut open, &mut settings);
+        let rect0 = qa_modal_area_rect(&ctx, id);
+        let size0 = qa_modal_surface_size(&ctx, id);
+        assert!((size0.x - 560.0).abs() <= 0.5, "default width {}", size0.x);
+        assert!((size0.y - 460.0).abs() <= 0.5, "default height {}", size0.y);
+        assert_eq!(qa_modal_stored_size(&ctx, id), None);
+
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect0),
+            vec2(40.0, 30.0),
+            &mut |ctx| {
+                let _ = show_settings_dialog(ctx, &mut open, &mut settings);
+            },
+        );
+        let stored = qa_modal_stored_size(&ctx, id).expect("settings size must be stored");
+        assert!((stored.x - 640.0).abs() <= 0.5 && (stored.y - 520.0).abs() <= 0.5);
+        let captured = capture_modal_sizes(&ctx);
+        let captured_settings = captured.settings.expect("captured settings size");
+        assert!((captured_settings[0] - 640.0).abs() <= 0.5);
+        assert!((captured_settings[1] - 520.0).abs() <= 0.5);
+
+        // Кламп min 420×340.
+        let rect1 = qa_modal_area_rect(&ctx, id);
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect1),
+            vec2(-2000.0, -2000.0),
+            &mut |ctx| {
+                let _ = show_settings_dialog(ctx, &mut open, &mut settings);
+            },
+        );
+        let stored_min = qa_modal_stored_size(&ctx, id).expect("min size stored");
+        assert!((stored_min.x - 420.0).abs() <= 0.5 && (stored_min.y - 340.0).abs() <= 0.5);
+        let size_min = qa_modal_surface_size(&ctx, id);
+        assert!((size_min.x - 420.0).abs() <= 0.5 && (size_min.y - 340.0).abs() <= 0.5);
+
+        // Кламп max: экран минус 32 px с каждой стороны.
+        let rect_min = qa_modal_area_rect(&ctx, id);
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect_min),
+            vec2(4000.0, 4000.0),
+            &mut |ctx| {
+                let _ = show_settings_dialog(ctx, &mut open, &mut settings);
+            },
+        );
+        let stored_max = qa_modal_stored_size(&ctx, id).expect("max size stored");
+        assert!((stored_max.x - 1408.0).abs() <= 0.5 && (stored_max.y - 868.0).abs() <= 0.5);
+        let size_max = qa_modal_surface_size(&ctx, id);
+        assert!((size_max.x - 1408.0).abs() <= 0.5 && (size_max.y - 868.0).abs() <= 0.5);
+
+        // Esc закрывает растянутый диалог; повторное открытие держит размер.
+        let closed_flag = send_events(&ctx, vec![escape_event()], |ctx| {
+            show_settings_dialog(ctx, &mut open, &mut settings)
+        });
+        assert!(!closed_flag);
+        assert!(!open, "Esc must close settings dialog");
+        open = true;
+        settings_frames(&ctx, 2, &mut open, &mut settings);
+        let reopened = qa_modal_surface_size(&ctx, id);
+        assert!(
+            (reopened.x - 1408.0).abs() <= 0.5 && (reopened.y - 868.0).abs() <= 0.5,
+            "reopened settings dialog must keep size: {reopened:?}"
+        );
+
+        // Крестик закрывает диалог.
+        let rect = qa_modal_area_rect(&ctx, id);
+        let close = pos2(rect.right() - 39.0, rect.top() + 39.0);
+        qa_click_at(&ctx, close, &mut |ctx| {
+            let _ = show_settings_dialog(ctx, &mut open, &mut settings);
+        });
+        assert!(!open, "title bar close button must close settings dialog");
+
+        // Восстановление размера в свежем контексте через restore_modal_sizes.
+        let ctx2 = headless_ctx();
+        let saved = SavedModalSizes {
+            settings: Some([600.0, 520.0]),
+            ..SavedModalSizes::default()
+        };
+        restore_modal_sizes(&ctx2, &saved);
+        let mut open2 = true;
+        let mut settings2 = AppSettings::default();
+        settings_frames(&ctx2, 2, &mut open2, &mut settings2);
+        let restored = qa_modal_surface_size(&ctx2, id);
+        assert!((restored.x - 600.0).abs() <= 0.5 && (restored.y - 520.0).abs() <= 0.5);
+        let captured2 = capture_modal_sizes(&ctx2)
+            .settings
+            .expect("captured restored size");
+        assert!((captured2[0] - 600.0).abs() <= 0.5 && (captured2[1] - 520.0).abs() <= 0.5);
+    }
+
+    #[test]
+    fn modal_size_helpers_capture_restore_six_dialogs_and_reject_invalid() {
+        let expected = SavedModalSizes {
+            save_dialog: Some([600.0, 500.0]),
+            shortcuts: Some([600.0, 400.0]),
+            about: Some([480.0, 280.0]),
+            settings: Some([620.0, 520.0]),
+            export: Some([480.0, 340.0]),
+            restore: Some([580.0, 380.0]),
+        };
+        let ids = [
+            ("gridmap_save_dialog", 600.0_f32, 500.0_f32),
+            ("gridmap_shortcuts_dialog", 600.0, 400.0),
+            ("gridmap_about_dialog", 480.0, 280.0),
+            ("gridmap_settings_dialog", 620.0, 520.0),
+            ("gridmap_export_dialog", 480.0, 340.0),
+            ("gridmap_recovery_dialog", 580.0, 380.0),
+        ];
+        assert_eq!(SavedModalSizes::default().save_dialog, None);
+        assert_eq!(SavedModalSizes::default().restore, None);
+
+        let ctx = headless_ctx();
+        restore_modal_sizes(&ctx, &expected);
+        for (id, width, height) in ids {
+            assert_eq!(
+                qa_modal_stored_size(&ctx, id),
+                Some(vec2(width, height)),
+                "restore_modal_sizes must seed {id}"
+            );
+        }
+        assert_eq!(capture_modal_sizes(&ctx), expected);
+
+        let invalid = SavedModalSizes {
+            save_dialog: Some([f32::NAN, 500.0]),
+            shortcuts: Some([500.0, f32::INFINITY]),
+            about: Some([-10.0, 200.0]),
+            settings: Some([0.0, 0.0]),
+            export: None,
+            restore: Some([300.0, -5.0]),
+        };
+        restore_modal_sizes(&ctx, &invalid);
+        for (id, _, _) in ids {
+            assert_eq!(
+                qa_modal_stored_size(&ctx, id),
+                None,
+                "invalid or missing size must clear {id}"
+            );
+        }
+        assert_eq!(capture_modal_sizes(&ctx), SavedModalSizes::default());
+
+        let mut mixed = SavedModalSizes {
+            save_dialog: Some([600.0, 500.0]),
+            shortcuts: Some([f32::NAN, 1.0]),
+            about: Some([300.0, f32::INFINITY]),
+            settings: Some([-1.0, 200.0]),
+            export: Some([0.0, 0.0]),
+            restore: Some([580.0, 380.0]),
+        };
+        mixed.sanitize();
+        assert_eq!(mixed.save_dialog, Some([600.0, 500.0]));
+        assert_eq!(mixed.shortcuts, None);
+        assert_eq!(mixed.about, None);
+        assert_eq!(mixed.settings, None);
+        assert_eq!(mixed.export, None);
+        assert_eq!(mixed.restore, Some([580.0, 380.0]));
+    }
+
+    // ------------------------------------------------------------------
+    // Диалоги восстановления и экспорта PNG
+    // ------------------------------------------------------------------
+
+    fn recovery_entries(count: usize) -> Vec<RecoveryEntry> {
+        let mut entries = vec![
+            RecoveryEntry {
+                id: "tab-1".to_owned(),
+                title: "Черновик №1".to_owned(),
+                source_path: Some(PathBuf::from("atlas-one.gridmap")),
+                saved_at: "2027-01-01T12:00:00Z".to_owned(),
+                recovery_file: PathBuf::from("recovery/tab-1.gridmap"),
+            },
+            RecoveryEntry {
+                id: "tab-2".to_owned(),
+                title: "Третий атлас".to_owned(),
+                source_path: Some(PathBuf::from("atlas-three.gridmap")),
+                saved_at: "2027-01-01T13:00:00Z".to_owned(),
+                recovery_file: PathBuf::from("recovery/tab-2.gridmap"),
+            },
+            RecoveryEntry {
+                id: "tab-3".to_owned(),
+                title: "   ".to_owned(),
+                source_path: None,
+                saved_at: String::new(),
+                recovery_file: PathBuf::from("recovery/tab-3.gridmap"),
+            },
+        ];
+        while entries.len() < count {
+            let index = entries.len() + 1;
+            entries.push(RecoveryEntry {
+                id: format!("tab-{index}"),
+                title: format!(
+                    "Длинный заголовок несохранённого атласа номер {index} с продолжением"
+                ),
+                source_path: Some(PathBuf::from(format!("folder/atlas-{index}.gridmap"))),
+                saved_at: "2027-01-01T14:00:00Z".to_owned(),
+                recovery_file: PathBuf::from(format!("recovery/tab-{index}.gridmap")),
+            });
+        }
+        entries
+    }
+
+    #[test]
+    fn recovery_dialog_lists_entries_and_returns_restore_or_discard() {
+        let ctx = headless_ctx();
+        assert_eq!(
+            show_recovery_dialog(&ctx, &[]),
+            RecoveryChoice::None,
+            "empty recovery list must not show a dialog"
+        );
+        let (choice, empty_frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_recovery_dialog(ui.ctx(), &[])
+        });
+        assert_eq!(choice, RecoveryChoice::None);
+        assert!(!has_text(
+            &empty_frame.shapes,
+            "Восстановить несохранённые атласы?"
+        ));
+
+        let ctx = headless_ctx();
+        let entries = recovery_entries(2);
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| show_recovery_dialog(ctx, &entries));
+        }
+        let (choice, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_recovery_dialog(ui.ctx(), &entries)
+        });
+        assert_eq!(choice, RecoveryChoice::None);
+        for expected in [
+            "Восстановить несохранённые атласы?",
+            "Черновик №1",
+            "Третий атлас",
+            "atlas-one.gridmap",
+            "atlas-three.gridmap",
+            "Автосохранение: 2027-01-01T12:00:00Z",
+            "Автосохранение: 2027-01-01T13:00:00Z",
+            "Восстановить все",
+            "Удалить снимки",
+        ] {
+            assert!(
+                has_text(&frame.shapes, expected),
+                "recovery dialog must paint «{expected}»; painted: {:?}",
+                text_shape_positions(&frame.shapes)
+                    .into_iter()
+                    .map(|shape| shape.text)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let saved_labels: Vec<String> = text_shape_positions(&frame.shapes)
+            .into_iter()
+            .map(|shape| shape.text)
+            .filter(|text| text.starts_with("Автосохранение:"))
+            .collect();
+        assert_eq!(
+            saved_labels.len(),
+            2,
+            "empty saved_at must not paint a timestamp: {saved_labels:?}"
+        );
+
+        // Пустой заголовок и отсутствующий путь получают понятные подписи.
+        let blank = vec![recovery_entries(3).remove(2)];
+        let ctx_blank = headless_ctx();
+        for _ in 0..2 {
+            let _ = send_events(&ctx_blank, Vec::new(), |ctx| {
+                show_recovery_dialog(ctx, &blank)
+            });
+        }
+        let (_, blank_frame) = run_ui_frame(&ctx_blank, screen_input(), |ui| {
+            show_recovery_dialog(ui.ctx(), &blank)
+        });
+        assert!(has_text(&blank_frame.shapes, "Без названия"));
+        assert!(has_text(
+            &blank_frame.shapes,
+            "Новый атлас (файл ещё не сохранён)"
+        ));
+        assert!(
+            !text_shape_positions(&blank_frame.shapes)
+                .iter()
+                .any(|shape| shape.text.starts_with("Автосохранение:")),
+            "blank saved_at must be omitted"
+        );
+
+        // Esc и клик по затемнению не выбирают действие и не закрывают диалог.
+        let choice = send_events(&ctx, vec![escape_event()], |ctx| {
+            show_recovery_dialog(ctx, &entries)
+        });
+        assert_eq!(choice, RecoveryChoice::None);
+        let (_, still_frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_recovery_dialog(ui.ctx(), &entries)
+        });
+        assert!(has_text(&still_frame.shapes, "Черновик №1"));
+        let backdrop = pos2(6.0, 6.0);
+        let mut press = screen_input();
+        press.events = vec![
+            Event::PointerMoved(backdrop),
+            pointer_button_event(backdrop, true),
+        ];
+        let (choice, _) = run_ui_frame(&ctx, press, |ui| show_recovery_dialog(ui.ctx(), &entries));
+        assert_eq!(choice, RecoveryChoice::None);
+        let mut release = screen_input();
+        release.events = vec![pointer_button_event(backdrop, false)];
+        let (choice, _) =
+            run_ui_frame(&ctx, release, |ui| show_recovery_dialog(ui.ctx(), &entries));
+        assert_eq!(choice, RecoveryChoice::None);
+
+        // «Восстановить все» -> Restore.
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_recovery_dialog(ui.ctx(), &entries)
+        });
+        let restore_pos = text_center(&frame.shapes, "Восстановить все");
+        let results = click_with(&ctx, restore_pos, |ctx| show_recovery_dialog(ctx, &entries));
+        assert!(
+            results.contains(&RecoveryChoice::Restore),
+            "restore button must return Restore: {results:?}"
+        );
+        assert!(!results.contains(&RecoveryChoice::Discard));
+
+        // «Удалить снимки» -> Discard.
+        let ctx = headless_ctx();
+        let entries = recovery_entries(3);
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| show_recovery_dialog(ctx, &entries));
+        }
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_recovery_dialog(ui.ctx(), &entries)
+        });
+        let discard_pos = text_center(&frame.shapes, "Удалить снимки");
+        let results = click_with(&ctx, discard_pos, |ctx| show_recovery_dialog(ctx, &entries));
+        assert!(
+            results.contains(&RecoveryChoice::Discard),
+            "discard button must return Discard: {results:?}"
+        );
+    }
+
+    #[test]
+    fn recovery_dialog_resizes_clamps_captures_and_scrolls_many_entries() {
+        let ctx = headless_ctx();
+        let id = "gridmap_recovery_dialog";
+        let entries = recovery_entries(3);
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| show_recovery_dialog(ctx, &entries));
+        }
+        let rect0 = qa_modal_area_rect(&ctx, id);
+        let size0 = qa_modal_surface_size(&ctx, id);
+        assert!((size0.x - 540.0).abs() <= 0.5 && (size0.y - 360.0).abs() <= 0.5);
+        assert_eq!(qa_modal_stored_size(&ctx, id), None);
+
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect0),
+            vec2(30.0, 20.0),
+            &mut |ctx| {
+                let _ = show_recovery_dialog(ctx, &entries);
+            },
+        );
+        let stored = qa_modal_stored_size(&ctx, id).expect("recovery size stored");
+        assert!((stored.x - 600.0).abs() <= 0.5 && (stored.y - 400.0).abs() <= 0.5);
+        let captured = capture_modal_sizes(&ctx)
+            .restore
+            .expect("captured restore size");
+        assert!((captured[0] - 600.0).abs() <= 0.5 && (captured[1] - 400.0).abs() <= 0.5);
+
+        let rect1 = qa_modal_area_rect(&ctx, id);
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect1),
+            vec2(-2000.0, -2000.0),
+            &mut |ctx| {
+                let _ = show_recovery_dialog(ctx, &entries);
+            },
+        );
+        let stored_min = qa_modal_stored_size(&ctx, id).expect("recovery min size");
+        assert!((stored_min.x - 380.0).abs() <= 0.5 && (stored_min.y - 260.0).abs() <= 0.5);
+        let rect_min = qa_modal_area_rect(&ctx, id);
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect_min),
+            vec2(4000.0, 4000.0),
+            &mut |ctx| {
+                let _ = show_recovery_dialog(ctx, &entries);
+            },
+        );
+        let stored_max = qa_modal_stored_size(&ctx, id).expect("recovery max size");
+        assert!((stored_max.x - 1408.0).abs() <= 0.5 && (stored_max.y - 868.0).abs() <= 0.5);
+
+        // Много длинных записей: список прокручивается, обе кнопки остаются в окне.
+        let ctx = headless_ctx();
+        let many = recovery_entries(14);
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| show_recovery_dialog(ctx, &many));
+        }
+        let (choice, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_recovery_dialog(ui.ctx(), &many)
+        });
+        assert_eq!(choice, RecoveryChoice::None);
+        let rect = qa_modal_area_rect(&ctx, id);
+        for label in ["Восстановить все", "Удалить снимки"] {
+            let pos = text_center(&frame.shapes, label);
+            assert!(
+                rect.contains(pos),
+                "{label} must stay visible inside the recovery dialog"
+            );
+        }
+        let discard = text_center(&frame.shapes, "Удалить снимки");
+        let results = click_with(&ctx, discard, |ctx| show_recovery_dialog(ctx, &many));
+        assert!(results.contains(&RecoveryChoice::Discard));
+    }
+
+    #[test]
+    fn export_dialog_scales_actions_close_and_resize() {
+        let ctx = headless_ctx();
+        let mut open = false;
+        let mut scale = ExportScale::default();
+        assert_eq!(scale, ExportScale::X1);
+        let (action, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        assert_eq!(action, ExportDialogAction::None);
+        assert!(!has_text(&frame.shapes, "Экспорт PNG"));
+
+        let ctx = headless_ctx();
+        let id = "gridmap_export_dialog";
+        let mut open = true;
+        let mut scale = ExportScale::X2;
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| {
+                show_export_png_dialog(ctx, &mut open, &mut scale)
+            });
+        }
+        let (action, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        assert_eq!(action, ExportDialogAction::None);
+        assert!(open);
+        for expected in [
+            "Экспорт PNG",
+            "Масштаб",
+            "1× — 100%",
+            "2× — 200%",
+            "3× — 300%",
+            "Отмена",
+            "Экспортировать",
+        ] {
+            assert!(
+                has_text(&frame.shapes, expected),
+                "export dialog must paint «{expected}»"
+            );
+        }
+        let size0 = qa_modal_surface_size(&ctx, id);
+        assert!((size0.x - 440.0).abs() <= 0.5 && (size0.y - 320.0).abs() <= 0.5);
+        assert_eq!(qa_modal_stored_size(&ctx, id), None);
+
+        // 2× выбран по умолчанию из состояния; клик по 3× меняет масштаб без закрытия.
+        let pos = text_center(&frame.shapes, "3× — 300%");
+        let results = click_with(&ctx, pos, |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        assert!(
+            results
+                .iter()
+                .all(|action| *action == ExportDialogAction::None)
+        );
+        assert_eq!(scale, ExportScale::X3);
+        assert!(open);
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        let pos = text_center(&frame.shapes, "1× — 100%");
+        let _ = click_with(&ctx, pos, |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        assert_eq!(scale, ExportScale::X1);
+        assert!(open);
+
+        // «Отмена» закрывает и возвращает Cancel.
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        let cancel_pos = text_center(&frame.shapes, "Отмена");
+        let results = click_with(&ctx, cancel_pos, |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        assert!(results.contains(&ExportDialogAction::Cancel), "{results:?}");
+        assert!(!open, "Cancel button must close export dialog");
+        assert_eq!(scale, ExportScale::X1);
+
+        // Esc -> Cancel.
+        let ctx = headless_ctx();
+        let mut open = true;
+        let mut scale = ExportScale::X3;
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| {
+                show_export_png_dialog(ctx, &mut open, &mut scale)
+            });
+        }
+        let action = send_events(&ctx, vec![escape_event()], |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        assert_eq!(action, ExportDialogAction::Cancel);
+        assert!(!open);
+        assert_eq!(scale, ExportScale::X3);
+
+        // Клик по затемнению -> Cancel.
+        let ctx = headless_ctx();
+        let mut open = true;
+        let mut scale = ExportScale::X2;
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| {
+                show_export_png_dialog(ctx, &mut open, &mut scale)
+            });
+        }
+        let backdrop = pos2(6.0, 6.0);
+        let mut press = screen_input();
+        press.events = vec![
+            Event::PointerMoved(backdrop),
+            pointer_button_event(backdrop, true),
+        ];
+        let (action, _) = run_ui_frame(&ctx, press, |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        assert_eq!(action, ExportDialogAction::None);
+        let mut release = screen_input();
+        release.events = vec![pointer_button_event(backdrop, false)];
+        let (action, _) = run_ui_frame(&ctx, release, |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        assert_eq!(action, ExportDialogAction::Cancel);
+        assert!(!open);
+
+        // Крестик в заголовке -> Cancel.
+        let ctx = headless_ctx();
+        let mut open = true;
+        let mut scale = ExportScale::X1;
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| {
+                show_export_png_dialog(ctx, &mut open, &mut scale)
+            });
+        }
+        let rect = qa_modal_area_rect(&ctx, id);
+        let close = pos2(rect.right() - 39.0, rect.top() + 39.0);
+        let action = send_events(&ctx, vec![Event::PointerMoved(close)], |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        assert_eq!(action, ExportDialogAction::None);
+        let _ = send_events(&ctx, vec![pointer_button_event(close, true)], |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        let action = send_events(&ctx, vec![pointer_button_event(close, false)], |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        assert_eq!(action, ExportDialogAction::Cancel);
+        assert!(!open, "close button must close export dialog");
+
+        // «Экспортировать» -> Export и закрытие.
+        let ctx = headless_ctx();
+        let mut open = true;
+        let mut scale = ExportScale::X2;
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| {
+                show_export_png_dialog(ctx, &mut open, &mut scale)
+            });
+        }
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        let export_pos = text_center(&frame.shapes, "Экспортировать");
+        let results = click_with(&ctx, export_pos, |ctx| {
+            show_export_png_dialog(ctx, &mut open, &mut scale)
+        });
+        assert!(results.contains(&ExportDialogAction::Export), "{results:?}");
+        assert!(!open);
+        assert_eq!(scale, ExportScale::X2);
+
+        // Ресайз: min 360×240, max = экран − 32, размер сохраняется в capture_modal_sizes.
+        let ctx = headless_ctx();
+        let mut open = true;
+        let mut scale = ExportScale::X1;
+        for _ in 0..2 {
+            let _ = send_events(&ctx, Vec::new(), |ctx| {
+                show_export_png_dialog(ctx, &mut open, &mut scale)
+            });
+        }
+        let rect0 = qa_modal_area_rect(&ctx, id);
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect0),
+            vec2(30.0, 20.0),
+            &mut |ctx| {
+                let _ = show_export_png_dialog(ctx, &mut open, &mut scale);
+            },
+        );
+        let stored = qa_modal_stored_size(&ctx, id).expect("export size stored");
+        assert!((stored.x - 500.0).abs() <= 0.5 && (stored.y - 360.0).abs() <= 0.5);
+        let captured = capture_modal_sizes(&ctx)
+            .export
+            .expect("captured export size");
+        assert!((captured[0] - 500.0).abs() <= 0.5 && (captured[1] - 360.0).abs() <= 0.5);
+        let rect1 = qa_modal_area_rect(&ctx, id);
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect1),
+            vec2(-2000.0, -2000.0),
+            &mut |ctx| {
+                let _ = show_export_png_dialog(ctx, &mut open, &mut scale);
+            },
+        );
+        let stored_min = qa_modal_stored_size(&ctx, id).expect("export min size");
+        assert!((stored_min.x - 360.0).abs() <= 0.5 && (stored_min.y - 240.0).abs() <= 0.5);
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_export_png_dialog(ui.ctx(), &mut open, &mut scale)
+        });
+        assert!(has_text(&frame.shapes, "Отмена"));
+        assert!(has_text(&frame.shapes, "Экспортировать"));
+        let rect_min = qa_modal_area_rect(&ctx, id);
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect_min),
+            vec2(4000.0, 4000.0),
+            &mut |ctx| {
+                let _ = show_export_png_dialog(ctx, &mut open, &mut scale);
+            },
+        );
+        let stored_max = qa_modal_stored_size(&ctx, id).expect("export max size");
+        assert!((stored_max.x - 1408.0).abs() <= 0.5 && (stored_max.y - 868.0).abs() <= 0.5);
+    }
+
+    // ------------------------------------------------------------------
+    // Палитра поиска (overlay)
+    // ------------------------------------------------------------------
+
+    fn search_frame(
+        ctx: &Context,
+        input: RawInput,
+        project: &Project,
+        state: &mut SearchUiState,
+        open: &mut bool,
+    ) -> (SearchAction, FrameOutput) {
+        run_ui_frame(ctx, input, |ui| {
+            show_search_palette(ui.ctx(), project, state, open)
+        })
+    }
+
+    #[test]
+    fn search_palette_typing_results_marks_and_empty_states() {
+        let ctx = headless_ctx();
+        let project = demo_project();
+        let mut state = SearchUiState::default();
+        let mut open = false;
+        let (action, frame) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        assert!(!has_text_containing(&frame.shapes, SEARCH_PLACEHOLDER));
+
+        open = true;
+        let (action, _) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        let (action, frame) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        assert!(open);
+        assert!(
+            has_text(&frame.shapes, SEARCH_EMPTY_QUERY_HINT),
+            "empty query hint must be painted; painted: {:?}",
+            text_shape_positions(&frame.shapes)
+                .into_iter()
+                .map(|shape| shape.text)
+                .collect::<Vec<_>>()
+        );
+        assert!(has_text(&frame.shapes, SEARCH_PLACEHOLDER));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Поиск идёт по названиям"
+        ));
+
+        // Ввод в сфокусированное поле палитры (без учёта регистра).
+        let (action, _) = search_frame(
+            &ctx,
+            input_with_events(vec![text_event("ПЕРЕВАЛ")]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(action, SearchAction::None);
+        assert_eq!(state.query, "ПЕРЕВАЛ");
+        let expected = search_project(&project, "ПЕРЕВАЛ");
+        assert!(
+            expected.len() >= 2,
+            "demo query must match location and note"
+        );
+        assert_eq!(expected, search_project(&project, "перевал"));
+        let (action, frame) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        for result in &expected {
+            assert!(
+                has_text(&frame.shapes, &result.title),
+                "search result «{}» must be painted",
+                result.title
+            );
+        }
+        assert!(
+            has_text(&frame.shapes, &format!("Найдено: {}", expected.len())),
+            "footer must show result count"
+        );
+        assert!(has_text_containing(&frame.shapes, "Стрелки"));
+
+        // Скрытые и заблокированные цели находятся с пометками.
+        let mut marked = demo_project();
+        let observatory = marked
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == DEMO_OBSERVATORY_ID)
+            .expect("observatory");
+        observatory.hidden = true;
+        observatory.locked = true;
+        state.query = "обсерватория".to_owned();
+        let expected = search_project(&marked, "обсерватория");
+        assert!(!expected.is_empty());
+        assert!(expected[0].hidden && expected[0].locked);
+        let (action, frame) = search_frame(&ctx, screen_input(), &marked, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        let hidden_count = expected.iter().filter(|result| result.hidden).count();
+        let locked_count = expected.iter().filter(|result| result.locked).count();
+        assert!(hidden_count >= 1 && locked_count >= 1);
+        assert_eq!(count_text(&frame.shapes, SEARCH_HIDDEN_MARK), hidden_count);
+        assert_eq!(count_text(&frame.shapes, SEARCH_LOCKED_MARK), locked_count);
+        for result in &expected {
+            assert!(has_text(&frame.shapes, &result.title));
+        }
+
+        // Пустой результат: подсказка «Ничего не найдено», счётчика нет.
+        state.query = "нет-такого-совпадения-xyz".to_owned();
+        let (_, frame) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        assert!(has_text(&frame.shapes, SEARCH_NO_RESULTS_HINT));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Попробуйте изменить запрос"
+        ));
+        assert!(!has_text_containing(&frame.shapes, "Найдено:"));
+        assert_eq!(state.selected, 0);
+
+        // Много результатов: список ограничен по высоте и прокручивается без паники.
+        let many = large_project(24);
+        state.query = "Локация".to_owned();
+        let expected = search_project(&many, "Локация");
+        assert_eq!(expected.len(), 24);
+        let _ = search_frame(&ctx, screen_input(), &many, &mut state, &mut open);
+        let (_, frame) = search_frame(&ctx, screen_input(), &many, &mut state, &mut open);
+        assert!(has_text(&frame.shapes, "Найдено: 24"));
+        for expected_selected in 1..=8 {
+            let (action, _) = search_frame(
+                &ctx,
+                input_with_events(vec![key_event(Key::ArrowDown, Modifiers::NONE)]),
+                &many,
+                &mut state,
+                &mut open,
+            );
+            assert_eq!(action, SearchAction::None);
+            assert_eq!(state.selected, expected_selected);
+        }
+    }
+
+    #[test]
+    fn search_palette_keyboard_wrap_jump_click_and_close() {
+        let ctx = headless_ctx();
+        let project = demo_project();
+        let mut state = SearchUiState::default();
+        let mut open = true;
+        // Клик вне панели на первом кадре открытия не должен её закрывать.
+        let outside = pos2(10.0, 10.0);
+        let mut input = screen_input();
+        input.events = vec![
+            Event::PointerMoved(outside),
+            pointer_button_event(outside, true),
+            pointer_button_event(outside, false),
+        ];
+        let (action, _) = search_frame(&ctx, input, &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        assert!(open, "opening frame ignores outside clicks");
+        // Следующий клик вне панели закрывает палитру.
+        let mut press = screen_input();
+        press.events = vec![
+            Event::PointerMoved(outside),
+            pointer_button_event(outside, true),
+        ];
+        let (action, _) = search_frame(&ctx, press, &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        let mut release = screen_input();
+        release.events = vec![pointer_button_event(outside, false)];
+        let (action, _) = search_frame(&ctx, release, &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::Close);
+        assert!(!open);
+        assert_eq!(state, SearchUiState::default());
+
+        // Стрелки: вниз/вверх и переход по кругу; Enter выбирает результат.
+        let ctx = headless_ctx();
+        let mut state = SearchUiState::default();
+        let mut open = true;
+        let _ = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        state.query = "а".to_owned();
+        let (action, _) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        let results = search_project(&project, "а");
+        assert!(results.len() >= 3, "query must produce several results");
+        assert_eq!(state.selected, 0);
+        let (action, _) = search_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::ArrowDown, Modifiers::NONE)]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(action, SearchAction::None);
+        assert_eq!(state.selected, 1);
+        let _ = search_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::ArrowUp, Modifiers::NONE)]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(state.selected, 0);
+        let _ = search_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::ArrowUp, Modifiers::NONE)]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(
+            state.selected,
+            results.len() - 1,
+            "ArrowUp wraps to the last result"
+        );
+        let _ = search_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::ArrowDown, Modifiers::NONE)]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(
+            state.selected, 0,
+            "ArrowDown wraps back to the first result"
+        );
+        let _ = search_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::ArrowDown, Modifiers::NONE)]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(state.selected, 1);
+        let expected_target = results[1].target.clone();
+        let (action, _) = search_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::Enter, Modifiers::NONE)]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(action, SearchAction::Jump(expected_target));
+        assert!(!open, "jump closes the palette");
+        assert_eq!(
+            state,
+            SearchUiState::default(),
+            "jump resets query and selection"
+        );
+
+        // Esc закрывает палитру и сбрасывает состояние.
+        let ctx = headless_ctx();
+        let mut state = SearchUiState::default();
+        let mut open = true;
+        let _ = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        state.query = "перевал".to_owned();
+        let _ = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        let (action, _) = search_frame(
+            &ctx,
+            input_with_events(vec![escape_event()]),
+            &project,
+            &mut state,
+            &mut open,
+        );
+        assert_eq!(action, SearchAction::Close);
+        assert!(!open);
+        assert_eq!(state, SearchUiState::default());
+        let (action, frame) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        assert!(!has_text_containing(&frame.shapes, SEARCH_PLACEHOLDER));
+
+        // Клик по строке результата возвращает Jump и закрывает палитру.
+        let ctx = headless_ctx();
+        let mut state = SearchUiState::default();
+        let mut open = true;
+        let _ = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        state.query = "перевал".to_owned();
+        let (_, frame) = search_frame(&ctx, screen_input(), &project, &mut state, &mut open);
+        let results = search_project(&project, "перевал");
+        let title_pos = text_center(&frame.shapes, &results[0].title);
+        let mut press = screen_input();
+        press.events = vec![
+            Event::PointerMoved(title_pos),
+            pointer_button_event(title_pos, true),
+        ];
+        let (action, _) = search_frame(&ctx, press, &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::None);
+        let mut release = screen_input();
+        release.events = vec![pointer_button_event(title_pos, false)];
+        let (action, _) = search_frame(&ctx, release, &project, &mut state, &mut open);
+        assert_eq!(action, SearchAction::Jump(results[0].target.clone()));
+        assert!(!open);
+        assert_eq!(state, SearchUiState::default());
+    }
+
+    // ------------------------------------------------------------------
+    // Калькулятор маршрутов: скрытые объекты, параллельные пути, restore/last_rect
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn route_calculator_excludes_hidden_objects_from_routes_matrix_and_cache() {
+        let ctx = headless_ctx();
+        // 1. Скрытый путь исключён из маршрутов и матрицы.
+        let mut tab = demo_tab(TabId::new(1));
+        tab.project
+            .paths
+            .iter_mut()
+            .find(|path| path.id.as_str() == DEMO_SMUGGLERS_TRAIL_ID)
+            .expect("smugglers trail")
+            .hidden = true;
+        let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+        state.calculated = true;
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab)
+        });
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 80.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![
+                PathId::from(DEMO_SALT_ROAD_ID),
+                PathId::from(DEMO_FORGOTTEN_TRAIL_ID),
+            ]
+        );
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([
+                PathId::from(DEMO_SALT_ROAD_ID),
+                PathId::from(DEMO_FORGOTTEN_TRAIL_ID),
+            ]))
+        );
+        assert!(!has_text(&frame.shapes, "Тропа контрабандистов"));
+        state.tab = RouteTab::Matrix;
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab)
+        });
+        let texts: Vec<String> = text_shape_positions(&frame.shapes)
+            .into_iter()
+            .map(|shape| shape.text)
+            .collect();
+        assert!(texts.iter().any(|text| text == "80"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "72"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "8"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text == "48"),
+            "hidden path must not appear in matrix: {texts:?}"
+        );
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // 2. Скрытая целевая локация исключена; выбор падает на следующую видимую.
+        let mut tab = demo_tab(TabId::new(1));
+        tab.project
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == DEMO_OBSERVATORY_ID)
+            .expect("observatory")
+            .hidden = true;
+        let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+        state.calculated = true;
+        run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab);
+        });
+        assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
+        assert_eq!(
+            state.to,
+            Some(LocationId::from(DEMO_HARBOR_ID)),
+            "hidden target must fall back to the next visible location"
+        );
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 72.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from(DEMO_SALT_ROAD_ID)]
+        );
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from(DEMO_SALT_ROAD_ID)]))
+        );
+        state.tab = RouteTab::Matrix;
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab)
+        });
+        assert!(!has_text(&frame.shapes, "Обсерватория"));
+        assert!(has_text(&frame.shapes, "Старый перевал"));
+        assert!(has_text(&frame.shapes, "Северная гавань"));
+
+        // 3. Скрытый источник: «Откуда» падает на первую видимую локацию.
+        let mut tab = demo_tab(TabId::new(1));
+        tab.project
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == DEMO_PASS_ID)
+            .expect("pass")
+            .hidden = true;
+        let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+        state.calculated = true;
+        run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab);
+        });
+        assert_eq!(state.from, Some(LocationId::from(DEMO_HARBOR_ID)));
+        assert_eq!(state.to, Some(LocationId::from(DEMO_OBSERVATORY_ID)));
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 8.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from(DEMO_FORGOTTEN_TRAIL_ID)]
+        );
+
+        // 4. Скрытая группа скрывает участников и связанные пути.
+        let mut tab = demo_tab(TabId::new(1));
+        tab.project
+            .groups
+            .iter_mut()
+            .find(|group| group.id.as_str() == DEMO_GROUP_ID)
+            .expect("demo group")
+            .hidden = true;
+        let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+        state.calculated = true;
+        run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab);
+        });
+        assert_eq!(state.from, Some(LocationId::from(DEMO_HARBOR_ID)));
+        assert_eq!(state.to, Some(LocationId::from(DEMO_OBSERVATORY_ID)));
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 8.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from(DEMO_FORGOTTEN_TRAIL_ID)]
+        );
+    }
+
+    #[test]
+    fn route_calculator_and_matrix_accept_parallel_paths() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        let mut parallel = tab
+            .project
+            .paths
+            .iter()
+            .find(|path| path.id.as_str() == DEMO_SMUGGLERS_TRAIL_ID)
+            .expect("smugglers trail")
+            .clone();
+        parallel.id = PathId::from("way-smugglers-fast");
+        parallel.name = "Тропа контрабандистов (быстрая)".to_owned();
+        parallel.duration = "40 ч".to_owned();
+        parallel.travel_hours = 40.0;
+        tab.project.paths.push(parallel);
+        let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+        state.calculated = true;
+        run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab);
+        });
+        assert_eq!(state.routes.len(), 3);
+        assert_close(state.routes[0].total_hours, 40.0);
+        assert_close(state.routes[1].total_hours, 48.0);
+        assert_close(state.routes[2].total_hours, 80.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from("way-smugglers-fast")]
+        );
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from("way-smugglers-fast")]))
+        );
+        state.tab = RouteTab::Matrix;
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_route_calculator(ui.ctx(), &mut state, &mut tab)
+        });
+        let texts: Vec<String> = text_shape_positions(&frame.shapes)
+            .into_iter()
+            .map(|shape| shape.text)
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "40"),
+            "matrix must use the fastest parallel path: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "48"),
+            "matrix takes the minimum, not the slower parallel path: {texts:?}"
+        );
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn route_calculator_restores_pos_and_size_and_tracks_last_rect() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = route_state(DEMO_PASS_ID, DEMO_OBSERVATORY_ID);
+        state.restore_pos = Some([120.0, 110.0]);
+        state.restore_size = Some([540.0, 470.0]);
+        for time in [0.0_f64, 1.0, 2.0, 3.0] {
+            let _ = route_frame_at(&ctx, time, screen_input(), &mut state, &mut tab);
+        }
+        assert_eq!(state.restore_pos, None, "restore_pos is consumed once");
+        assert_eq!(state.restore_size, None, "restore_size is consumed once");
+        let rect = qa_modal_area_rect(&ctx, "gridmap_route_calculator");
+        assert!(rect.width() > 0.0 && rect.height() > 0.0);
+        assert!(
+            (rect.left() - 120.0).abs() <= 4.0,
+            "restored x: {}",
+            rect.left()
+        );
+        assert!(
+            (rect.top() - 110.0).abs() <= 4.0,
+            "restored y: {}",
+            rect.top()
+        );
+        assert!(rect.width() >= 420.0);
+        assert!(rect.height() >= 340.0);
+        let last_rect = state.last_rect.expect("last_rect must be tracked");
+        assert!((last_rect.width() - rect.width()).abs() <= 1.5);
+        assert!((last_rect.height() - rect.height()).abs() <= 1.5);
+        assert!((last_rect.left() - rect.left()).abs() <= 1.5);
+        assert!((last_rect.top() - rect.top()).abs() <= 1.5);
+
+        // Некорректные restore-значения игнорируются, размер клампится к минимуму.
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = default_route_state();
+        state.restore_pos = Some([f32::NAN, 10.0]);
+        state.restore_size = Some([100.0, 100.0]);
+        for time in [0.0_f64, 1.0, 2.0, 3.0] {
+            let _ = route_frame_at(&ctx, time, screen_input(), &mut state, &mut tab);
+        }
+        assert_eq!(state.restore_pos, None);
+        assert_eq!(state.restore_size, None);
+        let rect = qa_modal_area_rect(&ctx, "gridmap_route_calculator");
+        assert!(
+            rect.width() >= 420.0 - 2.0,
+            "route calculator width must clamp to min: {}",
+            rect.width()
+        );
+        assert!(
+            rect.height() >= 340.0 - 2.0,
+            "route calculator height must clamp to min: {}",
+            rect.height()
+        );
+        let last_rect = state
+            .last_rect
+            .expect("last_rect must be tracked on fresh context");
+        assert!((last_rect.width() - rect.width()).abs() <= 1.5);
+        assert!((last_rect.height() - rect.height()).abs() <= 1.5);
+    }
 }

@@ -6,18 +6,19 @@
 
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
-    Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2,
-    vec2,
+    Painter, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder,
+    Vec2, pos2, vec2,
 };
 
-use crate::app::{ConfirmDialog, Toast, ToastKind};
+use crate::app::{ConfirmDialog, RecoveryChoice, RecoveryEntry, SavedModalSizes, Toast, ToastKind};
+use crate::canvas::ExportScale;
 use crate::model::Project;
 use crate::theme::{
     BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette, with_alpha,
 };
 
 use super::top_bar::{UiIcon, paint_ui_icon};
-use super::widgets::{keyboard_activated, paint_focus_ring};
+use super::widgets::{field_label, keyboard_activated, paint_focus_ring};
 
 /// Размер поверхности окна «Горячие клавиши» по умолчанию (px).
 pub(crate) const SHORTCUTS_DIALOG_DEFAULT_SIZE: [f32; 2] = [560.0, 360.0];
@@ -27,6 +28,34 @@ pub(crate) const SHORTCUTS_DIALOG_MIN_SIZE: [f32; 2] = [380.0, 240.0];
 pub(crate) const ABOUT_DIALOG_DEFAULT_SIZE: [f32; 2] = [448.0, 260.0];
 /// Минимальный размер поверхности окна «О программе» (px).
 pub(crate) const ABOUT_DIALOG_MIN_SIZE: [f32; 2] = [320.0, 180.0];
+/// Размер поверхности окна экспорта PNG по умолчанию (px).
+pub(crate) const EXPORT_DIALOG_DEFAULT_SIZE: [f32; 2] = [440.0, 320.0];
+/// Минимальный размер поверхности окна экспорта PNG (px).
+pub(crate) const EXPORT_DIALOG_MIN_SIZE: [f32; 2] = [360.0, 240.0];
+/// Размер поверхности окна восстановления по умолчанию (px).
+pub(crate) const RECOVERY_DIALOG_DEFAULT_SIZE: [f32; 2] = [540.0, 360.0];
+/// Минимальный размер поверхности окна восстановления (px).
+pub(crate) const RECOVERY_DIALOG_MIN_SIZE: [f32; 2] = [380.0, 260.0];
+
+/// Идентификаторы модалок, размеры которых сохраняются в настройках.
+const SAVE_DIALOG_ID: &str = "gridmap_save_dialog";
+const SHORTCUTS_DIALOG_ID: &str = "gridmap_shortcuts_dialog";
+const ABOUT_DIALOG_ID: &str = "gridmap_about_dialog";
+pub(crate) const SETTINGS_DIALOG_ID: &str = "gridmap_settings_dialog";
+const EXPORT_DIALOG_ID: &str = "gridmap_export_dialog";
+const RECOVERY_DIALOG_ID: &str = "gridmap_recovery_dialog";
+
+/// Результат диалога экспорта PNG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExportDialogAction {
+    /// Действия нет (окно закрыто или ещё не подтверждено).
+    #[default]
+    None,
+    /// Пользователь нажал «Экспортировать».
+    Export,
+    /// Пользователь отменил экспорт (кнопка, крестик, `Esc`, клик по затемнению).
+    Cancel,
+}
 
 /// Выбор пользователя в диалоге подтверждения.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -479,7 +508,7 @@ fn modal_header(ui: &mut Ui, title: &str, message: &str) {
 }
 
 /// Заголовок справочного окна с кнопкой закрытия (линейный крестик 16 px).
-fn modal_title_bar(ui: &mut Ui, title: &str, close: &mut bool) {
+pub(super) fn modal_title_bar(ui: &mut Ui, title: &str, close: &mut bool) {
     let p = palette();
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
@@ -718,7 +747,319 @@ pub fn show_about_dialog(ctx: &egui::Context, open: &mut bool) -> bool {
     *open
 }
 
-const SHORTCUTS: [(&str, &str); 18] = [
+/// Заголовок модалки без кнопки закрытия (для обязательного выбора).
+fn dialog_heading(ui: &mut Ui, title: &str) {
+    let p = palette();
+    ui.add(
+        Label::new(
+            RichText::new(title)
+                .font(FontId::new(17.0, FontRole::SansBold.family()))
+                .color(p.text),
+        )
+        .wrap(),
+    );
+}
+
+/// Диалог восстановления несохранённых атласов после сбоя/закрытия.
+///
+/// Показывает список снимков (заголовок, исходный путь, время автосохранения)
+/// и возвращает выбор: [`RecoveryChoice::Restore`] — восстановить все вкладки,
+/// [`RecoveryChoice::Discard`] — удалить снимки. `Esc` и клик по затемнению
+/// возвращают [`RecoveryChoice::None`] (диалог остаётся открытым до решения).
+pub fn show_recovery_dialog(ctx: &egui::Context, entries: &[RecoveryEntry]) -> RecoveryChoice {
+    if entries.is_empty() {
+        return RecoveryChoice::None;
+    }
+    let p = palette();
+    let mut choice = RecoveryChoice::None;
+    let _response = resizable_modal_shell(
+        ctx,
+        RECOVERY_DIALOG_ID,
+        RECOVERY_DIALOG_DEFAULT_SIZE,
+        vec2(RECOVERY_DIALOG_MIN_SIZE[0], RECOVERY_DIALOG_MIN_SIZE[1]),
+        |ui| {
+            dialog_heading(ui, "Восстановить несохранённые атласы?");
+            ui.add_space(10.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "При прошлом закрытии остались несохранённые атласы. Восстановленные вкладки откроются грязными с прежним путём; файлы на диске не перезаписываются без команды «Сохранить».",
+                    )
+                    .font(FontId::new(12.5, FontRole::Sans.family()))
+                    .color(p.text_2),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            let footer_h = 16.0 + BUTTON_HEIGHT;
+            let list_max_h = (ui.available_height() - footer_h).max(80.0);
+            ScrollArea::vertical()
+                .id_salt("gridmap_recovery_list")
+                .auto_shrink([false, false])
+                .max_height(list_max_h)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for entry in entries {
+                        Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0, p.line))
+                            .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let title = entry.title.trim();
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(if title.is_empty() {
+                                            "Без названия"
+                                        } else {
+                                            title
+                                        })
+                                        .font(FontId::new(12.5, FontRole::SansMedium.family()))
+                                        .color(p.text),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                                let path_label = match &entry.source_path {
+                                    Some(path) => path.display().to_string(),
+                                    None => "Новый атлас (файл ещё не сохранён)".to_owned(),
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(path_label)
+                                            .font(FontId::new(10.5, FontRole::Mono.family()))
+                                            .color(p.text_2),
+                                    )
+                                    .wrap(),
+                                );
+                                let saved_at = entry.saved_at.trim();
+                                if !saved_at.is_empty() {
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("Автосохранение: {saved_at}"))
+                                                .font(FontId::new(10.5, FontRole::Sans.family()))
+                                                .color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    }
+                });
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let restore = modal_button(ui, "Восстановить все", FlatButtonKind::Primary);
+                if activated(ui, &restore) {
+                    choice = RecoveryChoice::Restore;
+                }
+                let discard = modal_button(ui, "Удалить снимки", FlatButtonKind::Danger);
+                if activated(ui, &discard) {
+                    choice = RecoveryChoice::Discard;
+                }
+            });
+        },
+    );
+    choice
+}
+
+/// Диалог экспорта PNG: выбор масштаба 1×/2×/3× и подтверждение.
+///
+/// Возвращает [`ExportDialogAction::Export`] по кнопке «Экспортировать»;
+/// [`ExportDialogAction::Cancel`] по «Отмене», крестику, `Esc` или клику по
+/// затемнению. В обоих случаях `*open` становится `false`; саму запись файла
+/// выполняет `App`.
+pub fn show_export_png_dialog(
+    ctx: &egui::Context,
+    open: &mut bool,
+    scale: &mut ExportScale,
+) -> ExportDialogAction {
+    if !*open {
+        return ExportDialogAction::None;
+    }
+    let p = palette();
+    let mut close = false;
+    let mut export_clicked = false;
+    let mut cancel_clicked = false;
+    let response = resizable_modal_shell(
+        ctx,
+        EXPORT_DIALOG_ID,
+        EXPORT_DIALOG_DEFAULT_SIZE,
+        vec2(EXPORT_DIALOG_MIN_SIZE[0], EXPORT_DIALOG_MIN_SIZE[1]),
+        |ui| {
+            modal_title_bar(ui, "Экспорт PNG", &mut close);
+            ui.add_space(12.0);
+            ui.add(
+                Label::new(
+                    RichText::new(
+                        "Видимое содержимое атласа сохраняется в PNG; путь файла выбирается в системном диалоге.",
+                    )
+                    .font(FontId::new(12.5, FontRole::Sans.family()))
+                    .color(p.text_2),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            field_label(ui, "Масштаб");
+            ui.add_space(6.0);
+            let footer_h = 16.0 + BUTTON_HEIGHT;
+            let scroll_h = (ui.available_height() - footer_h).max(70.0);
+            ScrollArea::vertical()
+                .id_salt("gridmap_export_body")
+                .auto_shrink([false, false])
+                .max_height(scroll_h)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    for option in ExportScale::ALL {
+                        let selected = *scale == option;
+                        if scale_option_row(ui, option, selected) && !selected {
+                            *scale = option;
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(
+                                "В экспорт попадут локации, пути с подписями, заметки и групповые обозначения. Скрытые объекты, сетка, якоря, выделение, ручки и подсветка маршрута не экспортируются.",
+                            )
+                            .font(FontId::new(11.0, FontRole::Sans.family()))
+                            .color(p.field_note),
+                        )
+                        .wrap(),
+                    );
+                });
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let export = modal_button(ui, "Экспортировать", FlatButtonKind::Primary);
+                if activated(ui, &export) {
+                    export_clicked = true;
+                }
+                let cancel = modal_button(ui, "Отмена", FlatButtonKind::Secondary);
+                if activated(ui, &cancel) {
+                    cancel_clicked = true;
+                }
+            });
+        },
+    );
+    let backdrop_close = response.should_close();
+    if export_clicked {
+        *open = false;
+        ExportDialogAction::Export
+    } else if cancel_clicked || close || backdrop_close {
+        *open = false;
+        ExportDialogAction::Cancel
+    } else {
+        ExportDialogAction::None
+    }
+}
+
+/// Строка выбора масштаба экспорта с радио-индикатором и процентом.
+fn scale_option_row(ui: &mut Ui, scale: ExportScale, selected: bool) -> bool {
+    let p = palette();
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let focused = response.has_focus();
+    let clicked = response.clicked() || keyboard_activated(ui, &response);
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    let (fill, stroke) = if selected {
+        (p.accent_soft, p.accent)
+    } else if hovered {
+        (p.surface_hover, p.line_strong)
+    } else {
+        (Color32::TRANSPARENT, p.line)
+    };
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    if focused {
+        paint_focus_ring(&painter, rect, CONTROL_RADIUS);
+    }
+    let center = pos2(rect.left() + 20.0, rect.center().y);
+    painter.circle_stroke(
+        center,
+        7.0,
+        Stroke::new(1.5, if selected { p.accent } else { p.line_strong }),
+    );
+    if selected {
+        painter.circle_filled(center, 3.5, p.accent);
+    }
+    let percent = (scale.factor() * 100.0).round() as i32;
+    let label = format!("{} — {}%", scale.label(), percent);
+    let a11y_label = label.clone();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, a11y_label.clone())
+    });
+    let color = if selected { p.text } else { p.text_2 };
+    let galley = painter.layout_no_wrap(
+        label,
+        FontId::new(12.5, FontRole::SansMedium.family()),
+        color,
+    );
+    painter.galley(
+        pos2(center.x + 17.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    clicked
+}
+
+fn modal_size(ctx: &egui::Context, id: &'static str) -> Option<[f32; 2]> {
+    let key = Id::unique(id).with("size");
+    ctx.data(|data| data.get_temp::<Vec2>(key))
+        .map(|size| [size.x, size.y])
+}
+
+/// Снимает размеры всех растягиваемых модалок из памяти egui для сохранения в настройках.
+///
+/// Возвращает `None` для модалки, которую ещё ни разу не растягивали и не
+/// восстанавливали из настроек (тогда используется её размер по умолчанию).
+pub fn capture_modal_sizes(ctx: &egui::Context) -> SavedModalSizes {
+    SavedModalSizes {
+        save_dialog: modal_size(ctx, SAVE_DIALOG_ID),
+        shortcuts: modal_size(ctx, SHORTCUTS_DIALOG_ID),
+        about: modal_size(ctx, ABOUT_DIALOG_ID),
+        settings: modal_size(ctx, SETTINGS_DIALOG_ID),
+        export: modal_size(ctx, EXPORT_DIALOG_ID),
+        restore: modal_size(ctx, RECOVERY_DIALOG_ID),
+    }
+}
+
+/// Восстанавливает размеры модалок в памяти egui перед показом диалогов.
+///
+/// Некорректные (неконечные/неположительные) значения игнорируются; фактические
+/// границы размеров применяет [`resizable_modal_shell`].
+pub fn restore_modal_sizes(ctx: &egui::Context, sizes: &SavedModalSizes) {
+    let entries = [
+        (SAVE_DIALOG_ID, sizes.save_dialog),
+        (SHORTCUTS_DIALOG_ID, sizes.shortcuts),
+        (ABOUT_DIALOG_ID, sizes.about),
+        (SETTINGS_DIALOG_ID, sizes.settings),
+        (EXPORT_DIALOG_ID, sizes.export),
+        (RECOVERY_DIALOG_ID, sizes.restore),
+    ];
+    for (id, size) in entries {
+        let key = Id::unique(id).with("size");
+        match size {
+            Some([width, height])
+                if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 =>
+            {
+                ctx.data_mut(|data| data.insert_temp(key, vec2(width, height)));
+            }
+            _ => {
+                ctx.data_mut(|data| data.remove_temp::<Vec2>(key));
+            }
+        }
+    }
+}
+
+const SHORTCUTS: [(&str, &str); 22] = [
     ("V", "Выбор и перетаскивание"),
     ("H", "Панорама"),
     ("Space", "Панорама"),
@@ -732,6 +1073,10 @@ const SHORTCUTS: [(&str, &str); 18] = [
     ("Ctrl+Y", "Повторить"),
     ("Ctrl+S", "Сохранить…"),
     ("Ctrl+O", "Открыть…"),
+    ("Ctrl+F", "Найти…"),
+    ("Ctrl+C", "Копировать"),
+    ("Ctrl+V", "Вставить"),
+    ("Ctrl+D", "Дублировать"),
     ("Ctrl+G", "Сгруппировать"),
     ("Ctrl+Shift+G", "Разгруппировать"),
     ("]", "Слой выше"),

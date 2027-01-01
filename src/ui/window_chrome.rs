@@ -78,6 +78,14 @@ pub enum ChromeAction {
     Shortcuts,
     /// «Справка → О программе».
     About,
+    /// «Вид → Найти…» или `Ctrl+F`: открыть палитру поиска по атласу.
+    OpenSearch,
+    /// «Файл → Экспорт PNG…»: экспорт видимого содержимого в PNG.
+    ExportPng,
+    /// «Файл → Настройки…»: открыть окно настроек (качество AVIF, шаблоны путей).
+    OpenSettings,
+    /// «Вид → Показать скрытые»: показать скрытые объекты полупрозрачно и разрешить их выбор.
+    ToggleShowHidden,
 }
 
 impl ChromeAction {
@@ -263,12 +271,25 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                     }
                     ui.separator();
                     if ui
+                        .add_enabled(has_active, egui::Button::new("Экспорт PNG…"))
+                        .clicked()
+                    {
+                        action = ChromeAction::ExportPng;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
                         .add_enabled(has_active, egui::Button::new("Закрыть вкладку"))
                         .clicked()
                     {
                         if let Some(tab_id) = tabs.active_id() {
                             action = ChromeAction::CloseTab(tab_id);
                         }
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Настройки…").clicked() {
+                        action = ChromeAction::OpenSettings;
                         ui.close();
                     }
                     ui.separator();
@@ -279,6 +300,17 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                 });
                 ui.menu_button("Вид", |ui| {
                     ui.set_min_width(260.0);
+                    if ui
+                        .add_enabled(
+                            has_active,
+                            egui::Button::new("Найти…").shortcut_text("Ctrl+F"),
+                        )
+                        .clicked()
+                    {
+                        action = ChromeAction::OpenSearch;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui
                         .add_enabled(has_active, egui::Button::new("Приблизить"))
                         .clicked()
@@ -316,6 +348,13 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                         .clicked()
                     {
                         action = ChromeAction::ToggleRouteCalculator;
+                        ui.close();
+                    }
+                    if ui
+                        .add(egui::Button::new("Показать скрытые").selected(state.show_hidden))
+                        .clicked()
+                    {
+                        action = ChromeAction::ToggleShowHidden;
                         ui.close();
                     }
                 });

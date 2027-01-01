@@ -100,7 +100,7 @@ pub enum ApplyOutcome {
     Ignored,
 }
 
-enum JobKind {
+enum Job {
     Decode {
         asset_id: Option<AssetId>,
         data_url: String,
@@ -108,12 +108,13 @@ enum JobKind {
     EncodeAvif {
         asset_id: AssetId,
         original_data_url: String,
+        quality: f32,
     },
 }
 
-struct Job {
+struct QueuedJob {
     token: JobToken,
-    kind: JobKind,
+    job: Job,
 }
 
 #[derive(Debug, Default)]
@@ -146,7 +147,7 @@ struct Shared {
     idle: Condvar,
     workers_done: Condvar,
     event_tx: Sender<PipelineEvent>,
-    job_rx: Mutex<Receiver<Job>>,
+    job_rx: Mutex<Receiver<QueuedJob>>,
     shutdown: AtomicBool,
 }
 
@@ -158,7 +159,7 @@ struct Shared {
 /// после текущей задачи, увидев shutdown. Оставшиеся в очереди задачи не запускаются;
 /// результаты устаревших поколений отбрасываются.
 pub struct WorkerPool {
-    job_tx: Option<Sender<Job>>,
+    job_tx: Option<Sender<QueuedJob>>,
     event_rx: Receiver<PipelineEvent>,
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
@@ -173,7 +174,7 @@ impl WorkerPool {
     /// Создаёт пул с заданным числом потоков (не меньше одного).
     pub fn with_worker_count(worker_count: usize) -> Self {
         let worker_count = worker_count.max(1);
-        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (job_tx, job_rx) = mpsc::channel::<QueuedJob>();
         let (event_tx, event_rx) = mpsc::channel::<PipelineEvent>();
         let shared = Arc::new(Shared {
             state: Mutex::new(PoolState {
@@ -240,7 +241,7 @@ impl WorkerPool {
     ) -> JobToken {
         let tokens = self.submit_jobs(
             tab_id,
-            vec![JobKind::Decode {
+            vec![Job::Decode {
                 asset_id,
                 data_url: data_url.into(),
             }],
@@ -252,30 +253,39 @@ impl WorkerPool {
     /// `AssetStore`, поэтому статус `Encoding` должен выставить вызывающий.
     /// Для одиночного ассета из хранилища используйте [`Self::enqueue_encode_asset`]
     /// или [`Self::enqueue_pending`].
+    ///
+    /// `quality` передаётся в кодировщик без изменений; допустимый диапазон
+    /// 1.0..=100.0 проверяет [`super::avif::encode_avif_rgba`]. При некорректном
+    /// значении задача завершается событием `AvifFailed` (исходник сохраняется).
     pub fn enqueue_encode(
         &self,
         tab_id: TabId,
         asset_id: AssetId,
         original_data_url: impl Into<String>,
+        quality: f32,
     ) -> JobToken {
         let tokens = self.submit_jobs(
             tab_id,
-            vec![JobKind::EncodeAvif {
+            vec![Job::EncodeAvif {
                 asset_id,
                 original_data_url: original_data_url.into(),
+                quality,
             }],
         );
         tokens.into_iter().next().expect("worker pool is shut down")
     }
 
-    /// Ставит в очередь AVIF-кодирование ассета из хранилища и переводит его
-    /// в `Encoding` до отправки. Возвращает `None` без изменения хранилища,
-    /// если ассета нет, он уже `Ready`/`Encoding` или у него есть `avif_data_url`.
+    /// Ставит в очередь AVIF-кодирование ассета из хранилища с заданным качеством
+    /// и переводит его в `Encoding` до отправки. Возвращает `None` без изменения
+    /// хранилища, если ассета нет, он уже `Ready`/`Encoding` или у него есть
+    /// `avif_data_url`. `quality` должен быть в диапазоне 1.0..=100.0; при
+    /// некорректном значении задача завершится `AvifFailed` (исходник сохраняется).
     pub fn enqueue_encode_asset(
         &self,
         tab_id: TabId,
         asset_id: &AssetId,
         store: &mut AssetStore,
+        quality: f32,
     ) -> Option<JobToken> {
         let original_data_url = {
             let asset = store.get_mut(asset_id)?;
@@ -287,11 +297,18 @@ impl WorkerPool {
             asset.status = AssetStatus::Encoding;
             asset.original_data_url.clone()
         };
-        Some(self.enqueue_encode(tab_id, asset_id.clone(), original_data_url))
+        Some(self.enqueue_encode(tab_id, asset_id.clone(), original_data_url, quality))
     }
 
-    /// Ставит в очередь все `Pending`/`Failed` ассеты без AVIF и переводит их в `Encoding`.
-    pub fn enqueue_pending(&self, tab_id: TabId, store: &mut AssetStore) -> Vec<JobToken> {
+    /// Ставит в очередь все `Pending`/`Failed` ассеты без AVIF с заданным качеством
+    /// и переводит их в `Encoding`. `quality` должен быть в диапазоне 1.0..=100.0;
+    /// при некорректном значении все задачи завершатся `AvifFailed` (исходники сохраняются).
+    pub fn enqueue_pending(
+        &self,
+        tab_id: TabId,
+        store: &mut AssetStore,
+        quality: f32,
+    ) -> Vec<JobToken> {
         let mut ids: Vec<AssetId> = store
             .values()
             .filter(|asset| {
@@ -302,17 +319,18 @@ impl WorkerPool {
             .collect();
         ids.sort();
 
-        let mut kinds = Vec::with_capacity(ids.len());
+        let mut jobs = Vec::with_capacity(ids.len());
         for id in &ids {
             if let Some(asset) = store.get_mut(id) {
                 asset.status = AssetStatus::Encoding;
-                kinds.push(JobKind::EncodeAvif {
+                jobs.push(Job::EncodeAvif {
                     asset_id: id.clone(),
                     original_data_url: asset.original_data_url.clone(),
+                    quality,
                 });
             }
         }
-        self.submit_jobs(tab_id, kinds)
+        self.submit_jobs(tab_id, jobs)
     }
 
     /// Неблокирующе извлекает следующее событие.
@@ -442,8 +460,8 @@ impl WorkerPool {
         }
     }
 
-    fn submit_jobs(&self, tab_id: TabId, kinds: Vec<JobKind>) -> Vec<JobToken> {
-        if kinds.is_empty() {
+    fn submit_jobs(&self, tab_id: TabId, jobs: Vec<Job>) -> Vec<JobToken> {
+        if jobs.is_empty() {
             return Vec::new();
         }
         let Some(sender) = self.job_tx.as_ref() else {
@@ -453,7 +471,7 @@ impl WorkerPool {
         let tokens = {
             let mut state = lock(&self.shared.state);
             let generation = state.current_generation(tab_id);
-            let count = kinds.len();
+            let count = jobs.len();
             state
                 .progress
                 .entry((tab_id, generation))
@@ -473,8 +491,8 @@ impl WorkerPool {
         };
 
         let mut failed = 0usize;
-        for (token, kind) in tokens.iter().copied().zip(kinds) {
-            if sender.send(Job { token, kind }).is_err() {
+        for (token, job) in tokens.iter().copied().zip(jobs) {
+            if sender.send(QueuedJob { token, job }).is_err() {
                 failed += 1;
             }
         }
@@ -566,7 +584,7 @@ fn worker_loop(shared: &Shared) {
     }
 }
 
-fn process_job(shared: &Shared, job: Job) {
+fn process_job(shared: &Shared, job: QueuedJob) {
     if !generation_is_current(shared, job.token) {
         finish_stale_job(shared);
         return;
@@ -574,13 +592,13 @@ fn process_job(shared: &Shared, job: Job) {
 
     let token = job.token;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        execute_job(&token, &job.kind)
+        execute_job(&token, &job.job)
     }));
     let event = match outcome {
         Ok(event) => event,
         Err(_) => failure_event(
             &token,
-            &job.kind,
+            &job.job,
             "внутренняя ошибка обработки задачи изображения".to_owned(),
         ),
     };
@@ -623,9 +641,9 @@ fn complete_job(shared: &Shared, token: &JobToken, event: PipelineEvent) {
     }
 }
 
-fn execute_job(token: &JobToken, kind: &JobKind) -> PipelineEvent {
-    match kind {
-        JobKind::Decode { asset_id, data_url } => match decode_from_data_url(data_url) {
+fn execute_job(token: &JobToken, job: &Job) -> PipelineEvent {
+    match job {
+        Job::Decode { asset_id, data_url } => match decode_from_data_url(data_url) {
             Ok(decoded) => {
                 let thumbnail = Arc::new(make_thumbnail(&decoded));
                 PipelineEvent::Decoded {
@@ -641,10 +659,11 @@ fn execute_job(token: &JobToken, kind: &JobKind) -> PipelineEvent {
                 error,
             },
         },
-        JobKind::EncodeAvif {
+        Job::EncodeAvif {
             asset_id,
             original_data_url,
-        } => match encode_original(original_data_url) {
+            quality,
+        } => match encode_original(original_data_url, *quality) {
             Ok((avif_data_url, thumbnail)) => PipelineEvent::AvifEncoded {
                 job: *token,
                 asset_id: asset_id.clone(),
@@ -660,14 +679,14 @@ fn execute_job(token: &JobToken, kind: &JobKind) -> PipelineEvent {
     }
 }
 
-fn failure_event(token: &JobToken, kind: &JobKind, error: String) -> PipelineEvent {
-    match kind {
-        JobKind::Decode { asset_id, .. } => PipelineEvent::DecodeFailed {
+fn failure_event(token: &JobToken, job: &Job, error: String) -> PipelineEvent {
+    match job {
+        Job::Decode { asset_id, .. } => PipelineEvent::DecodeFailed {
             job: *token,
             asset_id: asset_id.clone(),
             error,
         },
-        JobKind::EncodeAvif { asset_id, .. } => PipelineEvent::AvifFailed {
+        Job::EncodeAvif { asset_id, .. } => PipelineEvent::AvifFailed {
             job: *token,
             asset_id: asset_id.clone(),
             error,
@@ -682,10 +701,13 @@ fn decode_from_data_url(data_url: &str) -> Result<DecodedImage, String> {
         .map_err(|error| format!("не удалось декодировать изображение: {error}"))
 }
 
-fn encode_original(original_data_url: &str) -> Result<(String, DecodedImage), String> {
+fn encode_original(
+    original_data_url: &str,
+    quality: f32,
+) -> Result<(String, DecodedImage), String> {
     let decoded = decode_from_data_url(original_data_url)
         .map_err(|error| format!("не удалось закодировать изображение в AVIF: {error}"))?;
-    let avif_bytes = encode_avif(&decoded)
+    let avif_bytes = encode_avif(&decoded, quality)
         .map_err(|error| format!("не удалось закодировать изображение в AVIF: {error}"))?;
     let avif_data_url = encode_data_url("image/avif", &avif_bytes);
     let thumbnail = make_thumbnail(&decoded);

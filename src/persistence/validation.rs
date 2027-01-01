@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use chrono::DateTime;
 
 use crate::assets::{DecodeError, decode_data_url, sniff_image_media_type};
+use crate::model::GroupId;
 use crate::model::limits::LOCATION_WIDTH_MIN;
 use crate::model::limits::{LOCATION_ASPECT_MAX, LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX};
 use crate::model::limits::{MAX_ANCHORS_PER_LOCATION, MAX_GROUP_NAME_CHARS, MAX_GROUPS};
@@ -15,7 +16,7 @@ use crate::model::limits::{MAX_WAYPOINT_ACROSS, MAX_WAYPOINT_ALONG, MIN_ATTACH};
 use crate::model::limits::{MIN_WAYPOINT_ACROSS, MIN_WAYPOINT_ALONG};
 
 use super::error::LoadError;
-use super::project_file::{FORMAT_ID, FORMAT_VERSION, ProjectFile, RoadDto};
+use super::project_file::{FORMAT_ID, FORMAT_VERSION, ProjectDto, ProjectFile, RoadDto};
 
 /// Полностью проверяет DTO `.gridmap`: формат, версию, структуру, ссылки, лимиты,
 /// границы чисел, data URL, лимит, медиатип и сигнатуру изображений.
@@ -69,6 +70,7 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
         .iter()
         .map(|group| group.id.as_str())
         .collect();
+    validate_group_tree(project, &group_ids)?;
 
     let mut location_ids: HashSet<&str> = HashSet::with_capacity(project.nodes.len());
     let mut anchor_ids: HashSet<&str> = HashSet::new();
@@ -110,9 +112,8 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
         }
     }
 
-    let mut path_pairs: HashSet<(&str, &str)> = HashSet::new();
     for road in &project.roads {
-        validate_road(road, &mut ids, &anchor_ids, &mut path_pairs)?;
+        validate_road(road, &mut ids, &anchor_ids)?;
     }
 
     for note in &project.notes {
@@ -154,7 +155,6 @@ fn validate_road<'a>(
     road: &'a RoadDto,
     ids: &mut HashSet<&'a str>,
     anchor_ids: &HashSet<&'a str>,
-    path_pairs: &mut HashSet<(&'a str, &'a str)>,
 ) -> Result<(), LoadError> {
     register_id(ids, "roads", road.id.as_str())?;
     check_text_len("roads.name", &road.name, MAX_TITLE_CHARS)?;
@@ -170,18 +170,6 @@ fn validate_road<'a>(
         return Err(LoadError::UnknownReference {
             field: "roads.to",
             id: road.to.to_string(),
-        });
-    }
-    let pair = if road.from.as_str() <= road.to.as_str() {
-        (road.from.as_str(), road.to.as_str())
-    } else {
-        (road.to.as_str(), road.from.as_str())
-    };
-    if !path_pairs.insert(pair) {
-        return Err(LoadError::DuplicatePath {
-            id: road.id.to_string(),
-            from: road.from.to_string(),
-            to: road.to.to_string(),
         });
     }
     if let Some(hours) = road.travel_hours {
@@ -203,6 +191,47 @@ fn validate_road<'a>(
             MIN_WAYPOINT_ACROSS,
             MAX_WAYPOINT_ACROSS,
         )?;
+    }
+    Ok(())
+}
+
+/// Проверяет дерево групп: parentId существует, не указывает на саму группу
+/// и не образует циклов.
+fn validate_group_tree(project: &ProjectDto, group_ids: &HashSet<&str>) -> Result<(), LoadError> {
+    for group in &project.groups {
+        let Some(parent_id) = &group.parent_id else {
+            continue;
+        };
+        if !group_ids.contains(parent_id.as_str()) {
+            return Err(LoadError::UnknownReference {
+                field: "groups.parentId",
+                id: parent_id.to_string(),
+            });
+        }
+        if parent_id == &group.id {
+            return Err(LoadError::InvalidGroupParent {
+                group: group.id.to_string(),
+                reason: "группа не может быть родителем самой себе".to_owned(),
+            });
+        }
+    }
+    for group in &project.groups {
+        let mut path: HashSet<&str> = HashSet::new();
+        let mut current = Some(group.id.as_str());
+        while let Some(id) = current {
+            if !path.insert(id) {
+                return Err(LoadError::InvalidGroupParent {
+                    group: group.id.to_string(),
+                    reason: "цикл в дереве групп".to_owned(),
+                });
+            }
+            current = project
+                .groups
+                .iter()
+                .find(|candidate| candidate.id.as_str() == id)
+                .and_then(|candidate| candidate.parent_id.as_ref())
+                .map(GroupId::as_str);
+        }
     }
     Ok(())
 }

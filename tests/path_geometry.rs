@@ -310,61 +310,290 @@ fn around_multiple_foreign_cards_is_deterministic_and_order_independent() {
     }
 }
 
-#[test]
-fn notes_are_not_obstacles_and_blocked_anchor_falls_back_to_over() {
-    let mut with_note = corridor_project();
-    with_note.notes.push(Note {
-        id: NoteId::from("note-chord"),
-        x: 300.0,
-        y: -20.0,
+fn note_fixture(id: &str, x: f32, y: f32, title: &str, text: &str) -> Note {
+    Note {
+        id: NoteId::from(id),
+        x,
+        y,
         width: NOTE_DEFAULT_WIDTH,
         height: None,
         tone: NoteTone::Parchment,
-        title: "Заметка на пути".to_owned(),
-        text: "Не препятствие для обхода.".to_owned(),
+        title: title.to_owned(),
+        text: text.to_owned(),
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
         attachment: None,
-    });
-    let plain = corridor_project();
-    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
-        let mut way = path("way-around", "pin-source", "pin-target", 24.0);
-        way.shape = shape;
-        way.routing = PathRouting::Around;
-        let without_note = path_geometry(&plain, &way).expect("anchors exist");
-        let with_note_geometry = path_geometry(&with_note, &way).expect("anchors exist");
-        assert_eq!(with_note_geometry.routing, PathRouting::Around);
-        assert_eq!(
-            with_note_geometry, without_note,
-            "notes must not change the Around route ({shape:?})"
-        );
-        assert_outside_obstacles(&with_note_geometry, &[&with_note.locations[2]]);
+        hidden: false,
+        locked: false,
     }
+}
 
-    // Только источник и цель (и заметка на хорде): чужих локаций нет → прямая форма Over.
-    let mut no_obstacles = corridor_project();
-    no_obstacles.locations.truncate(2);
-    no_obstacles.notes = with_note.notes.clone();
+fn group_fixture(id: &str, name: &str, color: GroupColor) -> Group {
+    Group {
+        id: GroupId::from(id),
+        name: name.to_owned(),
+        color,
+        parent_id: None,
+        hidden: false,
+        locked: false,
+    }
+}
+
+fn source_target_project(notes: Vec<Note>) -> Project {
+    project(
+        "Обход заметки",
+        vec![
+            location(
+                "loc-source",
+                0.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-source", 1.0, 0.5)],
+            ),
+            location(
+                "loc-target",
+                520.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-target", 0.0, 0.5)],
+            ),
+        ],
+        Vec::new(),
+        notes,
+    )
+}
+
+fn assert_outside_clearance_rects(geometry: &PathGeometry, rects: &[Rect]) {
+    let samples = geometry.sample(2.0);
+    assert!(
+        samples.len() >= 2,
+        "geometry must produce at least two samples"
+    );
+    for point in &samples {
+        for rect in rects {
+            assert!(
+                !strictly_inside(rect, *point),
+                "sample {point:?} enters clearance rectangle {rect:?}"
+            );
+        }
+    }
+    for pair in samples.windows(2) {
+        assert!(
+            dist(pair[0], pair[1]) <= 2.0 + EPS,
+            "sample spacing must not exceed 2 px"
+        );
+    }
+}
+
+#[test]
+fn visible_note_is_around_obstacle_and_hidden_note_and_card_are_ignored() {
+    let base = source_target_project(vec![note_fixture(
+        "note-chord",
+        250.0,
+        -40.0,
+        "Заметка на пути",
+        "коротко",
+    )]);
+    let obstacle = note_rect(&base.notes[0]);
+    let clearance = obstacle.inflate(ROUTE_CLEARANCE);
+    assert!(
+        strictly_inside(&clearance, [380.0, 50.0]),
+        "the note clearance must cover the chord midpoint"
+    );
+    assert!(
+        !strictly_inside(&clearance, [160.0, 50.0]) && !strictly_inside(&clearance, [520.0, 50.0]),
+        "the note clearance must not contain the anchors"
+    );
+
     for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
-        let mut around = path("way-around", "pin-source", "pin-target", 24.0);
+        let mut around = path("way-note", "pin-source", "pin-target", 24.0);
         around.shape = shape;
         around.routing = PathRouting::Around;
-        around.bend = 0.25;
         let mut over = around.clone();
         over.routing = PathRouting::Over;
-        let around_geometry = path_geometry(&no_obstacles, &around).expect("anchors exist");
-        let over_geometry = path_geometry(&no_obstacles, &over).expect("anchors exist");
+        let over_geometry = path_geometry(&base, &over).expect("anchors exist");
+
+        let visible = path_geometry(&base, &around).expect("anchors exist");
         assert_eq!(
-            around_geometry.routing,
+            visible.routing,
+            PathRouting::Around,
+            "{shape:?} must route around the visible note"
+        );
+        assert_eq!(visible.shape, shape);
+        assert_outside_clearance_rects(&visible, &[clearance]);
+        assert_close(
+            dist(visible.tip, visible.target),
+            ARROW_GAP,
+            1.0e-2,
+            "note detour keeps the arrow gap",
+        );
+        let deviation = visible
+            .flatten(0.25)
+            .iter()
+            .map(|point| (point[1] - 50.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            deviation > 30.0,
+            "{shape:?} must detour around the note, deviation {deviation}"
+        );
+
+        let mut hidden_note = base.clone();
+        hidden_note.notes[0].hidden = true;
+        let hidden = path_geometry(&hidden_note, &around).expect("anchors exist");
+        assert_eq!(
+            hidden.routing,
             PathRouting::Over,
-            "a note alone must not trigger Around ({shape:?})"
+            "{shape:?}: hidden note must not trigger Around"
         );
         assert_eq!(
-            around_geometry, over_geometry,
-            "no foreign locations → Over geometry ({shape:?})"
+            hidden, over_geometry,
+            "{shape:?}: hidden note geometry equals Over"
+        );
+
+        let mut group_note = base.clone();
+        group_note.notes[0].group_id = Some(GroupId::from("grp-hidden"));
+        let mut hidden = group_fixture("grp-hidden", "Скрытая", GroupColor::Gold);
+        hidden.hidden = true;
+        group_note.groups.push(hidden);
+        let via_group = path_geometry(&group_note, &around).expect("anchors exist");
+        assert_eq!(
+            via_group, over_geometry,
+            "{shape:?}: group-hidden note must not trigger Around"
+        );
+
+        // Видимая чужая карточка — препятствие; скрытая карточка игнорируется.
+        let cards = corridor_project();
+        let card_geometry = path_geometry(&cards, &around).expect("anchors exist");
+        assert_eq!(card_geometry.routing, PathRouting::Around);
+        assert_outside_obstacles(&card_geometry, &[&cards.locations[2]]);
+        let mut hidden_cards = cards.clone();
+        hidden_cards.locations[2].hidden = true;
+        let cards_over = path_geometry(&hidden_cards, &over).expect("anchors exist");
+        let hidden_card_geometry = path_geometry(&hidden_cards, &around).expect("anchors exist");
+        assert_eq!(
+            hidden_card_geometry, cards_over,
+            "{shape:?}: hidden foreign card must be ignored"
         );
     }
+}
 
+#[test]
+fn measured_note_height_detours_around_and_affects_hit_test_geometry() {
+    let mut atlas = source_target_project(vec![note_fixture(
+        "note-measured",
+        250.0,
+        0.0,
+        "Заметка измеренной высоты",
+        "коротко",
+    )]);
+    let estimated_height = note_height(&atlas.notes[0]);
+    let note_y = 50.0 - estimated_height - 40.0;
+    atlas.notes[0].y = note_y;
+    assert_close(
+        note_rect(&atlas.notes[0]).bottom(),
+        10.0,
+        EPS,
+        "estimated note bottom stays above the chord",
+    );
+    let estimate_clearance = note_rect(&atlas.notes[0]).inflate(ROUTE_CLEARANCE);
+    assert!(
+        !strictly_inside(&estimate_clearance, [380.0, 50.0]),
+        "the estimate must not block the chord"
+    );
+
+    let measured_height = 400.0_f32;
+    let measured_rect = Rect::new(250.0, note_y, NOTE_DEFAULT_WIDTH, measured_height);
+    let measured_clearance = measured_rect.inflate(ROUTE_CLEARANCE);
+    assert!(
+        strictly_inside(&measured_clearance, [380.0, 50.0]),
+        "the measured note must block the chord"
+    );
+    let mut heights = std::collections::HashMap::new();
+    heights.insert(NoteId::from("note-measured"), measured_height);
+
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let mut way = path("way-measured", "pin-source", "pin-target", 24.0);
+        way.shape = shape;
+        way.routing = PathRouting::Around;
+        let estimate = path_geometry(&atlas, &way).expect("anchors exist");
+        let estimate_deviation = estimate
+            .flatten(0.25)
+            .iter()
+            .map(|point| (point[1] - 50.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            estimate_deviation <= 1.0,
+            "{shape:?}: unmeasured estimate must leave the chord free, deviation {estimate_deviation}"
+        );
+
+        let measured =
+            path_geometry_with_note_heights(&atlas, &way, Some(&heights)).expect("anchors exist");
+        assert_eq!(
+            measured.routing,
+            PathRouting::Around,
+            "{shape:?}: measured note height must force a detour"
+        );
+        assert_outside_clearance_rects(&measured, &[measured_clearance]);
+        let measured_deviation = measured
+            .flatten(0.25)
+            .iter()
+            .map(|point| (point[1] - 50.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            measured_deviation > 60.0,
+            "{shape:?}: measured note detour must leave the chord, deviation {measured_deviation}"
+        );
+        assert_ne!(measured, estimate);
+    }
+
+    let mut way = path("way-measured", "pin-source", "pin-target", 24.0);
+    way.shape = PathShape::Angular;
+    way.routing = PathRouting::Around;
+    atlas.paths = vec![way.clone()];
+    let measured =
+        path_geometry_with_note_heights(&atlas, &way, Some(&heights)).expect("anchors exist");
+    let probe = measured
+        .sample(1.0)
+        .into_iter()
+        .max_by(|a, b| (a[1] - 50.0).abs().total_cmp(&(b[1] - 50.0).abs()))
+        .expect("measured geometry has samples");
+    assert!(
+        (probe[1] - 50.0).abs() > PATH_HIT_TOLERANCE * 2.0,
+        "probe must lie far from the chord: {probe:?}"
+    );
+    assert!(!measured_rect.contains(probe));
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(&atlas, probe, None, None, &[], None, false),
+        None
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            probe,
+            None,
+            None,
+            &[],
+            Some(&heights),
+            false
+        ),
+        Some(HitTarget::Path {
+            path_id: way.id.clone()
+        })
+    );
+
+    // Скрытая заметка с измеренной высотой не считается препятствием.
+    atlas.notes[0].hidden = true;
+    let hidden_estimate = path_geometry(&atlas, &way).expect("anchors exist");
+    let hidden_measured =
+        path_geometry_with_note_heights(&atlas, &way, Some(&heights)).expect("anchors exist");
+    assert_eq!(hidden_measured, hidden_estimate);
+    assert_eq!(hidden_measured.routing, PathRouting::Over);
+}
+
+#[test]
+fn blocked_anchor_falls_back_to_over() {
     // Чужая карточка накрывает якорь-источник запасом ROUTE_CLEARANCE → обход невозможен → Over.
     let blocked_project = project(
         "Закрытый якорь",

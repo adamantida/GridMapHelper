@@ -44,6 +44,8 @@ fn location(id: &str, x: f32, y: f32, width: f32, aspect: f32, anchors: Vec<Anch
         anchors,
         z_index: DEFAULT_BLOCK_Z,
         group_id: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -63,6 +65,8 @@ fn path(id: &str, from: &str, to: &str) -> Path {
         waypoints: Vec::new(),
         description: String::new(),
         z_index: DEFAULT_PATH_Z,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -86,6 +90,8 @@ fn note(id: &str, x: f32, y: f32, text: &str, z_index: i32) -> Note {
         z_index,
         group_id: None,
         attachment: None,
+        hidden: false,
+        locked: false,
     }
 }
 
@@ -3052,5 +3058,940 @@ fn qa_hit_test_with_labels_and_note_heights_uses_measured_note_height() {
         ),
         Some(HitTarget::Note { note_id }),
         "measured height 320 must override the stored explicit height"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// QA: обход заметок, measured-высоты и скрытые объекты
+// ---------------------------------------------------------------------------
+
+fn hidden_group(id: &str) -> Group {
+    Group {
+        id: GroupId::from(id),
+        name: id.to_owned(),
+        color: GroupColor::Gold,
+        parent_id: None,
+        hidden: true,
+        locked: false,
+    }
+}
+
+fn note_obstacle_project() -> Project {
+    project(
+        vec![
+            location(
+                "loc-source",
+                0.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-source", 1.0, 0.5)],
+            ),
+            location(
+                "loc-target",
+                520.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-target", 0.0, 0.5)],
+            ),
+        ],
+        Vec::new(),
+        vec![note("note-chord", 250.0, -40.0, "Заметка на пути", 0)],
+    )
+}
+
+#[test]
+fn around_obstacles_include_visible_notes_and_ignore_hidden_notes_and_cards() {
+    let base = note_obstacle_project();
+    let obstacle = note_rect(&base.notes[0]);
+    let clearance = obstacle.inflate(ROUTE_CLEARANCE);
+    assert!(
+        strictly_inside(&clearance, [380.0, 50.0]),
+        "the visible note must block the chord"
+    );
+    assert!(
+        !strictly_inside(&clearance, [160.0, 50.0]) && !strictly_inside(&clearance, [520.0, 50.0]),
+        "the path anchors must stay outside the note clearance"
+    );
+
+    let card_atlas = project(
+        vec![
+            location(
+                "loc-source",
+                0.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-source", 1.0, 0.5)],
+            ),
+            location(
+                "loc-target",
+                520.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-target", 0.0, 0.5)],
+            ),
+            location(
+                "loc-block",
+                250.0,
+                -20.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-block", 0.5, 0.5)],
+            ),
+        ],
+        Vec::new(),
+        Vec::new(),
+    );
+    let block_clearance = location_frame_rect(&card_atlas.locations[2]).inflate(ROUTE_CLEARANCE);
+    assert!(
+        strictly_inside(&block_clearance, [380.0, 50.0]),
+        "the foreign card must block the chord"
+    );
+
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let way = shaped_path(
+            "way-note",
+            "pin-source",
+            "pin-target",
+            shape,
+            PathRouting::Around,
+        );
+        let mut over = way.clone();
+        over.routing = PathRouting::Over;
+        let expected_over = path_geometry(&base, &over).expect("source and target anchors exist");
+
+        // Видимая заметка — препятствие для Around, все формы обходят её с запасом.
+        let visible = path_geometry(&base, &way).expect("anchors exist");
+        assert_eq!(
+            visible.routing,
+            PathRouting::Around,
+            "{shape:?} must detour around a visible note"
+        );
+        assert_eq!(visible.shape, shape);
+        assert_samples_outside(&visible, &[clearance]);
+        assert_close(
+            dist(visible.tip, visible.target),
+            ARROW_GAP,
+            1.0e-2,
+            "note detour keeps the arrow gap",
+        );
+        let deviation = visible
+            .flatten(0.25)
+            .iter()
+            .map(|point| (point[1] - 50.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            deviation > 30.0,
+            "{shape:?} must leave the chord to clear the visible note, deviation {deviation}"
+        );
+
+        // Явно скрытая заметка препятствием не считается.
+        let mut hidden_note = base.clone();
+        hidden_note.notes[0].hidden = true;
+        let hidden_note_geometry = path_geometry(&hidden_note, &way).expect("anchors exist");
+        assert_eq!(
+            hidden_note_geometry.routing,
+            PathRouting::Over,
+            "{shape:?}: a single hidden note must not trigger Around"
+        );
+        assert_eq!(
+            hidden_note_geometry, expected_over,
+            "{shape:?}: hidden note geometry equals Over"
+        );
+
+        // Скрытость заметки наследуется от группы.
+        let mut group_note = base.clone();
+        group_note.notes[0].group_id = Some(GroupId::from("grp-hidden-note"));
+        group_note.groups.push(hidden_group("grp-hidden-note"));
+        let group_hidden_geometry = path_geometry(&group_note, &way).expect("anchors exist");
+        assert_eq!(
+            group_hidden_geometry, expected_over,
+            "{shape:?}: group-hidden note must be ignored"
+        );
+        group_note.groups[0].hidden = false;
+        let group_visible_geometry = path_geometry(&group_note, &way).expect("anchors exist");
+        assert_eq!(
+            group_visible_geometry, visible,
+            "{shape:?}: a note in a visible group is an obstacle again"
+        );
+
+        // Видимая чужая локация — препятствие; скрытая (явно или группой) — нет.
+        let visible_card = path_geometry(&card_atlas, &way).expect("anchors exist");
+        assert_eq!(
+            visible_card.routing,
+            PathRouting::Around,
+            "{shape:?} must detour around a visible foreign card"
+        );
+        assert_samples_outside(&visible_card, &[block_clearance]);
+        let mut hidden_card = card_atlas.clone();
+        hidden_card.locations[2].hidden = true;
+        let hidden_card_geometry = path_geometry(&hidden_card, &way).expect("anchors exist");
+        assert_eq!(
+            hidden_card_geometry, expected_over,
+            "{shape:?}: hidden foreign card must be ignored"
+        );
+        let mut group_card = card_atlas.clone();
+        group_card.locations[2].group_id = Some(GroupId::from("grp-hidden-card"));
+        group_card.groups.push(hidden_group("grp-hidden-card"));
+        let group_card_geometry = path_geometry(&group_card, &way).expect("anchors exist");
+        assert_eq!(
+            group_card_geometry, expected_over,
+            "{shape:?}: group-hidden foreign card must be ignored"
+        );
+    }
+}
+
+#[test]
+fn around_uses_measured_note_height_and_hit_test_shares_measured_geometry() {
+    let note_id = NoteId::from("note-measured");
+    let mut atlas = project(
+        vec![
+            location(
+                "loc-source",
+                0.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-source", 1.0, 0.5)],
+            ),
+            location(
+                "loc-target",
+                520.0,
+                0.0,
+                160.0,
+                1.6,
+                vec![anchor("pin-target", 0.0, 0.5)],
+            ),
+        ],
+        Vec::new(),
+        vec![note("note-measured", 250.0, 0.0, "коротко", 0)],
+    );
+    let estimated_height = note_height(&atlas.notes[0]);
+    let note_y = 50.0 - estimated_height - 40.0;
+    atlas.notes[0].y = note_y;
+    assert_close(
+        note_rect(&atlas.notes[0]).bottom(),
+        10.0,
+        EPS,
+        "estimated note bottom stays well above the chord",
+    );
+    let estimate_clearance = note_rect(&atlas.notes[0]).inflate(ROUTE_CLEARANCE);
+    assert!(
+        !strictly_inside(&estimate_clearance, [380.0, 50.0]),
+        "the estimated note height must not block the chord"
+    );
+
+    let measured_height = 400.0;
+    let measured_rect = Rect::new(250.0, note_y, NOTE_DEFAULT_WIDTH, measured_height);
+    let measured_clearance = measured_rect.inflate(ROUTE_CLEARANCE);
+    assert!(
+        strictly_inside(&measured_clearance, [380.0, 50.0]),
+        "the measured note height must block the chord"
+    );
+    let mut measured = std::collections::HashMap::new();
+    measured.insert(note_id.clone(), measured_height);
+    let mut nan_height = std::collections::HashMap::new();
+    nan_height.insert(note_id.clone(), f32::NAN);
+    let empty: std::collections::HashMap<NoteId, f32> = std::collections::HashMap::new();
+
+    for shape in [PathShape::Curved, PathShape::Flex, PathShape::Angular] {
+        let way = shaped_path(
+            "way-measured",
+            "pin-source",
+            "pin-target",
+            shape,
+            PathRouting::Around,
+        );
+        let estimate = path_geometry(&atlas, &way).expect("anchors exist");
+        let estimate_deviation = estimate
+            .flatten(0.25)
+            .iter()
+            .map(|point| (point[1] - 50.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            estimate_deviation <= 1.0,
+            "{shape:?}: unmeasured estimate must leave the chord free, deviation {estimate_deviation}"
+        );
+
+        let measured_geometry =
+            path_geometry_with_note_heights(&atlas, &way, Some(&measured)).expect("anchors exist");
+        assert_eq!(
+            measured_geometry.routing,
+            PathRouting::Around,
+            "{shape:?}: measured note height must make the chord blocked"
+        );
+        assert_eq!(measured_geometry.shape, shape);
+        assert_samples_outside(&measured_geometry, &[measured_clearance]);
+        assert_close(
+            dist(measured_geometry.tip, measured_geometry.target),
+            ARROW_GAP,
+            1.0e-2,
+            "measured-note detour keeps the arrow gap",
+        );
+        let measured_deviation = measured_geometry
+            .flatten(0.25)
+            .iter()
+            .map(|point| (point[1] - 50.0).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            measured_deviation > 60.0,
+            "{shape:?}: measured note detour must leave the chord, deviation {measured_deviation}"
+        );
+        assert_ne!(
+            measured_geometry, estimate,
+            "{shape:?}: measured height must change the geometry"
+        );
+        assert_eq!(
+            measured_geometry,
+            path_geometry_with_note_heights(&atlas, &way, Some(&measured)).expect("anchors exist"),
+            "{shape:?}: measured geometry must be deterministic"
+        );
+        assert_eq!(
+            path_geometry_with_note_heights(&atlas, &way, Some(&nan_height))
+                .expect("anchors exist"),
+            estimate,
+            "{shape:?}: NaN measured height must fall back to the estimate"
+        );
+        assert_eq!(
+            path_geometry_with_note_heights(&atlas, &way, Some(&empty)).expect("anchors exist"),
+            estimate,
+            "{shape:?}: missing measured height must fall back to the estimate"
+        );
+    }
+
+    // Полный hit-test с картой высот обязан использовать ту же measured-геометрию Around.
+    let way = shaped_path(
+        "way-measured",
+        "pin-source",
+        "pin-target",
+        PathShape::Angular,
+        PathRouting::Around,
+    );
+    atlas.paths = vec![way.clone()];
+    let measured_geometry =
+        path_geometry_with_note_heights(&atlas, &way, Some(&measured)).expect("anchors exist");
+    let probe = measured_geometry
+        .sample(1.0)
+        .into_iter()
+        .max_by(|a, b| (a[1] - 50.0).abs().total_cmp(&(b[1] - 50.0).abs()))
+        .expect("measured geometry has samples");
+    assert!(
+        (probe[1] - 50.0).abs() > PATH_HIT_TOLERANCE * 2.0,
+        "probe must lie far from the straight chord: {probe:?}"
+    );
+    assert!(
+        !measured_rect.contains(probe),
+        "probe must not be inside the measured note rect: {probe:?}"
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(&atlas, probe, None, None, &[], None, false),
+        None,
+        "without measured heights the straight route misses the detour probe"
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            probe,
+            None,
+            None,
+            &[],
+            Some(&measured),
+            false
+        ),
+        Some(HitTarget::Path {
+            path_id: way.id.clone()
+        }),
+        "hit-test must build Around geometry with the measured note height"
+    );
+}
+
+#[test]
+fn hit_test_excludes_hidden_locations_notes_anchors_and_handles_by_default() {
+    let mut atlas = project(
+        vec![
+            location(
+                "loc-hidden",
+                100.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-hidden", 0.5, 0.5)],
+            ),
+            location(
+                "loc-group-hidden",
+                400.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-group", 0.5, 0.5)],
+            ),
+            location(
+                "loc-visible",
+                100.0,
+                400.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-visible", 0.5, 0.5)],
+            ),
+        ],
+        Vec::new(),
+        vec![
+            note("note-hidden", 100.0, 300.0, "Скрытая заметка", 0),
+            note(
+                "note-group-hidden",
+                400.0,
+                300.0,
+                "Заметка скрытой группы",
+                0,
+            ),
+        ],
+    );
+    atlas.locations[0].hidden = true;
+    atlas.locations[1].group_id = Some(GroupId::from("grp-hidden"));
+    atlas.notes[0].hidden = true;
+    atlas.notes[1].group_id = Some(GroupId::from("grp-hidden"));
+    atlas.groups.push(hidden_group("grp-hidden"));
+
+    let loc_hidden = LocationId::from("loc-hidden");
+    let loc_group_hidden = LocationId::from("loc-group-hidden");
+
+    // Локации: по умолчанию не находятся, с include_hidden=true находятся.
+    for (point, id) in [
+        ([150.0, 120.0], &loc_hidden),
+        ([450.0, 120.0], &loc_group_hidden),
+    ] {
+        assert_eq!(
+            hit_test_location(&atlas, point),
+            None,
+            "hidden location {id}"
+        );
+        assert_eq!(
+            hit_test_location_with_hidden(&atlas, point, false),
+            None,
+            "hidden location with include_hidden=false {id}"
+        );
+        assert_eq!(
+            hit_test_location_with_hidden(&atlas, point, true),
+            Some(id.clone()),
+            "hidden location with include_hidden=true {id}"
+        );
+        assert_eq!(
+            hit_test(&atlas, point, None, None),
+            None,
+            "full hit-test hides location {id}"
+        );
+        assert_eq!(
+            hit_test_with_labels_note_heights_and_hidden(
+                &atlas,
+                point,
+                None,
+                None,
+                &[],
+                None,
+                false
+            ),
+            None,
+            "full hidden-aware hit-test default excludes location {id}"
+        );
+        assert_eq!(
+            hit_test_with_labels_note_heights_and_hidden(
+                &atlas,
+                point,
+                None,
+                None,
+                &[],
+                None,
+                true
+            ),
+            Some(HitTarget::Location {
+                location_id: id.clone()
+            }),
+            "full hidden-aware hit-test includes location {id}"
+        );
+    }
+    assert_eq!(
+        hit_test_location(&atlas, [150.0, 420.0]),
+        Some(LocationId::from("loc-visible")),
+        "visible locations remain hittable"
+    );
+
+    // Заметки: скрытые явно и через группу.
+    let note_hidden = NoteId::from("note-hidden");
+    let note_group_hidden = NoteId::from("note-group-hidden");
+    for (point, id) in [
+        ([120.0, 310.0], &note_hidden),
+        ([420.0, 310.0], &note_group_hidden),
+    ] {
+        assert_eq!(hit_test_note(&atlas, point), None, "hidden note {id}");
+        assert_eq!(
+            hit_test_note_with_hidden(&atlas, point, false),
+            None,
+            "hidden note with include_hidden=false {id}"
+        );
+        assert_eq!(
+            hit_test_note_with_hidden(&atlas, point, true),
+            Some(id.clone()),
+            "hidden note with include_hidden=true {id}"
+        );
+        assert_eq!(
+            hit_test(&atlas, point, None, None),
+            None,
+            "full hit-test hides note {id}"
+        );
+        assert_eq!(
+            hit_test_with_labels_note_heights_and_hidden(
+                &atlas,
+                point,
+                None,
+                None,
+                &[],
+                None,
+                true
+            ),
+            Some(HitTarget::Note {
+                note_id: id.clone()
+            }),
+            "full hidden-aware hit-test includes note {id}"
+        );
+    }
+
+    // Якоря скрытых локаций.
+    for (point, anchor_id, location_id) in [
+        (
+            [200.0, 150.0],
+            AnchorId::from("pin-hidden"),
+            loc_hidden.clone(),
+        ),
+        (
+            [500.0, 150.0],
+            AnchorId::from("pin-group"),
+            loc_group_hidden.clone(),
+        ),
+    ] {
+        assert_eq!(
+            hit_test_anchor(&atlas, point),
+            None,
+            "anchor of hidden location {anchor_id}"
+        );
+        assert_eq!(hit_test_anchor_with_hidden(&atlas, point, false), None);
+        assert_eq!(
+            hit_test_anchor_with_hidden(&atlas, point, true),
+            Some((anchor_id.clone(), location_id.clone())),
+            "anchor of hidden location with include_hidden=true {anchor_id}"
+        );
+    }
+    assert_eq!(
+        hit_test_anchor(&atlas, [200.0, 450.0]),
+        Some((
+            AnchorId::from("pin-visible"),
+            LocationId::from("loc-visible")
+        )),
+        "visible anchors remain hittable"
+    );
+
+    // Ручки ресайза скрытых локаций.
+    for (handle, id) in [
+        ([300.0, 200.0], &loc_hidden),
+        ([600.0, 200.0], &loc_group_hidden),
+    ] {
+        assert_eq!(
+            hit_test_resize_handle(&atlas, Some(id), handle),
+            None,
+            "hidden location handle {id}"
+        );
+        assert_eq!(
+            hit_test_resize_handle_with_hidden(&atlas, Some(id), handle, true),
+            Some(id.clone()),
+            "hidden location handle with include_hidden=true {id}"
+        );
+        assert_eq!(
+            hit_test_with_labels_note_heights_and_hidden(
+                &atlas,
+                handle,
+                Some(id),
+                None,
+                &[],
+                None,
+                false
+            ),
+            None,
+            "full hit-test default hides resize handle {id}"
+        );
+        assert_eq!(
+            hit_test_with_labels_note_heights_and_hidden(
+                &atlas,
+                handle,
+                Some(id),
+                None,
+                &[],
+                None,
+                true
+            ),
+            Some(HitTarget::ResizeHandle {
+                location_id: id.clone()
+            }),
+            "full hit-test includes resize handle {id}"
+        );
+    }
+}
+
+#[test]
+fn hit_test_excludes_hidden_paths_ends_labels_anchors_and_waypoints_by_default() {
+    let mut atlas = project(
+        vec![
+            location(
+                "loc-a",
+                0.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-a", 0.5, 0.5)],
+            ),
+            location(
+                "loc-b",
+                400.0,
+                0.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-b", 0.5, 0.5)],
+            ),
+            location(
+                "loc-d",
+                400.0,
+                300.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-d", 0.5, 0.5)],
+            ),
+            location(
+                "loc-e",
+                0.0,
+                300.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-e", 0.5, 0.5)],
+            ),
+            location(
+                "loc-hidden-end",
+                200.0,
+                250.0,
+                100.0,
+                1.0,
+                vec![anchor("pin-hidden-end", 0.5, 0.5)],
+            ),
+        ],
+        vec![
+            {
+                let mut hidden_line = shaped_path(
+                    "way-hidden-line",
+                    "pin-a",
+                    "pin-b",
+                    PathShape::Angular,
+                    PathRouting::Over,
+                );
+                hidden_line.hidden = true;
+                hidden_line
+            },
+            {
+                let mut flex_hidden = shaped_path(
+                    "way-flex-hidden",
+                    "pin-a",
+                    "pin-d",
+                    PathShape::Flex,
+                    PathRouting::Over,
+                );
+                flex_hidden.hidden = true;
+                flex_hidden
+            },
+            shaped_path(
+                "way-hidden-end",
+                "pin-e",
+                "pin-hidden-end",
+                PathShape::Angular,
+                PathRouting::Over,
+            ),
+        ],
+        Vec::new(),
+    );
+    atlas.locations[4].group_id = Some(GroupId::from("grp-hidden-end"));
+    atlas.groups.push(hidden_group("grp-hidden-end"));
+
+    let hidden_line = &atlas.paths[0];
+    let line_geometry = path_geometry(&atlas, hidden_line).expect("line geometry");
+    let line_midpoint = line_geometry.midpoint();
+    assert_eq!(
+        hit_test_path(&atlas, line_midpoint, PATH_HIT_TOLERANCE),
+        None,
+        "explicitly hidden path must not be hit by default"
+    );
+    assert_eq!(
+        hit_test_path_with_hidden(&atlas, line_midpoint, PATH_HIT_TOLERANCE, true),
+        Some(hidden_line.id.clone()),
+        "explicitly hidden path must be hit with include_hidden=true"
+    );
+    assert_eq!(
+        hit_test(&atlas, line_midpoint, None, None),
+        None,
+        "full hit-test hides an explicitly hidden path"
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            line_midpoint,
+            None,
+            None,
+            &[],
+            None,
+            true
+        ),
+        Some(HitTarget::Path {
+            path_id: hidden_line.id.clone()
+        }),
+        "full hit-test includes an explicitly hidden path"
+    );
+
+    // Путь со скрытым концом (локация скрыта через группу).
+    let hidden_end = &atlas.paths[2];
+    let end_geometry = path_geometry(&atlas, hidden_end).expect("hidden-end geometry");
+    let end_midpoint = end_geometry.midpoint();
+    assert_eq!(
+        hit_test_path(&atlas, end_midpoint, PATH_HIT_TOLERANCE),
+        None,
+        "path with a hidden endpoint must not be hit by default"
+    );
+    assert_eq!(
+        hit_test_path_with_hidden(&atlas, end_midpoint, PATH_HIT_TOLERANCE, true),
+        Some(hidden_end.id.clone()),
+        "path with a hidden endpoint must be hit with include_hidden=true"
+    );
+    assert_eq!(hit_test(&atlas, end_midpoint, None, None), None);
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            end_midpoint,
+            None,
+            None,
+            &[],
+            None,
+            true
+        ),
+        Some(HitTarget::Path {
+            path_id: hidden_end.id.clone()
+        }),
+        "full hit-test includes a path with a hidden endpoint"
+    );
+    // Якорь скрытой локации-конца.
+    let hidden_end_anchor = [250.0, 300.0];
+    assert_eq!(hit_test_anchor(&atlas, hidden_end_anchor), None);
+    assert_eq!(
+        hit_test_anchor_with_hidden(&atlas, hidden_end_anchor, true),
+        Some((
+            AnchorId::from("pin-hidden-end"),
+            LocationId::from("loc-hidden-end")
+        ))
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            hidden_end_anchor,
+            None,
+            None,
+            &[],
+            None,
+            true
+        ),
+        Some(HitTarget::Anchor {
+            anchor_id: AnchorId::from("pin-hidden-end"),
+            location_id: LocationId::from("loc-hidden-end"),
+        })
+    );
+
+    // Явная скрытость локации-конца тоже скрывает путь и её якорь.
+    let mut explicit_end = atlas.clone();
+    explicit_end.locations[4].hidden = true;
+    explicit_end.locations[4].group_id = None;
+    assert_eq!(
+        hit_test_path(&explicit_end, end_midpoint, PATH_HIT_TOLERANCE),
+        None
+    );
+    assert_eq!(
+        hit_test_path_with_hidden(&explicit_end, end_midpoint, PATH_HIT_TOLERANCE, true),
+        Some(hidden_end.id.clone())
+    );
+    assert_eq!(hit_test_anchor(&explicit_end, hidden_end_anchor), None);
+    assert_eq!(
+        hit_test_anchor_with_hidden(&explicit_end, hidden_end_anchor, true),
+        Some((
+            AnchorId::from("pin-hidden-end"),
+            LocationId::from("loc-hidden-end")
+        ))
+    );
+
+    // Waypoint-маркеры скрытого Flex-пути.
+    let flex_hidden = &atlas.paths[1];
+    let flex_a = anchor_world_pos_by_id(&atlas, &flex_hidden.from).expect("flex source anchor");
+    let flex_b = anchor_world_pos_by_id(&atlas, &flex_hidden.to).expect("flex target anchor");
+    let waypoints =
+        resolved_waypoint_positions(flex_a, flex_b, PathShape::Flex, &flex_hidden.waypoints);
+    assert_eq!(waypoints.len(), 2);
+    let waypoint_point = waypoints[0];
+    assert_eq!(
+        hit_test_waypoint(&atlas, Some(&flex_hidden.id), waypoint_point),
+        None,
+        "waypoint of hidden path must not be hit by default"
+    );
+    assert_eq!(
+        hit_test_waypoint_with_hidden(&atlas, Some(&flex_hidden.id), waypoint_point, true),
+        Some((flex_hidden.id.clone(), 0)),
+        "waypoint of hidden path must be hit with include_hidden=true"
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            waypoint_point,
+            None,
+            Some(&flex_hidden.id),
+            &[],
+            None,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            waypoint_point,
+            None,
+            Some(&flex_hidden.id),
+            &[],
+            None,
+            true
+        ),
+        Some(HitTarget::Waypoint {
+            path_id: flex_hidden.id.clone(),
+            index: 0,
+        })
+    );
+
+    // Подписи скрытых путей (собственная скрытость и скрытый конец).
+    let make_label = |path_id: &PathId, center: [f32; 2]| PathLabel {
+        path_id: path_id.clone(),
+        center,
+        rect: Rect::from_center(center, [80.0, 28.0]),
+        size: [80.0, 28.0],
+        overlap_area: 0.0,
+    };
+    let labels = [
+        make_label(&hidden_line.id, [250.0, 90.0]),
+        make_label(&hidden_end.id, [120.0, 300.0]),
+    ];
+    for (point, path_id) in [
+        ([250.0, 90.0], &hidden_line.id),
+        ([120.0, 300.0], &hidden_end.id),
+    ] {
+        let label = make_label(path_id, point);
+        assert_eq!(
+            hit_test_path_labels_in_project(&atlas, std::slice::from_ref(&label), point),
+            None,
+            "label of hidden path {path_id} must not be hit by default"
+        );
+        assert_eq!(
+            hit_test_path_labels_in_project_with_hidden(
+                &atlas,
+                std::slice::from_ref(&label),
+                point,
+                true
+            ),
+            Some(path_id.clone()),
+            "label of hidden path {path_id} must be hit with include_hidden=true"
+        );
+        assert_eq!(
+            hit_test_with_labels(&atlas, point, None, None, &labels),
+            None,
+            "full hit-test hides label of hidden path {path_id}"
+        );
+        assert_eq!(
+            hit_test_with_labels_note_heights_and_hidden(
+                &atlas, point, None, None, &labels, None, true
+            ),
+            Some(HitTarget::PathLabel {
+                path_id: path_id.clone()
+            }),
+            "full hit-test includes label of hidden path {path_id}"
+        );
+    }
+
+    // Ручка ресайза скрытой локации (скрытый конец пути).
+    let hidden_end_id = LocationId::from("loc-hidden-end");
+    let handle = [300.0, 350.0];
+    assert_eq!(
+        hit_test_resize_handle(&atlas, Some(&hidden_end_id), handle),
+        None
+    );
+    assert_eq!(
+        hit_test_resize_handle_with_hidden(&atlas, Some(&hidden_end_id), handle, true),
+        Some(hidden_end_id.clone())
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            handle,
+            Some(&hidden_end_id),
+            None,
+            &[],
+            None,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &atlas,
+            handle,
+            Some(&hidden_end_id),
+            None,
+            &[],
+            None,
+            true
+        ),
+        Some(HitTarget::ResizeHandle {
+            location_id: hidden_end_id
+        })
+    );
+}
+
+#[test]
+fn hit_test_include_hidden_participates_in_normal_z_priority() {
+    let mut atlas = project(
+        vec![location("loc-hidden", 0.0, 0.0, 200.0, 2.0, Vec::new())],
+        Vec::new(),
+        vec![note("note-visible", 0.0, 0.0, "Видимая заметка", 0)],
+    );
+    atlas.locations[0].hidden = true;
+    atlas.locations[0].z_index = 10;
+    let point = [20.0, 20.0];
+
+    assert_eq!(
+        hit_test(&atlas, point, None, None),
+        Some(HitTarget::Note {
+            note_id: NoteId::from("note-visible")
+        }),
+        "hidden higher-z location is ignored by default, visible note wins"
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(&atlas, point, None, None, &[], None, false),
+        Some(HitTarget::Note {
+            note_id: NoteId::from("note-visible")
+        })
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(&atlas, point, None, None, &[], None, true),
+        Some(HitTarget::Location {
+            location_id: LocationId::from("loc-hidden")
+        }),
+        "with include_hidden=true the hidden location participates normally and wins by z_index"
     );
 }

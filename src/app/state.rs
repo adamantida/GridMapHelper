@@ -3,9 +3,64 @@
 
 use std::collections::HashSet;
 
-use crate::model::{AnchorId, GroupId, LocationId, NoteId, PathId, Project};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    AnchorId, GroupId, LocationId, NoteId, PathId, PathKind, PathRouting, PathShape, Project,
+    group_descendant_ids,
+};
 
 pub use crate::model::TabId;
+
+/// Параметры шаблона пути: вид, форма, прохождение и направленность.
+///
+/// Шаблоны — UI-состояние (не часть `.gridmap`); персистентная копия живёт
+/// в настройках приложения, а `CanvasState` хранит runtime-зеркало.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PathTemplate {
+    /// Вид пути.
+    pub kind: PathKind,
+    /// Форма линии.
+    pub shape: PathShape,
+    /// Режим прохождения.
+    pub routing: PathRouting,
+    /// Двунаправленная стрелка.
+    pub bidirectional: bool,
+}
+
+impl Default for PathTemplate {
+    fn default() -> Self {
+        Self {
+            kind: PathKind::Road,
+            shape: PathShape::Curved,
+            routing: PathRouting::Over,
+            bidirectional: false,
+        }
+    }
+}
+
+/// Названия трёх встроенных шаблонов путей.
+pub const PATH_TEMPLATE_NAMES: [&str; 3] = ["Дорога", "Тропа", "Тайная тропа"];
+
+/// Встроенные шаблоны путей по умолчанию: «Дорога», «Тропа», «Тайная тропа».
+pub fn default_path_templates() -> [PathTemplate; 3] {
+    [
+        PathTemplate::default(),
+        PathTemplate {
+            kind: PathKind::Trail,
+            shape: PathShape::Flex,
+            routing: PathRouting::Over,
+            bidirectional: false,
+        },
+        PathTemplate {
+            kind: PathKind::Secret,
+            shape: PathShape::Angular,
+            routing: PathRouting::Over,
+            bidirectional: false,
+        },
+    ]
+}
 
 /// Активный инструмент полотна.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -167,6 +222,13 @@ impl SelectModifiers {
 pub enum DragKind {
     /// Перемещение текущего выделения (локация, заметка, группа или множество блоков).
     Move,
+    /// Перемещение существующей точки привязки по изображению локации.
+    Anchor {
+        /// Перетаскиваемая точка привязки.
+        anchor_id: AnchorId,
+        /// Локация, которой принадлежит точка.
+        location_id: LocationId,
+    },
     /// Изменение ширины локации.
     Resize(LocationId),
     /// Изменение ширины и высоты заметки перетаскиванием её угла.
@@ -194,6 +256,10 @@ pub struct DragSession {
     /// Начальная высота заметки в мировых px для `DragKind::ResizeNote`
     /// (для остальных видов — `0.0`).
     pub start_height: f32,
+    /// Начальная нормализованная координата `u` якоря для `DragKind::Anchor`.
+    pub start_u: f32,
+    /// Начальная нормализованная координата `v` якоря для `DragKind::Anchor`.
+    pub start_v: f32,
 }
 
 /// Текстовое поле, редактируемое поверх полотна.
@@ -323,23 +389,35 @@ pub(crate) fn block_exists(project: &Project, block: &BlockRef) -> bool {
     }
 }
 
-/// Участники группы в порядке проекта: сначала локации, затем заметки.
+/// Участники группы и всех её дочерних групп в порядке проекта: сначала локации,
+/// затем заметки.
 pub(crate) fn group_members(project: &Project, group_id: &GroupId) -> Vec<BlockRef> {
+    let group_ids: HashSet<GroupId> = group_descendant_ids(project, group_id)
+        .into_iter()
+        .collect();
     let mut members = Vec::new();
     for location in &project.locations {
-        if location.group_id.as_ref() == Some(group_id) {
+        if location
+            .group_id
+            .as_ref()
+            .is_some_and(|id| group_ids.contains(id))
+        {
             members.push(BlockRef::Location(location.id.clone()));
         }
     }
     for note in &project.notes {
-        if note.group_id.as_ref() == Some(group_id) {
+        if note
+            .group_id
+            .as_ref()
+            .is_some_and(|id| group_ids.contains(id))
+        {
             members.push(BlockRef::Note(note.id.clone()));
         }
     }
     members
 }
 
-/// Группа, в которой состоит блок (если группа существует в проекте).
+/// Ближайшая группа, в которой состоит блок (если группа существует в проекте).
 pub(crate) fn group_of_block(project: &Project, block: &BlockRef) -> Option<GroupId> {
     let group_id = match block {
         BlockRef::Location(id) => {
