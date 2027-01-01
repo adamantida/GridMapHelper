@@ -41,8 +41,6 @@ pub(crate) const NOTE_BODY_PLACEHOLDER: &str = "Добавьте описани�
 pub(crate) const NOTE_PAD_X: f32 = 14.0;
 pub(crate) const NOTE_PAD_TOP: f32 = 12.0;
 pub(crate) const NOTE_PAD_BOTTOM: f32 = 10.0;
-pub(crate) const NOTE_HEAD_HEIGHT: f32 = 24.0;
-pub(crate) const NOTE_HEAD_GAP: f32 = 5.0;
 pub(crate) const NOTE_TITLE_PAD_Y: f32 = 1.0;
 pub(crate) const NOTE_TITLE_MARGIN_BOTTOM: f32 = 2.0;
 pub(crate) const NOTE_BODY_PAD_Y: f32 = 3.0;
@@ -53,7 +51,7 @@ pub(crate) const NOTE_TEXT_WIDTH: f32 = NOTE_WIDTH - NOTE_PAD_X * 2.0;
 
 /// Смещение поля заголовка заметки от верха карточки (базовые точки).
 pub(crate) fn note_title_top_offset() -> f32 {
-    NOTE_PAD_TOP + NOTE_HEAD_HEIGHT + NOTE_HEAD_GAP
+    NOTE_PAD_TOP
 }
 
 /// Высота поля заголовка заметки (базовые точки).
@@ -87,15 +85,13 @@ pub(crate) fn note_body_box_height(ctx: &Context, note: &Note, zoom: f32) -> f32
     (galley.size().y + 2.0 * NOTE_BODY_PAD_Y * zoom).max(NOTE_MIN_TEXT_HEIGHT * zoom)
 }
 
-/// Высота «хрома» заметки (головка, заголовок, подвал) без текста (базовые точки).
+/// Высота «хрома» заметки (заголовок, подвал и отступы) без текста (базовые точки).
 pub(crate) fn note_chrome_height() -> f32 {
     let title = TextRole::NoteTitle.style();
     let footer = TextRole::NoteFooter.style();
     let title_box = title.base_size * title.line_height + 2.0 * NOTE_TITLE_PAD_Y;
     let footer_line = footer.base_size * footer.line_height;
     NOTE_PAD_TOP
-        + NOTE_HEAD_HEIGHT
-        + NOTE_HEAD_GAP
         + title_box
         + NOTE_TITLE_MARGIN_BOTTOM
         + NOTE_FOOTER_MARGIN_TOP
@@ -149,9 +145,9 @@ pub(crate) fn note_body_screen_pos(card_screen: Rect, zoom: f32) -> Pos2 {
 
 pub(crate) const PLAQUE_PAD_X: f32 = 4.0;
 pub(crate) const PLAQUE_TOP_GAP: f32 = 2.0;
-pub(crate) const PLAQUE_TEXT_LEFT: f32 = 37.0;
+pub(crate) const PLAQUE_TEXT_LEFT: f32 = 10.0;
 pub(crate) const PLAQUE_TEXT_TOP: f32 = 9.0;
-pub(crate) const PLAQUE_TEXT_SIDE_INSET: f32 = 57.0;
+pub(crate) const PLAQUE_TEXT_SIDE_INSET: f32 = 24.0;
 
 /// Мировой прямоугольник заголовка на табличке локации (одна строка).
 pub(crate) fn location_title_world_rect(location: &Location) -> WorldRect {

@@ -1,9 +1,27 @@
 //! Встроенные OFL-шрифты «Атласа Мастера».
 //!
-//! PT Serif (заголовки), PT Sans (интерфейс) и JetBrains Mono (координаты)
+//! Inter (интерфейс: оболочка, инспектор, диалоги, меню, описания на полотне
+//! и заметки), PT Serif (только названия локаций на полотне и знак бренда) и
+//! JetBrains Mono (числа, координаты, проценты масштаба, горячие клавиши)
 //! компилируются в бинарник через `include_bytes!`. Сеть и системные шрифты
 //! в рантайме не используются; встроенные шрифты egui остаются только
 //! запасным звеном для служебных пиктограмм.
+//!
+//! ## Inter
+//!
+//! - **Источник:** Google Fonts, каталог `ofl/inter` репозитория
+//!   `github.com/google/fonts` (файлы `Inter[opsz,wght].ttf` и `OFL.txt`).
+//! - **Срез каталога:** коммит google/fonts
+//!   `dbfdcd6cf817c18d0ea706577a40d9c490f2d821` от 2026-12-02, который
+//!   указывает на форк `googlefonts/inter` и upstream
+//!   `rsms/inter` — коммит `66647c0bbbe41a850d79d9c76fb13add3378940f`,
+//!   версия шрифта `Version 4.001;git-66647c0bb`.
+//! - **Статические начертания:** `Inter-Regular.ttf` (wght=400),
+//!   `Inter-Medium.ttf` (wght=500) и `Inter-SemiBold.ttf` (wght=600)
+//!   получены из вариативного шрифта через
+//!   `fontTools.varLib.instancer.instantiateVariableFont` (fontTools 4.69.1)
+//!   с фиксированной оптической осью `opsz=14`.
+//! - **Лицензия:** SIL Open Font License 1.1, текст — `assets/fonts/OFL-Inter.txt`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,14 +33,16 @@ use egui::{Context, FontFamily, FontId};
 // Байты шрифтов (OFL 1.1, лицензии лежат рядом в assets/fonts/)
 // ----------------------------------------------------------------------
 
+/// Inter Regular (wght=400, opsz=14; кириллица + латиница).
+pub const INTER_REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
+/// Inter Medium (wght=500, opsz=14).
+pub const INTER_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
+/// Inter SemiBold (wght=600, opsz=14).
+pub const INTER_SEMIBOLD: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
 /// PT Serif Regular (кириллица + латиница).
 pub const PT_SERIF_REGULAR: &[u8] = include_bytes!("../../assets/fonts/PT_Serif-Web-Regular.ttf");
 /// PT Serif Bold.
 pub const PT_SERIF_BOLD: &[u8] = include_bytes!("../../assets/fonts/PT_Serif-Web-Bold.ttf");
-/// PT Sans Regular.
-pub const PT_SANS_REGULAR: &[u8] = include_bytes!("../../assets/fonts/PT_Sans-Web-Regular.ttf");
-/// PT Sans Bold.
-pub const PT_SANS_BOLD: &[u8] = include_bytes!("../../assets/fonts/PT_Sans-Web-Bold.ttf");
 /// JetBrains Mono Regular.
 pub const JETBRAINS_MONO_REGULAR: &[u8] =
     include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
@@ -33,10 +53,12 @@ pub const JETBRAINS_MONO_BOLD: &[u8] = include_bytes!("../../assets/fonts/JetBra
 // Ключи шрифтов в FontDefinitions и имена семейств
 // ----------------------------------------------------------------------
 
-/// Ключ PT Sans Regular в `FontDefinitions::font_data`.
-pub const KEY_SANS: &str = "pt-sans";
-/// Ключ PT Sans Bold в `FontDefinitions::font_data`.
-pub const KEY_SANS_BOLD: &str = "pt-sans-bold";
+/// Ключ Inter Regular в `FontDefinitions::font_data`.
+pub const KEY_SANS: &str = "inter-regular";
+/// Ключ Inter Medium в `FontDefinitions::font_data`.
+pub const KEY_SANS_MEDIUM: &str = "inter-medium";
+/// Ключ Inter SemiBold в `FontDefinitions::font_data`.
+pub const KEY_SANS_BOLD: &str = "inter-semibold";
 /// Ключ PT Serif Regular в `FontDefinitions::font_data`.
 pub const KEY_SERIF: &str = "pt-serif";
 /// Ключ PT Serif Bold в `FontDefinitions::font_data`.
@@ -46,13 +68,15 @@ pub const KEY_MONO: &str = "jetbrains-mono";
 /// Ключ JetBrains Mono Bold в `FontDefinitions::font_data`.
 pub const KEY_MONO_BOLD: &str = "jetbrains-mono-bold";
 
-/// Имя семейства PT Sans Regular (интерфейс).
-pub const FAMILY_SANS: &str = "PT Sans";
-/// Имя семейства PT Sans Bold.
-pub const FAMILY_SANS_BOLD: &str = "PT Sans Bold";
+/// Имя семейства Inter Regular (основной интерфейс).
+pub const FAMILY_SANS: &str = "Inter";
+/// Имя семейства Inter Medium (акцентные подписи интерфейса).
+pub const FAMILY_SANS_MEDIUM: &str = "Inter Medium";
+/// Имя семейства Inter SemiBold (полужирные заголовки интерфейса).
+pub const FAMILY_SANS_BOLD: &str = "Inter SemiBold";
 /// Имя семейства PT Serif Regular.
 pub const FAMILY_SERIF: &str = "PT Serif";
-/// Имя семейства PT Serif Bold (заголовки).
+/// Имя семейства PT Serif Bold (названия локаций на полотне, бренд).
 pub const FAMILY_SERIF_BOLD: &str = "PT Serif Bold";
 /// Имя семейства JetBrains Mono Regular.
 pub const FAMILY_MONO: &str = "JetBrains Mono";
@@ -60,8 +84,9 @@ pub const FAMILY_MONO: &str = "JetBrains Mono";
 pub const FAMILY_MONO_BOLD: &str = "JetBrains Mono Bold";
 
 /// Все пользовательские семейства шрифтов.
-pub const FAMILIES: [&str; 6] = [
+pub const FAMILIES: [&str; 7] = [
     FAMILY_SANS,
+    FAMILY_SANS_MEDIUM,
     FAMILY_SANS_BOLD,
     FAMILY_SERIF,
     FAMILY_SERIF_BOLD,
@@ -71,19 +96,21 @@ pub const FAMILIES: [&str; 6] = [
 
 /// Роль шрифта в типографике приложения.
 ///
-/// `egui::FontId` не различает насыщенность, поэтому полужирные начертания
-/// зарегистрированы как отдельные семейства.
+/// `egui::FontId` не различает насыщенность, поэтому начертания Inter и
+/// PT Serif зарегистрированы как отдельные семейства.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FontRole {
-    /// PT Sans Regular — основной интерфейсный текст.
+    /// Inter Regular — основной интерфейсный текст, описания на полотне и заметки.
     Sans,
-    /// PT Sans Bold — акцентные подписи интерфейса.
+    /// Inter Medium — акцентные подписи и подзаголовки интерфейса.
+    SansMedium,
+    /// Inter SemiBold — полужирные заголовки и кнопки интерфейса.
     SansBold,
     /// PT Serif Regular.
     Serif,
-    /// PT Serif Bold — заголовки локаций, заметок и инспектора.
+    /// PT Serif Bold — названия локаций на полотне и знак бренда.
     SerifBold,
-    /// JetBrains Mono Regular — координаты и числовые значения.
+    /// JetBrains Mono Regular — координаты, числа и служебные метки.
     Mono,
     /// JetBrains Mono Bold — бейджи и акценты моноширинного текста.
     MonoBold,
@@ -94,6 +121,7 @@ impl FontRole {
     pub const fn family_name(self) -> &'static str {
         match self {
             Self::Sans => FAMILY_SANS,
+            Self::SansMedium => FAMILY_SANS_MEDIUM,
             Self::SansBold => FAMILY_SANS_BOLD,
             Self::Serif => FAMILY_SERIF,
             Self::SerifBold => FAMILY_SERIF_BOLD,
@@ -132,17 +160,19 @@ fn family_chain(
         .collect()
 }
 
-/// Собирает `FontDefinitions` с встроенными PT Serif, PT Sans и JetBrains Mono.
+/// Собирает `FontDefinitions` с встроенными Inter, PT Serif и JetBrains Mono.
 ///
-/// `FontFamily::Proportional` начинается с PT Sans, `FontFamily::Monospace` —
-/// с JetBrains Mono. Дополнительные семейства (`PT Sans Bold`, `PT Serif`,
-/// `PT Serif Bold`, `JetBrains Mono Bold`) доступны через [`FontRole`].
+/// `FontFamily::Proportional` начинается с Inter Regular, `FontFamily::Monospace` —
+/// с JetBrains Mono. Дополнительные семейства (`Inter Medium`, `Inter SemiBold`,
+/// `PT Serif`, `PT Serif Bold`, `JetBrains Mono Bold`) доступны через
+/// [`FontRole`].
 pub fn build_font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
 
-    let custom: [(&str, &'static [u8]); 6] = [
-        (KEY_SANS, PT_SANS_REGULAR),
-        (KEY_SANS_BOLD, PT_SANS_BOLD),
+    let custom: [(&str, &'static [u8]); 7] = [
+        (KEY_SANS, INTER_REGULAR),
+        (KEY_SANS_MEDIUM, INTER_MEDIUM),
+        (KEY_SANS_BOLD, INTER_SEMIBOLD),
         (KEY_SERIF, PT_SERIF_REGULAR),
         (KEY_SERIF_BOLD, PT_SERIF_BOLD),
         (KEY_MONO, JETBRAINS_MONO_REGULAR),
@@ -160,16 +190,33 @@ pub fn build_font_definitions() -> FontDefinitions {
     let serif_fallback: &[&str] = &["Ubuntu-Light", "egui-icons"];
     let mono_fallback: &[&str] = &["Hack", "Ubuntu-Light", "egui-icons"];
 
-    let proportional = family_chain(&[KEY_SANS, KEY_SANS_BOLD], sans_fallback, &fonts.font_data);
+    let proportional = family_chain(
+        &[KEY_SANS, KEY_SANS_MEDIUM, KEY_SANS_BOLD],
+        sans_fallback,
+        &fonts.font_data,
+    );
     let monospace = family_chain(&[KEY_MONO, KEY_MONO_BOLD], mono_fallback, &fonts.font_data);
     fonts
         .families
         .insert(FontFamily::Proportional, proportional);
     fonts.families.insert(FontFamily::Monospace, monospace);
 
-    let named: [(&str, &[&str], &[&str]); 6] = [
-        (FAMILY_SANS, &[KEY_SANS, KEY_SANS_BOLD], sans_fallback),
-        (FAMILY_SANS_BOLD, &[KEY_SANS_BOLD, KEY_SANS], sans_fallback),
+    let named: [(&str, &[&str], &[&str]); 7] = [
+        (
+            FAMILY_SANS,
+            &[KEY_SANS, KEY_SANS_MEDIUM, KEY_SANS_BOLD],
+            sans_fallback,
+        ),
+        (
+            FAMILY_SANS_MEDIUM,
+            &[KEY_SANS_MEDIUM, KEY_SANS, KEY_SANS_BOLD],
+            sans_fallback,
+        ),
+        (
+            FAMILY_SANS_BOLD,
+            &[KEY_SANS_BOLD, KEY_SANS, KEY_SANS_MEDIUM],
+            sans_fallback,
+        ),
         (
             FAMILY_SERIF,
             &[KEY_SERIF, KEY_SERIF_BOLD, KEY_SANS],

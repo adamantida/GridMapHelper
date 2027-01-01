@@ -9,18 +9,27 @@
 
 use egui::{
     Align, Color32, Context, CornerRadius, CursorIcon, FontId, Layout, PointerButton, Rect,
-    ResizeDirection, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, pos2, vec2,
+    ResizeDirection, Sense, Stroke, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 
 use crate::app::{AppUiState, AtlasTab, TabSet};
+use crate::theme::palette::CONTROL_RADIUS;
 use crate::theme::{FontRole, palette, with_alpha};
 
 use super::top_bar::{UiIcon, paint_ui_icon};
+use super::widgets::{keyboard_activated, paint_focus_ring, paint_rounded_line};
 
 pub use crate::app::files::projects_dir;
 
 /// Высота собственной шапки окна.
-pub const CHROME_HEIGHT: f32 = 38.0;
+pub const CHROME_HEIGHT: f32 = 32.0;
+
+/// Ширина кнопки окна (свернуть / развернуть / закрыть).
+const WINDOW_BUTTON_WIDTH: f32 = 46.0;
+/// Ширина кнопки GitHub в правом блоке шапки.
+const GITHUB_BUTTON_WIDTH: f32 = 32.0;
+/// Ширина разделителя с вертикальной линией.
+const CHROME_SEPARATOR_WIDTH: f32 = 3.0;
 
 /// URL репозитория GitHub. Пока не настроен (`None`), кнопка GitHub неактивна
 /// и показывает подсказку. Можно задать при сборке переменной окружения
@@ -122,20 +131,13 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, CHROME_HEIGHT), Sense::hover());
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::ZERO, p.chrome_top);
+    painter.rect_filled(rect, CornerRadius::ZERO, p.chrome);
     painter.line_segment(
         [
             pos2(rect.left(), rect.bottom() - 0.5),
             pos2(rect.right(), rect.bottom() - 0.5),
         ],
         Stroke::new(1.0, p.line),
-    );
-    painter.line_segment(
-        [
-            pos2(rect.left(), rect.top() + 0.5),
-            pos2(rect.right(), rect.top() + 0.5),
-        ],
-        Stroke::new(1.0, with_alpha(p.text, 8)),
     );
     let ctx = ui.ctx().clone();
     let mut action = ChromeAction::None;
@@ -153,11 +155,11 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
-    // Кнопки окна и GitHub справа.
-    let right_width = 171.0;
+    // Кнопки окна 46×32 и GitHub справа.
+    let right_width = WINDOW_BUTTON_WIDTH * 3.0 + CHROME_SEPARATOR_WIDTH + GITHUB_BUTTON_WIDTH;
     let right_rect = Rect::from_min_max(
-        pos2(rect.right() - 6.0 - right_width, rect.top()),
-        pos2(rect.right() - 6.0, rect.bottom()),
+        pos2(rect.right() - right_width, rect.top()),
+        pos2(rect.right(), rect.bottom()),
     );
     let maximized = state.maximized;
     let github_on = github_available();
@@ -167,7 +169,7 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
             ui.set_clip_rect(right_rect);
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 0.0;
             if window_button(ui, UiIcon::Close, true, "Закрыть окно", true) {
                 action = ChromeAction::Exit;
             }
@@ -197,7 +199,7 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
             } else {
                 "Репозиторий GitHub пока не настроен"
             };
-            if window_button(ui, UiIcon::Github, github_on, github_tip, false) && github_on {
+            if github_button(ui, github_on, github_tip) {
                 action = ChromeAction::OpenGithub;
             }
         },
@@ -219,8 +221,8 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
     }
     let menus_left = rect.left() + 8.0;
     let menus_rect = Rect::from_min_max(
-        pos2(menus_left, rect.top() + 3.0),
-        pos2(menus_left + menus_w + 10.0, rect.bottom() - 3.0),
+        pos2(menus_left, rect.top() + 4.0),
+        pos2(menus_left + menus_w + 10.0, rect.bottom() - 4.0),
     );
     let has_file = tabs
         .active()
@@ -248,8 +250,19 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
             widgets.open.weak_bg_fill = p.panel_3;
             widgets.open.bg_fill = p.panel_3;
             widgets.open.fg_stroke = Stroke::new(1.0, p.text);
-            ui.spacing_mut().button_padding = vec2(8.0, 4.0);
-            ui.spacing_mut().interact_size.y = 26.0;
+            for state in [
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+                &mut widgets.open,
+            ] {
+                state.corner_radius = CornerRadius::same(CONTROL_RADIUS as u8);
+            }
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Button, FontRole::Sans.font_id(12.0));
+            ui.spacing_mut().button_padding = vec2(8.0, 3.0);
+            ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().item_spacing.x = 2.0;
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("Файл", |ui| {
@@ -429,21 +442,26 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                             egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
                         )
                         .show(ui, |ui| {
-                            let title_font = FontId::new(11.5, FontRole::SansBold.family());
+                            let title_font = FontRole::SansBold.font_id(11.5);
                             ui.horizontal_centered(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().item_spacing.x = 2.0;
                                 for tab in tabs.tabs() {
                                     let text_w = ui
                                         .painter()
                                         .layout_no_wrap(
                                             tab.display_title().to_owned(),
                                             title_font.clone(),
-                                            p.text,
+                                            Color32::WHITE,
                                         )
                                         .size()
                                         .x;
-                                    let width =
-                                        (text_w + 12.0 + 12.0 + 8.0 + 22.0).clamp(96.0, 196.0);
+                                    let width = (text_w
+                                        + 10.0
+                                        + 8.0
+                                        + 2.0
+                                        + 22.0
+                                        + if tab.dirty() { 11.0 } else { 0.0 })
+                                    .clamp(96.0, 196.0);
                                     let active = active_id == Some(tab.tab_id);
                                     let (body_clicked, close_clicked, tab_rect) =
                                         tab_widget(ui, tab, width, active, tab.dirty());
@@ -468,7 +486,7 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                 .max_rect(plus_rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.set_clip_rect(plus_rect);
+                ui.set_clip_rect(plus_rect.expand(2.0));
                 if plus_button(ui) {
                     action = ChromeAction::NewProject;
                 }
@@ -486,44 +504,53 @@ fn tab_widget(
     dirty: bool,
 ) -> (bool, bool, Rect) {
     let p = palette();
-    let title_font = FontId::new(11.5, FontRole::SansBold.family());
+    let title_font = FontRole::SansBold.font_id(11.5);
     let close_w = 22.0;
-    // Между body и крестиком действует item_spacing = 3 px полосы вкладок.
-    let body_w = (width - close_w - 3.0).max(40.0);
-    let (body_rect, body_resp) = ui.allocate_exact_size(vec2(body_w, 28.0), Sense::click());
-    let hovered = body_resp.hovered();
-    let (fill, stroke, text_color) = if active {
-        (p.panel_2, p.line_strong, p.text)
+    // Между body и крестиком действует item_spacing = 2 px полосы вкладок.
+    let body_w = (width - close_w - 2.0).max(40.0);
+    let (body_rect, body_resp) =
+        ui.allocate_exact_size(vec2(body_w, CHROME_HEIGHT), Sense::click());
+    let (close_rect, close_resp) =
+        ui.allocate_exact_size(vec2(close_w, CHROME_HEIGHT), Sense::click());
+    let body_hovered = body_resp.hovered();
+    let close_hovered = close_resp.hovered();
+    let hovered = body_hovered || close_hovered;
+    let body_keyboard = keyboard_activated(ui, &body_resp);
+    let close_keyboard = keyboard_activated(ui, &close_resp);
+    let show_close = active || hovered || body_resp.has_focus() || close_resp.has_focus();
+    let tab_rect = body_rect.union(close_rect);
+    let painter = ui.painter().clone();
+
+    let text_color = if active || hovered { p.text } else { p.text_2 };
+    let fill = if active {
+        Some(p.panel_2)
     } else if hovered {
-        (p.surface_hover, p.line, p.text)
+        Some(p.surface_hover)
     } else {
-        (Color32::TRANSPARENT, Color32::TRANSPARENT, p.text_2)
+        None
     };
-    let painter = ui.painter().with_clip_rect(body_rect);
-    painter.rect_filled(body_rect, CornerRadius::same(8), fill);
-    if stroke != Color32::TRANSPARENT {
-        painter.rect_stroke(
-            body_rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0, stroke),
-            StrokeKind::Inside,
-        );
+    if let Some(fill) = fill {
+        painter.rect_filled(tab_rect, CornerRadius::ZERO, fill);
     }
     if active {
         painter.line_segment(
             [
-                pos2(body_rect.left() + 9.0, body_rect.bottom() - 1.5),
-                pos2(body_rect.right() - 3.0, body_rect.bottom() - 1.5),
+                pos2(tab_rect.left(), tab_rect.bottom() - 1.0),
+                pos2(tab_rect.right(), tab_rect.bottom() - 1.0),
             ],
-            Stroke::new(1.5, p.accent),
+            Stroke::new(2.0, p.accent),
         );
     }
+    if body_resp.has_focus() {
+        paint_focus_ring(&painter, body_rect.shrink(2.0), 2.0);
+    }
+
     let mut text_left = body_rect.left() + 10.0;
     if dirty {
         painter.circle_filled(pos2(text_left + 3.0, body_rect.center().y), 3.0, p.accent);
         text_left += 11.0;
     }
-    let max_text_w = (body_rect.right() - 4.0 - text_left).max(10.0);
+    let max_text_w = (body_rect.right() - 8.0 - text_left).max(10.0);
     let title = super::widgets::truncate_text(
         &painter,
         tab.display_title(),
@@ -536,7 +563,7 @@ fn tab_widget(
         galley,
         text_color,
     );
-    let body_clicked = body_resp.clicked();
+    let body_clicked = body_resp.clicked() || body_keyboard;
     let _ = body_resp.on_hover_text(format!(
         "{}{}",
         tab.display_title(),
@@ -547,14 +574,11 @@ fn tab_widget(
         }
     ));
 
-    let (close_rect, close_resp) = ui.allocate_exact_size(vec2(close_w, 28.0), Sense::click());
-    let close_clicked = close_resp.clicked();
-    let close_hovered = close_resp.hovered();
-    let close_painter = ui.painter().with_clip_rect(close_rect);
+    let close_bg = close_rect.shrink2(vec2(2.0, 6.0));
     if close_hovered {
-        close_painter.rect_filled(
-            close_rect.shrink2(vec2(3.0, 4.0)),
-            CornerRadius::same(6),
+        painter.rect_filled(
+            close_bg,
+            CornerRadius::same(CONTROL_RADIUS as u8),
             if active {
                 p.danger_soft
             } else {
@@ -562,92 +586,129 @@ fn tab_widget(
             },
         );
     }
-    let close_color = if close_hovered {
-        p.danger_hover
-    } else if active {
-        p.text_2
-    } else {
-        p.muted
-    };
-    let center = close_rect.center();
-    let d = 3.5;
-    let close_stroke = Stroke::new(1.4, close_color);
-    close_painter.line_segment(
-        [
-            pos2(center.x - d, center.y - d),
-            pos2(center.x + d, center.y + d),
-        ],
-        close_stroke,
-    );
-    close_painter.line_segment(
-        [
-            pos2(center.x - d, center.y + d),
-            pos2(center.x + d, center.y - d),
-        ],
-        close_stroke,
-    );
+    if close_resp.has_focus() {
+        paint_focus_ring(&painter, close_bg, CONTROL_RADIUS);
+    }
+    if show_close {
+        let close_color = if close_hovered {
+            p.danger_hover
+        } else if active {
+            p.text_2
+        } else {
+            p.muted
+        };
+        let center = close_rect.center();
+        let d = 3.5;
+        let close_stroke = Stroke::new(1.4, close_color);
+        paint_rounded_line(
+            &painter,
+            &[
+                pos2(center.x - d, center.y - d),
+                pos2(center.x + d, center.y + d),
+            ],
+            close_stroke,
+        );
+        paint_rounded_line(
+            &painter,
+            &[
+                pos2(center.x - d, center.y + d),
+                pos2(center.x + d, center.y - d),
+            ],
+            close_stroke,
+        );
+    }
+    let close_clicked = (close_resp.clicked() || close_keyboard) && show_close;
     let _ = close_resp.on_hover_text("Закрыть вкладку");
-    (body_clicked, close_clicked, body_rect.union(close_rect))
+    (body_clicked, close_clicked, tab_rect)
 }
 
 fn plus_button(ui: &mut Ui) -> bool {
     let p = palette();
     let (rect, response) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
     let hovered = response.hovered();
-    let clicked = response.clicked();
-    let painter = ui.painter().with_clip_rect(rect);
+    let keyboard = keyboard_activated(ui, &response);
+    let clicked = response.clicked() || keyboard;
+    let painter = ui.painter().clone();
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
     if hovered {
-        painter.rect_filled(rect, CornerRadius::same(7), p.surface_hover);
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(7),
-            Stroke::new(1.0, p.line),
-            StrokeKind::Inside,
-        );
+        painter.rect_filled(rect, radius, p.surface_hover);
     }
-    let color = if hovered { p.text } else { p.text_2 };
-    paint_ui_icon(&painter, rect.center(), 12.0, UiIcon::Plus, color);
+    if response.has_focus() {
+        paint_focus_ring(&painter, rect, CONTROL_RADIUS);
+    }
+    let color = if hovered { p.accent } else { p.text_2 };
+    paint_ui_icon(&painter, rect.center(), 16.0, UiIcon::Plus, color);
     let _ = response.on_hover_text("Новый атлас");
     clicked
 }
 
 fn window_button(ui: &mut Ui, icon: UiIcon, enabled: bool, tooltip: &str, danger: bool) -> bool {
     let p = palette();
-    let (rect, response) = ui.allocate_exact_size(vec2(40.0, 30.0), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(WINDOW_BUTTON_WIDTH, CHROME_HEIGHT), Sense::click());
     let hovered = enabled && response.hovered();
-    let clicked = enabled && response.clicked();
-    let painter = ui.painter().with_clip_rect(rect);
+    let keyboard = enabled && keyboard_activated(ui, &response);
+    let clicked = enabled && (response.clicked() || keyboard);
+    let painter = ui.painter().clone();
     if hovered {
         let fill = if danger {
-            p.danger_soft
+            p.window_close_hover
         } else {
             p.surface_hover
         };
-        painter.rect_filled(rect, CornerRadius::same(8), fill);
-        if danger {
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(8),
-                Stroke::new(1.0, p.danger_border),
-                StrokeKind::Inside,
-            );
-        }
+        painter.rect_filled(rect, CornerRadius::ZERO, fill);
+    }
+    if enabled && response.has_focus() {
+        // Кольцо внутрь кнопки, чтобы не обрезалось границей шапки/окна.
+        paint_focus_ring(&painter, rect.shrink(2.0), CONTROL_RADIUS);
     }
     let color = if !enabled {
-        with_alpha(p.text_2, 88)
+        with_alpha(p.text_2, 82)
     } else if hovered {
-        if danger { p.danger_hover } else { p.text }
+        p.text
     } else {
         p.text_2
     };
-    paint_ui_icon(&painter, rect.center(), 15.0, icon, color);
+    paint_ui_icon(&painter, rect.center(), 16.0, icon, color);
+    let _ = response.on_hover_text(tooltip);
+    clicked
+}
+
+fn github_button(ui: &mut Ui, enabled: bool, tooltip: &str) -> bool {
+    let p = palette();
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(GITHUB_BUTTON_WIDTH, CHROME_HEIGHT), Sense::click());
+    let hovered = enabled && response.hovered();
+    let keyboard = enabled && keyboard_activated(ui, &response);
+    let clicked = enabled && (response.clicked() || keyboard);
+    let painter = ui.painter().clone();
+    let hover_rect = rect.shrink2(vec2(3.0, 4.0));
+    if hovered {
+        painter.rect_filled(
+            hover_rect,
+            CornerRadius::same(CONTROL_RADIUS as u8),
+            p.surface_hover,
+        );
+    }
+    if enabled && response.has_focus() {
+        paint_focus_ring(&painter, hover_rect, CONTROL_RADIUS);
+    }
+    let color = if !enabled {
+        with_alpha(p.text_2, 82)
+    } else if hovered {
+        p.text
+    } else {
+        p.text_2
+    };
+    paint_ui_icon(&painter, rect.center(), 16.0, UiIcon::Github, color);
     let _ = response.on_hover_text(tooltip);
     clicked
 }
 
 fn chrome_separator(ui: &mut Ui) {
     let p = palette();
-    let (rect, _) = ui.allocate_exact_size(vec2(3.0, 18.0), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(CHROME_SEPARATOR_WIDTH, CHROME_HEIGHT), Sense::hover());
     ui.painter().line_segment(
         [
             pos2(rect.center().x, rect.center().y - 8.0),

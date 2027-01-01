@@ -30,7 +30,7 @@ use crate::model::{
     PathRouting, PathShape, Project,
 };
 use crate::theme::FontRole;
-use crate::theme::palette::{ATLAS_MASTER, with_alpha};
+use crate::theme::palette::ATLAS_MASTER;
 
 use super::input::{CanvasState, InputOutcome};
 use super::render::DraftPath;
@@ -43,23 +43,23 @@ use super::render::DraftPath;
 pub const CONTEXT_MENU_WIDTH: f32 = 238.0;
 /// Внутренний отступ меню (`padding: 5px`).
 pub const CONTEXT_MENU_PADDING: f32 = 5.0;
-/// Высота кликабельного пункта (`height: 31px`).
-pub const CONTEXT_ITEM_HEIGHT: f32 = 31.0;
+/// Высота кликабельного пункта (28 px).
+pub const CONTEXT_ITEM_HEIGHT: f32 = 28.0;
 /// Высота заголовка секции (`.context-label`).
 pub const CONTEXT_SECTION_HEIGHT: f32 = 21.0;
 /// Высота разделителя с вертикальными отступами (`.context-sep`).
 pub const CONTEXT_SEPARATOR_HEIGHT: f32 = 9.0;
-/// Высота шапки меню (kicker + название объекта + линия).
-pub const CONTEXT_HEADER_HEIGHT: f32 = 48.0;
+/// Высота шапки меню (название объекта + разделительная линия).
+pub const CONTEXT_HEADER_HEIGHT: f32 = 32.0;
 /// Смещение меню от курсора (`left = clientX + 2`).
 pub const CONTEXT_MENU_OFFSET: f32 = 2.0;
 /// Минимальный отступ меню от края окна (`clamp(..., 8, ...)`).
 pub const CONTEXT_MENU_EDGE_MARGIN: f32 = 8.0;
-/// Радиус скругления меню (`border-radius: 11px`).
-pub const CONTEXT_MENU_RADIUS: u8 = 11;
-/// Радиус скругления пункта (`border-radius: 7px`).
-pub const CONTEXT_ITEM_RADIUS: f32 = 7.0;
-/// Высота строки-индикатора скрытых пунктов («▲ Скрыто выше: N»).
+/// Радиус скругления меню (6 px).
+pub const CONTEXT_MENU_RADIUS: u8 = 6;
+/// Радиус скругления пункта (4 px).
+pub const CONTEXT_ITEM_RADIUS: f32 = 4.0;
+/// Высота строки-индикатора скрытых пунктов («Скрыто выше: N»).
 pub const CONTEXT_SCROLL_INDICATOR_HEIGHT: f32 = 21.0;
 
 // ----------------------------------------------------------------------
@@ -174,7 +174,7 @@ pub enum ContextMenuItemKind {
 pub struct ContextMenuItem {
     /// Вид пункта.
     pub kind: ContextMenuItemKind,
-    /// Подпись (для секции — без верхнего регистра; регистр применяется при отрисовке).
+    /// Подпись пункта или заголовок секции (отображается как есть, без смены регистра).
     pub label: String,
     /// Команда; `None` у секций и разделителей.
     pub command: Option<ContextCommand>,
@@ -282,8 +282,6 @@ impl ContextMenuItem {
 pub struct ContextMenuModel {
     /// Цель меню.
     pub target: ContextTarget,
-    /// Надзаголовок шапки («Локация», «Путь», «Полотно», …).
-    pub kicker: String,
     /// Имя объекта в шапке (уже с подстановкой «Без названия»).
     pub name: String,
     /// Пункты меню в порядке отображения.
@@ -320,7 +318,7 @@ impl ContextMenuModel {
 /// Если полная высота меню не помещается в `max_height`, показывается окно
 /// пунктов `start..end`; скрытые пункты доступны клавиатурой (подсветка
 /// автоматически прокручивает окно) и мышью через строки-индикаторы
-/// «▲ Скрыто выше» / «▼ Скрыто ниже».
+/// «Скрыто выше» / «Скрыто ниже».
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MenuWindow {
     /// Индекс первого видимого пункта в `items`.
@@ -442,8 +440,6 @@ pub fn first_actionable_in_range(
 pub struct ContextMenuState {
     /// Цель меню.
     pub target: ContextTarget,
-    /// Надзаголовок шапки.
-    pub kicker: String,
     /// Имя объекта в шапке.
     pub name: String,
     /// Пункты меню.
@@ -469,7 +465,6 @@ impl ContextMenuState {
         let highlighted = model.first_actionable();
         Self {
             target: model.target,
-            kicker: model.kicker,
             name: model.name,
             items: model.items,
             screen_pos,
@@ -486,7 +481,6 @@ impl ContextMenuState {
     pub fn model(&self) -> ContextMenuModel {
         ContextMenuModel {
             target: self.target.clone(),
-            kicker: self.kicker.clone(),
             name: self.name.clone(),
             items: self.items.clone(),
         }
@@ -740,7 +734,6 @@ fn location_menu(project: &Project, id: &LocationId, selection: &Selection) -> C
     );
     ContextMenuModel {
         target: ContextTarget::Location(id.clone()),
-        kicker: "Локация".to_owned(),
         name: display_name(&location.title, "Без названия"),
         items,
     }
@@ -761,7 +754,6 @@ fn anchor_menu(project: &Project, id: &AnchorId) -> ContextMenuModel {
     ];
     ContextMenuModel {
         target: ContextTarget::Anchor(id.clone()),
-        kicker: "Точка привязки".to_owned(),
         name: display_name(&anchor.name, "Точка"),
         items,
     }
@@ -852,7 +844,6 @@ fn path_menu(project: &Project, id: &PathId) -> ContextMenuModel {
     };
     ContextMenuModel {
         target: ContextTarget::Path(id.clone()),
-        kicker: "Путь".to_owned(),
         name: label,
         items,
     }
@@ -923,7 +914,6 @@ fn note_menu(project: &Project, id: &NoteId, selection: &Selection) -> ContextMe
     );
     ContextMenuModel {
         target: ContextTarget::Note(id.clone()),
-        kicker: "Заметка Мастера".to_owned(),
         name: display_name(&note.title, "Без названия"),
         items,
     }
@@ -946,7 +936,6 @@ fn group_menu(project: &Project, id: &GroupId) -> ContextMenuModel {
     ));
     ContextMenuModel {
         target: ContextTarget::Group(id.clone()),
-        kicker: "Группа".to_owned(),
         name: display_name(&group.name, "Группа"),
         items,
     }
@@ -974,7 +963,6 @@ fn multi_menu(project: &Project, blocks: &[BlockRef]) -> ContextMenuModel {
     );
     ContextMenuModel {
         target: ContextTarget::Multi(unique.clone()),
-        kicker: "Выделение".to_owned(),
         name: blocks_count_label(unique.len()),
         items,
     }
@@ -1022,7 +1010,6 @@ fn canvas_menu(project: &Project, world: [f32; 2], selection: &Selection) -> Con
     }
     ContextMenuModel {
         target: ContextTarget::Canvas { world },
-        kicker: "Полотно".to_owned(),
         name: display_name(&project.title, "Без названия"),
         items,
     }
@@ -1368,11 +1355,11 @@ fn draw_section(ui: &mut Ui, width: f32, label: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, CONTEXT_SECTION_HEIGHT), Sense::hover());
     let painter = ui.painter();
     painter.text(
-        pos2(rect.left() + 8.0, rect.center().y + 1.0),
+        pos2(rect.left() + 9.0, rect.center().y),
         Align2::LEFT_CENTER,
-        label.to_uppercase(),
-        FontRole::SansBold.font_id(8.5),
-        ATLAS_MASTER.faint,
+        label,
+        FontRole::SansMedium.font_id(10.5),
+        ATLAS_MASTER.muted,
     );
 }
 
@@ -1382,7 +1369,7 @@ fn draw_separator(ui: &mut Ui, width: f32) {
     let y = rect.center().y;
     painter.line_segment(
         [pos2(rect.left() + 6.0, y), pos2(rect.right() - 6.0, y)],
-        Stroke::new(1.0, ATLAS_MASTER.line),
+        Stroke::new(1.0, ATLAS_MASTER.line_soft),
     );
 }
 
@@ -1415,11 +1402,15 @@ fn draw_item(ui: &mut Ui, width: f32, item: &ContextMenuItem, highlighted: bool)
     let hovered = item.enabled && response.hovered();
     let hot = item.enabled && (highlighted || hovered);
     let painter = ui.painter();
-    if hot {
-        let background = if item.danger {
-            Color32::from_rgba_unmultiplied(239, 129, 116, 36)
+    let is_choice = item.kind == ContextMenuItemKind::Choice;
+    let active_choice = is_choice && item.active;
+    if hot || active_choice {
+        let background = if active_choice {
+            p.accent_soft
+        } else if item.danger {
+            p.danger_soft
         } else {
-            with_alpha(Color32::WHITE, 18)
+            p.surface_hover
         };
         painter.rect_filled(rect, CONTEXT_ITEM_RADIUS, background);
     }
@@ -1427,14 +1418,15 @@ fn draw_item(ui: &mut Ui, width: f32, item: &ContextMenuItem, highlighted: bool)
         p.faint
     } else if item.danger {
         p.danger_text
+    } else if active_choice {
+        p.accent
     } else {
         p.text
     };
-    let is_choice = item.kind == ContextMenuItemKind::Choice;
     let label_left = if is_choice {
         let dot_center = pos2(rect.left() + 14.0, rect.center().y);
         if item.active {
-            painter.circle_filled(dot_center, 3.6, p.accent_bright);
+            painter.circle_filled(dot_center, 3.35, p.accent);
         } else {
             painter.circle_stroke(
                 dot_center,
@@ -1447,14 +1439,14 @@ fn draw_item(ui: &mut Ui, width: f32, item: &ContextMenuItem, highlighted: bool)
         rect.left() + 9.0
     };
     let hint_width = if let Some(hint) = &item.hint {
-        let font = FontRole::Mono.font_id(9.5);
-        let galley = painter.layout_no_wrap(hint.clone(), font, p.faint);
+        let font = FontRole::Mono.font_id(10.5);
+        let galley = painter.layout_no_wrap(hint.clone(), font, p.muted);
         let hint_size = galley.size();
         let hint_left = rect.right() - 9.0 - hint_size.x;
         painter.galley(
             pos2(hint_left, rect.center().y - hint_size.y * 0.5),
             galley,
-            p.faint,
+            p.muted,
         );
         hint_left - 8.0 - label_left
     } else {
@@ -1472,12 +1464,7 @@ fn draw_item(ui: &mut Ui, width: f32, item: &ContextMenuItem, highlighted: bool)
         text_color,
     );
     if is_choice && item.active {
-        draw_check(
-            painter,
-            rect.right() - 8.0,
-            rect.center().y,
-            p.accent_bright,
-        );
+        draw_check(painter, rect.right() - 8.0, rect.center().y, p.accent);
     }
     // Только указатель: клавиатурную активацию (Enter/Space по сфокусированному
     // пункту) обрабатывает handle_canvas_input, а не отрисовка меню.
@@ -1501,13 +1488,13 @@ fn draw_scroll_indicator(ui: &mut Ui, width: f32, label: &str) -> bool {
     let clicked = response.clicked_by(egui::PointerButton::Primary);
     let painter = ui.painter();
     if hovered {
-        painter.rect_filled(rect, CONTEXT_ITEM_RADIUS, with_alpha(Color32::WHITE, 14));
+        painter.rect_filled(rect, CONTEXT_ITEM_RADIUS, p.surface_hover);
     }
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontRole::SansBold.font_id(9.5),
+        FontRole::SansMedium.font_id(10.5),
         if hovered { p.text } else { p.muted },
     );
     clicked
@@ -1580,15 +1567,15 @@ pub fn show_context_menu(
     let inner = area.show(ctx, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let frame = Frame::new()
-            .fill(Color32::from_rgb(0x17, 0x1d, 0x18))
-            .stroke(Stroke::new(1.0, p.line_strong))
+            .fill(p.panel_2)
+            .stroke(Stroke::new(1.0, p.line))
             .corner_radius(CornerRadius::same(CONTEXT_MENU_RADIUS))
             .inner_margin(Margin::same(CONTEXT_MENU_PADDING as i8))
             .shadow(Shadow {
-                offset: [0, 16],
-                blur: 32,
+                offset: [0, 6],
+                blur: 16,
                 spread: 0,
-                color: Color32::from_black_alpha(150),
+                color: p.floating_shadow,
             });
         frame.show(ui, |ui| {
             ui.set_min_width(content_width);
@@ -1597,26 +1584,19 @@ pub fn show_context_menu(
                 ui.allocate_exact_size(vec2(content_width, CONTEXT_HEADER_HEIGHT), Sense::hover());
             let painter = ui.painter();
             painter.text(
-                pos2(head_rect.left() + 9.0, head_rect.top() + 13.0),
-                Align2::LEFT_CENTER,
-                menu.kicker.to_uppercase(),
-                FontRole::SansBold.font_id(8.5),
-                p.muted,
-            );
-            painter.text(
-                pos2(head_rect.left() + 9.0, head_rect.top() + 30.0),
+                pos2(head_rect.left() + 9.0, head_rect.center().y),
                 Align2::LEFT_CENTER,
                 truncate_chars(&menu.name, 30),
-                FontRole::SerifBold.font_id(13.5),
+                FontRole::SansBold.font_id(12.5),
                 p.text,
             );
-            let line_y = head_rect.bottom() - 4.0;
+            let line_y = head_rect.bottom() - 1.0;
             painter.line_segment(
                 [
                     pos2(head_rect.left() + 4.0, line_y),
                     pos2(head_rect.right() - 4.0, line_y),
                 ],
-                Stroke::new(1.0, p.line),
+                Stroke::new(1.0, p.line_soft),
             );
             if window.hidden_above > 0 {
                 let label = format!("Скрыто выше: {}", window.hidden_above);

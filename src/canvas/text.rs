@@ -26,23 +26,21 @@ pub fn font_size(base: f32, zoom: f32) -> f32 {
 pub enum TextRole {
     /// Заголовок локации на табличке (PT Serif Bold 16).
     LocationTitle,
-    /// Описание локации на табличке (PT Sans 11.5).
+    /// Описание локации на табличке (Inter Regular 11.5).
     LocationDescription,
-    /// Надзаголовок заметки (PT Sans Bold 9, прописные).
-    NoteKicker,
-    /// Заголовок заметки (PT Serif Bold 16.5).
+    /// Заголовок заметки (Inter SemiBold 12.5).
     NoteTitle,
-    /// Текст заметки (PT Sans 12).
+    /// Текст заметки (Inter Regular 12).
     NoteBody,
-    /// Служебная строка заметки (PT Sans Bold 9.5).
+    /// Служебная строка заметки (JetBrains Mono 10.5).
     NoteFooter,
-    /// Название пути на подписи (PT Sans Bold 12).
+    /// Название пути на подписи (Inter Medium 12).
     PathName,
-    /// Время пути на подписи (PT Sans Bold 12).
+    /// Время пути на подписи (Inter Medium 12).
     PathDuration,
-    /// Разделитель «·» на подписи (PT Sans 11).
+    /// Разделитель «·» на подписи (Inter Regular 11).
     PathSeparator,
-    /// Подпись группы на рамке (PT Sans Bold 10, прописные).
+    /// Подпись группы на рамке (Inter Medium 10.5).
     GroupLabel,
     /// Бейдж-счётчик (JetBrains Mono Bold 10).
     Badge,
@@ -57,14 +55,13 @@ impl TextRole {
         match self {
             Self::LocationTitle => TextStyle::new(FontRole::SerifBold, 16.0, 1.24, 0.0, false),
             Self::LocationDescription => TextStyle::new(FontRole::Sans, 11.5, 1.42, 0.0, false),
-            Self::NoteKicker => TextStyle::new(FontRole::SansBold, 9.0, 1.2, 0.15, true),
-            Self::NoteTitle => TextStyle::new(FontRole::SerifBold, 16.5, 1.25, 0.0, false),
+            Self::NoteTitle => TextStyle::new(FontRole::SansBold, 12.5, 1.25, 0.0, false),
             Self::NoteBody => TextStyle::new(FontRole::Sans, 12.0, 1.52, 0.0, false),
-            Self::NoteFooter => TextStyle::new(FontRole::SansBold, 9.5, 1.2, 0.06, false),
-            Self::PathName => TextStyle::new(FontRole::SansBold, 12.0, 1.2, 0.005, false),
-            Self::PathDuration => TextStyle::new(FontRole::SansBold, 12.0, 1.2, 0.0, false),
+            Self::NoteFooter => TextStyle::new(FontRole::Mono, 10.5, 1.2, 0.0, false),
+            Self::PathName => TextStyle::new(FontRole::SansMedium, 12.0, 1.2, 0.0, false),
+            Self::PathDuration => TextStyle::new(FontRole::SansMedium, 12.0, 1.2, 0.0, false),
             Self::PathSeparator => TextStyle::new(FontRole::Sans, 11.0, 1.0, 0.0, false),
-            Self::GroupLabel => TextStyle::new(FontRole::SansBold, 10.0, 1.2, 0.08, true),
+            Self::GroupLabel => TextStyle::new(FontRole::SansMedium, 10.5, 1.2, 0.0, false),
             Self::Badge => TextStyle::new(FontRole::MonoBold, 10.0, 1.2, 0.0, false),
             Self::Coordinates => TextStyle::new(FontRole::Mono, 11.5, 1.3, 0.0, false),
         }

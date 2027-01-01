@@ -39,7 +39,14 @@ pub const ARROW_CORE_NOTCH: f32 = 0.7;
 /// Ширина заметки в мировых px (как в макете).
 pub const NOTE_WIDTH: f32 = 236.0;
 /// Высота заметки без текста (заголовок, служебная строка и отступы).
-pub const NOTE_BASE_HEIGHT: f32 = 103.0;
+///
+/// Должна совпадать с `note_chrome_height()` в `src/canvas/layout.rs`
+/// (12.0 + 17.625 + 2.0 + 8.0 + 1.0 + 7.0 + 12.6 + 10.0 = 70.225):
+/// заголовок Inter SemiBold 12.5 × 1.25 + 2, служебная строка Mono 10.5 × 1.2.
+///
+/// Используется в `note_rect` и hit-test и должно быть согласовано с
+/// `note_total_height`.
+pub const NOTE_BASE_HEIGHT: f32 = 70.225;
 /// Минимальная высота поля текста заметки.
 pub const NOTE_MIN_TEXT_HEIGHT: f32 = 44.0;
 /// Высота одной строки текста заметки.

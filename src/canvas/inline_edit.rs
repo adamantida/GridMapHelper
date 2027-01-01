@@ -3,8 +3,8 @@
 //! Поверх полотна открывается `egui::Area` с `TextEdit` в экранном прямоугольнике
 //! текста; кегль равен `base * zoom` (стили [`TextRole`]), поэтому курсор, выделение
 //! и ввод кириллицы нативные и чёткие при любом масштабе. Непрозрачная подложка
-//! редактора в цвет поверхности (табличка, плашка подписи, карточка заметки)
-//! скрывает исходный текст, нарисованный `render_canvas`, на время редактирования.
+//! редактора (`input_bg`) с рамкой `accent` скрывает исходный текст, нарисованный
+//! `render_canvas`, на время редактирования.
 //!
 //! Раскладка (начало текста, ширины полей, отступы) принадлежит
 //! [`super::layout`] и используется также [`super::render`], поэтому курсор
@@ -27,7 +27,7 @@
 
 use egui::{
     Color32, Context, CornerRadius, Event, FontId, Frame, Id, Key, Margin, Order, Pos2, Rect,
-    Shadow, Stroke, TextEdit, pos2, vec2,
+    Stroke, TextEdit, pos2, vec2,
 };
 
 use crate::app::actions::{cancel_inline_edit, commit_inline_edit, update_inline_edit};
@@ -40,7 +40,7 @@ use crate::geometry::labels::{
     LABEL_DURATION_PLACEHOLDER, LABEL_NAME_PLACEHOLDER, LABEL_PADDING, PathLabel,
 };
 use crate::model::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, PathId, Project};
-use crate::theme::palette::{self, ATLAS_MASTER};
+use crate::theme::palette::{self, ATLAS_MASTER, CONTROL_RADIUS};
 
 use super::layout;
 use super::render::layout_canvas_labels;
@@ -560,48 +560,32 @@ fn inline_style(tab: &AtlasTab, target: &InlineTarget, zoom: f32) -> InlineStyle
         InlineTarget::LocationTitle(_) => InlineStyle {
             font_id: TextRole::LocationTitle.font_id(zoom),
             text_color: p.plaque_title,
-            backdrop: p.plaque_top,
-            border: p.accent_border_strong,
-            radius: 6,
+            backdrop: p.input_bg,
+            border: p.accent,
+            radius: CONTROL_RADIUS as u8,
         },
-        InlineTarget::PathName(path_id) => {
-            let text_color = tab
-                .project
-                .paths
-                .iter()
-                .find(|path| &path.id == path_id)
-                .map_or(p.label_text, |path| palette::path_colors(path.kind).bright);
-            InlineStyle {
-                font_id: TextRole::PathName.font_id(zoom),
-                text_color,
-                backdrop: p.label_bg_selected,
-                border: p.accent,
-                radius: 6,
-            }
-        }
-        InlineTarget::PathDuration(path_id) => {
-            let text_color = tab
-                .project
-                .paths
-                .iter()
-                .find(|path| &path.id == path_id)
-                .map_or(p.label_text, |path| palette::path_colors(path.kind).bright);
-            InlineStyle {
-                font_id: TextRole::PathDuration.font_id(zoom),
-                text_color,
-                backdrop: p.label_bg_selected,
-                border: p.accent,
-                radius: 6,
-            }
-        }
+        InlineTarget::PathName(_) => InlineStyle {
+            font_id: TextRole::PathName.font_id(zoom),
+            text_color: p.label_text,
+            backdrop: p.input_bg,
+            border: p.accent,
+            radius: CONTROL_RADIUS as u8,
+        },
+        InlineTarget::PathDuration(_) => InlineStyle {
+            font_id: TextRole::PathDuration.font_id(zoom),
+            text_color: p.label_text,
+            backdrop: p.input_bg,
+            border: p.accent,
+            radius: CONTROL_RADIUS as u8,
+        },
         InlineTarget::NoteTitle(note_id) => {
             let colors = note_colors_for(tab, note_id);
             InlineStyle {
                 font_id: TextRole::NoteTitle.font_id(zoom),
                 text_color: colors.ink,
-                backdrop: colors.bg_top,
-                border: colors.focus,
-                radius: 6,
+                backdrop: p.input_bg,
+                border: p.accent,
+                radius: CONTROL_RADIUS as u8,
             }
         }
         InlineTarget::NoteText(note_id) => {
@@ -609,9 +593,9 @@ fn inline_style(tab: &AtlasTab, target: &InlineTarget, zoom: f32) -> InlineStyle
             InlineStyle {
                 font_id: TextRole::NoteBody.font_id(zoom),
                 text_color: colors.ink,
-                backdrop: colors.bg_top,
-                border: colors.focus,
-                radius: 6,
+                backdrop: p.input_bg,
+                border: p.accent,
+                radius: CONTROL_RADIUS as u8,
             }
         }
     }
@@ -750,12 +734,6 @@ pub fn show_inline_editor(ctx: &Context, viewport: Rect, tab: &mut AtlasTab) -> 
             .stroke(Stroke::new(INLINE_BORDER * zoom, style.border))
             .corner_radius(CornerRadius::same(style.radius))
             .inner_margin(Margin::same(pad))
-            .shadow(Shadow {
-                offset: [0, 6],
-                blur: 16,
-                spread: 0,
-                color: Color32::from_black_alpha(90),
-            })
             .show(ui, |ui| {
                 ui.set_min_width(content_width);
                 ui.set_max_width(content_width);

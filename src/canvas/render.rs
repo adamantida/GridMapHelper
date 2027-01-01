@@ -36,16 +36,14 @@ use crate::model::{
     PathRouting, PathShape, Project, layer_sort_key,
 };
 use crate::theme::palette::{
-    self, ANCHOR_DOT_RADIUS, ANCHOR_RADIUS, ATLAS_MASTER, DOT_GRID_SPACING, FRAME_INNER_RADIUS,
-    FRAME_MEDIA_RADIUS, FRAME_RADIUS, GROUP_FRAME_PAD, GROUP_FRAME_RADIUS, NOTE_RADIUS,
-    PLAQUE_MARK_RADIUS, PLAQUE_RADIUS, RESIZE_HANDLE_RADIUS, WAYPOINT_RADIUS, with_alpha,
+    self, ANCHOR_DOT_RADIUS, ANCHOR_RADIUS, ATLAS_MASTER, DOT_GRID_SPACING, FRAME_MEDIA_RADIUS,
+    FRAME_RADIUS, GROUP_FRAME_PAD, GROUP_FRAME_RADIUS, NOTE_RADIUS, PLAQUE_RADIUS, WAYPOINT_RADIUS,
 };
 
 use super::layout::{
     self, LOCATION_TITLE_PLACEHOLDER, NOTE_BODY_PLACEHOLDER, NOTE_FOOTER_BORDER,
-    NOTE_FOOTER_MARGIN_TOP, NOTE_FOOTER_PAD_TOP, NOTE_HEAD_HEIGHT, NOTE_PAD_TOP, NOTE_PAD_X,
-    NOTE_TEXT_WIDTH, NOTE_TITLE_PLACEHOLDER, label_part_widths, note_body_box_height,
-    note_total_height,
+    NOTE_FOOTER_MARGIN_TOP, NOTE_FOOTER_PAD_TOP, NOTE_PAD_X, NOTE_TEXT_WIDTH,
+    NOTE_TITLE_PLACEHOLDER, label_part_widths, note_body_box_height, note_total_height,
 };
 
 // ----------------------------------------------------------------------
@@ -422,18 +420,10 @@ pub fn render_canvas(
         }
     }
 
-    // Верхний оверлей: сначала кольца выбранных блоков и свечение выбранных /
-    // подсвеченных путей (поверх всех объектов z-порядка), затем рамки групп и
-    // мультивыделения, marquee, черновик, waypoint-маркеры, якоря и ручки.
+    // Верхний оверлей: сначала кольца выбранных блоков (поверх всех объектов
+    // z-порядка), затем рамки групп и мультивыделения, marquee, черновик,
+    // waypoint-маркеры, якоря и ручки.
     draw_selected_block_rings(&painter, ctx, view, state.project, state.overlay);
-    draw_selected_path_glows(
-        &painter,
-        view,
-        state.project,
-        state.overlay,
-        state.route_highlight,
-        &geometries,
-    );
     draw_group_frames(
         &painter,
         ctx,
@@ -605,90 +595,13 @@ fn layout_labels(
 }
 
 // ----------------------------------------------------------------------
-// Цветовые и геометрические примитивы
+// Геометрические примитивы
 // ----------------------------------------------------------------------
-
-fn lerp_channel(a: u8, b: u8, t: f32) -> u8 {
-    (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
-        .round()
-        .clamp(0.0, 255.0) as u8
-}
-
-/// Линейная интерполяция premultiplied-цветов.
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    Color32::from_rgba_premultiplied(
-        lerp_channel(a.r(), b.r(), t),
-        lerp_channel(a.g(), b.g(), t),
-        lerp_channel(a.b(), b.b(), t),
-        lerp_channel(a.a(), b.a(), t),
-    )
-}
-
-/// Смешивает непрозрачный базовый цвет с непрозрачным цветом блика.
-fn blend_opaque(base: Color32, overlay: Color32, alpha: f32) -> Color32 {
-    let t = alpha.clamp(0.0, 1.0);
-    Color32::from_rgb(
-        lerp_channel(base.r(), overlay.r(), t),
-        lerp_channel(base.g(), overlay.g(), t),
-        lerp_channel(base.b(), overlay.b(), t),
-    )
-}
-
-fn gradient_color(stops: &[(f32, Color32)], t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let Some(&(first_t, first_color)) = stops.first() else {
-        return Color32::TRANSPARENT;
-    };
-    if t <= first_t {
-        return first_color;
-    }
-    for window in stops.windows(2) {
-        let (t0, c0) = window[0];
-        let (t1, c1) = window[1];
-        if t <= t1 {
-            let local = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
-            return lerp_color(c0, c1, local);
-        }
-    }
-    stops.last().map_or(first_color, |&(_, color)| color)
-}
-
-/// Доля градиента CSS (`angle_deg`: 0° — вверх, 90° — вправо, 180° — вниз)
-/// для точки `pos` внутри `rect`.
-fn css_gradient_t(rect: Rect, pos: Pos2, angle_deg: f32) -> f32 {
-    let (sin, cos) = angle_deg.to_radians().sin_cos();
-    let dir = vec2(sin, -cos);
-    let line_length = rect.width() * sin.abs() + rect.height() * cos.abs();
-    if line_length <= f32::EPSILON {
-        return 0.5;
-    }
-    let distance = (pos - rect.center()).dot(dir);
-    (0.5 + distance / line_length).clamp(0.0, 1.0)
-}
-
-/// Заливает скруглённый прямоугольник градиентом из цветовых остановок.
-fn rounded_rect_gradient(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    angle_deg: f32,
-    stops: &[(f32, Color32)],
-) {
-    rounded_rect_colored(painter, rect, radius, |pos| {
-        gradient_color(stops, css_gradient_t(rect, pos, angle_deg))
-    });
-}
 
 /// Число сегментов на один скруглённый угол при построении mesh.
 const ROUNDED_RECT_SEGMENTS: usize = 5;
 
 /// Точки периметра скруглённого прямоугольника по часовой стрелке.
-///
-/// При `radius == 0` точки угловых дуг вырождаются в сам угол, поэтому длина
-/// вектора всегда равна `4 * (segments_per_corner + 1)` — это позволяет
-/// соединять периметры двух скруглённых прямоугольников (например, для
-/// внутренней тени) треугольной полосой.
 fn rounded_rect_perimeter(rect: Rect, radius: f32, segments_per_corner: usize) -> Vec<Pos2> {
     let radius = radius
         .max(0.0)
@@ -728,37 +641,8 @@ fn rounded_rect_perimeter(rect: Rect, radius: f32, segments_per_corner: usize) -
     perimeter
 }
 
-/// Заливает скруглённый прямоугольник цветом, вычисляемым для каждой вершины.
-fn rounded_rect_colored(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    color_at: impl Fn(Pos2) -> Color32,
-) {
-    if !(rect.width().is_finite()
-        && rect.height().is_finite()
-        && rect.width() > 0.0
-        && rect.height() > 0.0
-        && rect.min.x.is_finite()
-        && rect.min.y.is_finite())
-    {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.center(), color_at(rect.center()));
-    for point in rounded_rect_perimeter(rect, radius, ROUNDED_RECT_SEGMENTS) {
-        mesh.colored_vertex(point, color_at(point));
-    }
-    let count = mesh.vertices.len() as u32;
-    for index in 1..count {
-        let next = if index + 1 < count { index + 1 } else { 1 };
-        mesh.add_triangle(0, index, next);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
 /// Рисует текстуру в скруглённом прямоугольнике: треугольная fan-сетка с UV,
-/// повторяющая форму `border-radius` изображения локации из макета.
+/// повторяющая форму скругления изображения локации.
 fn draw_rounded_image(painter: &Painter, texture: &TextureHandle, rect: Rect, radius: f32) {
     if !(rect.width().is_finite()
         && rect.height().is_finite()
@@ -795,138 +679,16 @@ fn draw_rounded_image(painter: &Painter, texture: &TextureHandle, rect: Rect, ra
     painter.add(Shape::mesh(mesh));
 }
 
-/// Внутренняя тень изображения локации (`.frame-glow`: `inset 0 0 26px`):
-/// кольцо между внешним периметром и периметром, сжатым на глубину тени,
-/// с цветом `frame_glow_shadow` снаружи и прозрачностью к центру.
-fn draw_inner_glow_shadow(painter: &Painter, rect: Rect, radius: f32, zoom: f32) {
-    let p = &ATLAS_MASTER;
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    let depth = (26.0 * zoom)
-        .min(rect.width() * 0.45)
-        .min(rect.height() * 0.45);
-    if depth <= 0.0 {
-        return;
-    }
-    let outer = rounded_rect_perimeter(rect, radius, ROUNDED_RECT_SEGMENTS);
-    let inner = rounded_rect_perimeter(
-        rect.shrink(depth),
-        (radius - depth).max(0.0),
-        ROUNDED_RECT_SEGMENTS,
-    );
-    if outer.len() != inner.len() {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    for point in &outer {
-        mesh.colored_vertex(*point, p.frame_glow_shadow);
-    }
-    for point in &inner {
-        mesh.colored_vertex(*point, Color32::TRANSPARENT);
-    }
-    let count = outer.len() as u32;
-    for index in 0..count {
-        let next = (index + 1) % count;
-        mesh.add_triangle(index, next, count + next);
-        mesh.add_triangle(index, count + next, count + index);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-fn circle_vertical_gradient(
-    painter: &Painter,
-    center: Pos2,
-    radius: f32,
-    top: Color32,
-    bottom: Color32,
-) {
-    let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
-    rounded_rect_gradient(painter, rect, radius, 180.0, &[(0.0, top), (1.0, bottom)]);
-}
-
-/// Мягкая тень из нескольких вложенных скруглённых прямоугольников.
-fn soft_shadow(
-    painter: &Painter,
-    rect: Rect,
-    radius: f32,
-    spread: f32,
-    offset: Vec2,
-    alpha: f32,
-    layers: usize,
-) {
-    if layers == 0 || !alpha.is_finite() || alpha <= 0.0 {
-        return;
-    }
-    for layer in (1..=layers).rev() {
-        let t = layer as f32 / layers as f32;
-        let grow = spread * t;
-        let layer_alpha = (alpha * (1.0 - t + 1.0 / layers as f32)).clamp(0.0, 1.0);
-        let color = Color32::from_rgba_premultiplied(0, 0, 0, (layer_alpha * 255.0).round() as u8);
-        painter.rect_filled(rect.translate(offset).expand(grow), radius + grow, color);
-    }
-}
-
-fn gradient_quad(painter: &Painter, corners: [Pos2; 4], colors: [Color32; 4]) {
-    let mut mesh = Mesh::default();
-    for (corner, color) in corners.into_iter().zip(colors) {
-        mesh.colored_vertex(corner, color);
-    }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(mesh));
-}
-
-fn radial_glow(
-    painter: &Painter,
-    center: Pos2,
-    radius_x: f32,
-    radius_y: f32,
-    color: Color32,
-    segments: usize,
-) {
-    if segments < 3 || radius_x <= 0.0 || radius_y <= 0.0 || color.a() == 0 {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(center, color);
-    for step in 0..=segments {
-        let angle = std::f32::consts::TAU * step as f32 / segments as f32;
-        let point = center + vec2(angle.cos() * radius_x, angle.sin() * radius_y);
-        mesh.colored_vertex(point, Color32::TRANSPARENT);
-    }
-    for index in 1..=segments as u32 {
-        mesh.add_triangle(0, index, index + 1);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Кольцо выбранного блока для верхнего оверлея.
+/// Внешнее кольцо выбранного блока для верхнего оверлея.
 ///
-/// Рисуется только снаружи прямоугольника объекта (обводки Inside у
-/// расширенных контуров), поэтому не перекрывает содержимое блока и остаётся
-/// видимым поверх объектов с большим `z_index`.
-fn draw_selection_ring(painter: &Painter, rect: Rect, radius: f32, zoom: f32) {
-    let p = &ATLAS_MASTER;
-    // Мягкое свечение снаружи: 4..10 px от края блока.
-    painter.rect_stroke(
-        rect.expand(10.0 * zoom),
-        radius + 10.0 * zoom,
-        Stroke::new(6.0 * zoom, p.selection_glow),
-        StrokeKind::Inside,
-    );
-    // Латунное кольцо: 2..4 px снаружи.
-    painter.rect_stroke(
-        rect.expand(4.0 * zoom),
-        radius + 4.0 * zoom,
-        Stroke::new(2.0 * zoom, p.accent),
-        StrokeKind::Inside,
-    );
-    // Тёмное кольцо: 0..2 px снаружи.
+/// Рисуется снаружи прямоугольника объекта (обводка `Inside` у расширенного
+/// контура), поэтому не перекрывает содержимое блока и остаётся видимым поверх
+/// объектов с большим `z_index`.
+fn draw_selection_ring(painter: &Painter, rect: Rect, radius: f32, zoom: f32, ring: Color32) {
     painter.rect_stroke(
         rect.expand(2.0 * zoom),
         radius + 2.0 * zoom,
-        Stroke::new(2.0 * zoom, p.selection_ring_dark),
+        Stroke::new(2.0 * zoom, ring),
         StrokeKind::Inside,
     );
 }
@@ -940,54 +702,8 @@ fn draw_background(painter: &Painter, viewport: Rect, view: ViewTransform) {
     if viewport.width() <= 0.0 || viewport.height() <= 0.0 {
         return;
     }
-    gradient_quad(
-        painter,
-        [
-            viewport.left_top(),
-            viewport.right_top(),
-            viewport.right_bottom(),
-            viewport.left_bottom(),
-        ],
-        [
-            p.viewport_top,
-            p.viewport_top,
-            p.viewport_bottom,
-            p.viewport_bottom,
-        ],
-    );
-    // Тёплое свечение слева сверху и холодное справа снизу (как radial-gradient макета).
-    radial_glow(
-        painter,
-        pos2(
-            viewport.left() + viewport.width() * 0.24,
-            viewport.top() + viewport.height() * 0.06,
-        ),
-        1100.0 * 0.62,
-        660.0 * 0.62,
-        p.viewport_glow_gold,
-        40,
-    );
-    radial_glow(
-        painter,
-        pos2(
-            viewport.left() + viewport.width() * 0.88,
-            viewport.top() + viewport.height() * 0.96,
-        ),
-        880.0 * 0.66,
-        600.0 * 0.66,
-        p.viewport_glow_mint,
-        40,
-    );
+    painter.rect_filled(viewport, 0.0, p.viewport);
     draw_dot_grid(painter, viewport, view);
-    draw_compass_watermark(painter, viewport);
-    draw_vignette(painter, viewport, 120.0, p.vignette);
-    painter.line_segment(
-        [
-            pos2(viewport.left(), viewport.top() + 0.5),
-            pos2(viewport.right(), viewport.top() + 0.5),
-        ],
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 6)),
-    );
 }
 
 fn draw_dot_grid(painter: &Painter, viewport: Rect, view: ViewTransform) {
@@ -997,196 +713,19 @@ fn draw_dot_grid(painter: &Painter, viewport: Rect, view: ViewTransform) {
     if !spacing.is_finite() || spacing < 2.0 {
         return;
     }
-    let [dot_r, dot_g, dot_b, dot_a] = p.dot_grid.to_srgba_unmultiplied();
     let start_x = viewport.left() + view.camera.x.rem_euclid(spacing);
     let start_y = viewport.top() + view.camera.y.rem_euclid(spacing);
-    let center_x = viewport.left() + viewport.width() * 0.5;
-    let center_y = viewport.top() + viewport.height() * 0.48;
-    let radius_x = (viewport.width() * 0.85).max(1.0);
-    let radius_y = (viewport.height() * 0.85).max(1.0);
     let mut shapes: Vec<Shape> = Vec::new();
     let mut y = start_y;
     while y <= viewport.bottom() {
         let mut x = start_x;
         while x <= viewport.right() {
-            let nx = (x - center_x) / radius_x;
-            let ny = (y - center_y) / radius_y;
-            let distance = (nx * nx + ny * ny).sqrt();
-            let mask = if distance <= 0.35 {
-                1.0
-            } else {
-                (1.0 - 0.65 * ((distance - 0.35) / 0.65).min(1.0)).max(0.35)
-            };
-            let alpha = (f32::from(dot_a) * 0.72 * mask).round().clamp(0.0, 255.0) as u8;
-            if alpha > 0 {
-                shapes.push(Shape::circle_filled(
-                    pos2(x, y),
-                    1.05,
-                    Color32::from_rgba_unmultiplied(dot_r, dot_g, dot_b, alpha),
-                ));
-            }
+            shapes.push(Shape::circle_filled(pos2(x, y), 1.05, p.dot_grid));
             x += spacing;
         }
         y += spacing;
     }
     painter.extend(shapes);
-}
-
-/// Декоративный компас-водяной знак в правом верхнем углу полотна
-/// (`.compass-watermark`: 320×320 px, отступы 36/24 px, прозрачность ~.055).
-fn draw_compass_watermark(painter: &Painter, viewport: Rect) {
-    let p = &ATLAS_MASTER;
-    let color = p.compass_watermark;
-    const SIZE: f32 = 320.0;
-    const VIEWBOX: f32 = 200.0;
-    const RIGHT_INSET: f32 = 36.0;
-    const TOP_INSET: f32 = 24.0;
-    let origin = pos2(
-        viewport.right() - RIGHT_INSET - SIZE,
-        viewport.top() + TOP_INSET,
-    );
-    let scale = SIZE / VIEWBOX;
-    let center = origin + vec2(100.0 * scale, 100.0 * scale);
-    let point = |x: f32, y: f32| origin + vec2(x * scale, y * scale);
-
-    // Окружности: внешняя, пунктирная средняя и внутренняя.
-    painter.circle_stroke(center, 86.0 * scale, Stroke::new(1.2 * scale, color));
-    let mut dashed_circle = Vec::with_capacity(65);
-    for step in 0..=64 {
-        let angle = std::f32::consts::TAU * step as f32 / 64.0;
-        dashed_circle.push(center + vec2(angle.cos(), angle.sin()) * (68.0 * scale));
-    }
-    painter.extend(Shape::dashed_line(
-        &dashed_circle,
-        Stroke::new(0.8 * scale, color),
-        3.0 * scale,
-        7.0 * scale,
-    ));
-    painter.circle_stroke(center, 48.0 * scale, Stroke::new(0.8 * scale, color));
-
-    // Большая четырёхлучевая звезда: заливка с fill-opacity .25 и обводка.
-    let fill_color = color.gamma_multiply(0.25);
-    let main_star: [[[f32; 2]; 4]; 4] = [
-        [[100.0, 8.0], [114.0, 86.0], [100.0, 100.0], [86.0, 86.0]],
-        [
-            [100.0, 192.0],
-            [114.0, 114.0],
-            [100.0, 100.0],
-            [86.0, 114.0],
-        ],
-        [[8.0, 100.0], [86.0, 86.0], [100.0, 100.0], [86.0, 114.0]],
-        [
-            [192.0, 100.0],
-            [114.0, 86.0],
-            [100.0, 100.0],
-            [114.0, 114.0],
-        ],
-    ];
-    for star in main_star {
-        let points: Vec<Pos2> = star.iter().map(|&[x, y]| point(x, y)).collect();
-        painter.add(Shape::convex_polygon(
-            points,
-            fill_color,
-            Stroke::new(1.5 * scale, color),
-        ));
-    }
-
-    // Малая четырёхлучевая звезда (сплошная заливка).
-    let inner_star: [[[f32; 2]; 4]; 4] = [
-        [[100.0, 34.0], [108.0, 92.0], [100.0, 100.0], [92.0, 92.0]],
-        [
-            [100.0, 166.0],
-            [108.0, 108.0],
-            [100.0, 100.0],
-            [92.0, 108.0],
-        ],
-        [[34.0, 100.0], [92.0, 92.0], [100.0, 100.0], [92.0, 108.0]],
-        [
-            [166.0, 100.0],
-            [108.0, 92.0],
-            [100.0, 100.0],
-            [108.0, 108.0],
-        ],
-    ];
-    for star in inner_star {
-        let points: Vec<Pos2> = star.iter().map(|&[x, y]| point(x, y)).collect();
-        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
-    }
-
-    // Восьмиконечная роза ветров (контур) и центральная точка.
-    let rose = [
-        [100.0, 20.0],
-        [127.0, 73.0],
-        [180.0, 100.0],
-        [127.0, 127.0],
-        [100.0, 180.0],
-        [73.0, 127.0],
-        [20.0, 100.0],
-        [73.0, 73.0],
-    ];
-    let rose_points: Vec<Pos2> = rose.iter().map(|&[x, y]| point(x, y)).collect();
-    painter.add(Shape::closed_line(
-        rose_points,
-        Stroke::new(1.0 * scale, color),
-    ));
-    painter.circle_filled(center, 5.0 * scale, color);
-}
-
-fn draw_vignette(painter: &Painter, viewport: Rect, depth: f32, color: Color32) {
-    let clear = Color32::from_rgba_premultiplied(0, 0, 0, 0);
-    let (left, top, right, bottom) = (
-        viewport.left(),
-        viewport.top(),
-        viewport.right(),
-        viewport.bottom(),
-    );
-    let depth = depth
-        .min(viewport.width() * 0.5)
-        .min(viewport.height() * 0.5)
-        .max(0.0);
-    if depth <= 0.0 {
-        return;
-    }
-    gradient_quad(
-        painter,
-        [
-            pos2(left, top),
-            pos2(left + depth, top),
-            pos2(left + depth, bottom),
-            pos2(left, bottom),
-        ],
-        [color, clear, clear, color],
-    );
-    gradient_quad(
-        painter,
-        [
-            pos2(right - depth, top),
-            pos2(right, top),
-            pos2(right, bottom),
-            pos2(right - depth, bottom),
-        ],
-        [clear, color, color, clear],
-    );
-    gradient_quad(
-        painter,
-        [
-            pos2(left, top),
-            pos2(right, top),
-            pos2(right, top + depth),
-            pos2(left, top + depth),
-        ],
-        [color, color, clear, clear],
-    );
-    gradient_quad(
-        painter,
-        [
-            pos2(left, bottom - depth),
-            pos2(right, bottom - depth),
-            pos2(right, bottom),
-            pos2(left, bottom),
-        ],
-        [clear, clear, color, color],
-    );
 }
 
 // ----------------------------------------------------------------------
@@ -1199,7 +738,6 @@ struct PlaqueLayout {
     desc: Option<Arc<Galley>>,
     title_pos: Pos2,
     desc_pos: Pos2,
-    mark: Rect,
 }
 
 fn location_plaque_layout(
@@ -1258,17 +796,12 @@ fn location_plaque_layout(
     );
     let title_pos = layout::location_title_screen_pos(image, zoom);
     let desc_pos = pos2(title_pos.x, title_pos.y + title_height + 2.0 * zoom);
-    let mark = Rect::from_min_size(
-        pos2(rect.left() + 11.0 * zoom, rect.top() + 12.0 * zoom),
-        Vec2::splat(20.0 * zoom),
-    );
     PlaqueLayout {
         rect,
         title,
         desc,
         title_pos,
         desc_pos,
-        mark,
     }
 }
 
@@ -1298,74 +831,27 @@ fn draw_location(
         return;
     }
 
-    soft_shadow(
-        painter,
-        frame,
-        frame_radius,
-        26.0 * zoom,
-        vec2(0.0, 12.0 * zoom),
-        0.48,
-        4,
-    );
-    soft_shadow(
-        painter,
-        frame,
-        frame_radius,
-        9.0 * zoom,
-        vec2(0.0, 4.0 * zoom),
-        0.36,
-        2,
-    );
-
-    // Латунная рамка: диагональный градиент 140° и внутренние канты.
-    let s = &p.frame_stops;
-    let stops = [
-        (0.0, s[0]),
-        (0.22, s[1]),
-        (0.48, s[2]),
-        (0.76, s[3]),
-        (1.0, s[4]),
-    ];
-    rounded_rect_gradient(painter, frame, frame_radius, 140.0, &stops);
-    painter.rect_stroke(
-        frame,
-        frame_radius,
-        Stroke::new(3.0 * zoom, p.frame_shadow_inner),
-        StrokeKind::Inside,
-    );
-    let highlight = if visual.hovered || visual.selected {
-        p.frame_highlight_hover
+    painter.rect_filled(frame, frame_radius, p.frame_bg);
+    let (border_color, border_width) = if visual.selected {
+        (p.frame_border_selected, 1.5)
+    } else if visual.hovered {
+        (p.frame_border_hover, 1.0)
     } else {
-        p.frame_highlight
+        (p.frame_border, 1.0)
     };
     painter.rect_stroke(
         frame,
         frame_radius,
-        Stroke::new(1.0 * zoom, highlight),
-        StrokeKind::Inside,
-    );
-    painter.rect_stroke(
-        frame.shrink(3.0 * zoom),
-        FRAME_INNER_RADIUS * zoom,
-        Stroke::new(1.0 * zoom, p.frame_inset_border),
+        Stroke::new(border_width * zoom, border_color),
         StrokeKind::Inside,
     );
 
-    // Изображение или заглушка с названием.
     painter.rect_filled(image, media_radius, p.frame_media_bg);
     if let Some(texture) = texture {
         draw_rounded_image(painter, texture, image, media_radius);
     } else {
         draw_location_placeholder(painter, image, location, zoom, placeholder_caption);
     }
-    // `.frame-glow`: внутренняя тень по краям изображения и тонкий светлый кант.
-    draw_inner_glow_shadow(painter, image, media_radius, zoom);
-    painter.rect_stroke(
-        image,
-        media_radius,
-        Stroke::new(1.0 * zoom, p.frame_glow_inner),
-        StrokeKind::Inside,
-    );
     painter.rect_stroke(
         image,
         media_radius,
@@ -1373,10 +859,8 @@ fn draw_location(
         StrokeKind::Inside,
     );
 
-    draw_frame_corners(painter, frame, zoom);
-
     let plaque = location_plaque_layout(ctx, view, location, image);
-    draw_plaque(painter, &plaque, visual.selected, zoom);
+    draw_plaque(painter, &plaque, zoom);
 }
 
 fn draw_location_placeholder(
@@ -1421,109 +905,19 @@ fn draw_location_placeholder(
     painter.galley(pos2(caption_x, y), caption_galley, p.muted);
 }
 
-fn draw_plaque(painter: &Painter, layout: &PlaqueLayout, selected: bool, zoom: f32) {
+fn draw_plaque(painter: &Painter, layout: &PlaqueLayout, zoom: f32) {
     let p = &ATLAS_MASTER;
     let radius = PLAQUE_RADIUS * zoom;
-    soft_shadow(
-        painter,
-        layout.rect,
-        radius,
-        12.0 * zoom,
-        vec2(0.0, 6.0 * zoom),
-        0.38,
-        3,
-    );
-    rounded_rect_gradient(
-        painter,
-        layout.rect,
-        radius,
-        180.0,
-        &[(0.0, p.plaque_top), (1.0, p.plaque_bottom)],
-    );
-    let border = if selected {
-        p.plaque_border_selected
-    } else {
-        p.plaque_border
-    };
+    painter.rect_filled(layout.rect, radius, p.plaque_bg);
     painter.rect_stroke(
         layout.rect,
         radius,
-        Stroke::new(1.0 * zoom, border),
+        Stroke::new(1.0 * zoom, p.plaque_border),
         StrokeKind::Inside,
-    );
-    painter.rect_stroke(
-        layout.rect.shrink(0.5 * zoom),
-        (PLAQUE_RADIUS - 0.5).max(0.0) * zoom,
-        Stroke::new(1.0 * zoom, p.plaque_highlight),
-        StrokeKind::Inside,
-    );
-    painter.rect_filled(layout.mark, PLAQUE_MARK_RADIUS * zoom, p.plaque_mark_bg);
-    painter.rect_stroke(
-        layout.mark,
-        PLAQUE_MARK_RADIUS * zoom,
-        Stroke::new(1.0 * zoom, p.plaque_mark_border),
-        StrokeKind::Inside,
-    );
-    draw_diamond(
-        painter,
-        layout.mark.center(),
-        4.0 * zoom,
-        p.accent,
-        1.3 * zoom,
     );
     painter.galley(layout.title_pos, Arc::clone(&layout.title), p.plaque_title);
     if let Some(desc) = &layout.desc {
         painter.galley(layout.desc_pos, Arc::clone(desc), p.plaque_desc);
-    }
-}
-
-fn draw_diamond(painter: &Painter, center: Pos2, half: f32, color: Color32, width: f32) {
-    let points = vec![
-        center + vec2(0.0, -half),
-        center + vec2(half, 0.0),
-        center + vec2(0.0, half),
-        center + vec2(-half, 0.0),
-    ];
-    painter.add(Shape::closed_line(points, Stroke::new(width, color)));
-}
-
-fn draw_frame_corners(painter: &Painter, frame: Rect, zoom: f32) {
-    let p = &ATLAS_MASTER;
-    let inset = 2.0 * zoom;
-    let length = 15.0 * zoom;
-    let width = 1.5 * zoom;
-    let corners = [
-        (
-            pos2(frame.left() + inset, frame.top() + inset),
-            vec2(length, 0.0),
-            vec2(0.0, length),
-        ),
-        (
-            pos2(frame.right() - inset, frame.top() + inset),
-            vec2(-length, 0.0),
-            vec2(0.0, length),
-        ),
-        (
-            pos2(frame.left() + inset, frame.bottom() - inset),
-            vec2(length, 0.0),
-            vec2(0.0, -length),
-        ),
-        (
-            pos2(frame.right() - inset, frame.bottom() - inset),
-            vec2(-length, 0.0),
-            vec2(0.0, -length),
-        ),
-    ];
-    for (corner, horizontal, vertical) in corners {
-        let shadow = vec2(0.0, 1.0 * zoom);
-        for (offset, color) in [
-            (shadow, p.frame_corner_shadow),
-            (Vec2::ZERO, p.frame_corner),
-        ] {
-            let origin = corner + offset;
-            painter.line_segment([origin, origin + horizontal], Stroke::new(width, color));
-            painter.line_segment([origin, origin + vertical], Stroke::new(width, color));
-        }
     }
 }
 
@@ -1546,6 +940,7 @@ fn draw_note(
     attached_title: Option<&str>,
     visual: BlockVisual,
 ) {
+    let p = &ATLAS_MASTER;
     let colors = palette::note_colors(note.tone);
     let meta = palette::note_meta(note.tone);
     let zoom = view.zoom();
@@ -1556,83 +951,24 @@ fn draw_note(
         return;
     }
 
-    soft_shadow(
-        painter,
-        rect,
-        radius,
-        22.0 * zoom,
-        vec2(0.0, 10.0 * zoom),
-        if visual.hovered { 0.5 } else { 0.44 },
-        4,
-    );
-
-    // Градиент 155° + тёплый блик в правом верхнем углу.
-    let [glow_r, glow_g, glow_b, glow_a] = colors.glow.to_srgba_unmultiplied();
-    let glow_rgb = Color32::from_rgb(glow_r, glow_g, glow_b);
-    let glow_alpha = f32::from(glow_a) / 255.0;
-    let radius_x = (rect.width() * 1.2).max(1.0);
-    let radius_y = (rect.height() * 0.9).max(1.0);
-    rounded_rect_colored(painter, rect, radius, |pos| {
-        let base = gradient_color(
-            &[(0.0, colors.bg_top), (1.0, colors.bg_bottom)],
-            css_gradient_t(rect, pos, 155.0),
-        );
-        let dx = (pos.x - rect.right()) / radius_x;
-        let dy = (pos.y - rect.top()) / radius_y;
-        let distance = (dx * dx + dy * dy).sqrt();
-        let factor = (1.0 - distance / 0.55).clamp(0.0, 1.0);
-        if factor <= 0.0 {
-            base
-        } else {
-            blend_opaque(base, glow_rgb, glow_alpha * factor)
-        }
-    });
-    painter.line_segment(
-        [
-            pos2(rect.left() + radius, rect.top() + 0.5 * zoom),
-            pos2(rect.right() - radius, rect.top() + 0.5 * zoom),
-        ],
-        Stroke::new(1.0 * zoom, colors.top_highlight),
-    );
+    painter.rect_filled(rect, radius, colors.bg);
+    draw_note_stripe(painter, rect, radius, zoom, colors.stripe);
+    let border = if visual.selected {
+        colors.border_focus
+    } else if visual.hovered {
+        p.frame_border_hover
+    } else {
+        colors.border
+    };
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0 * zoom, colors.border),
+        Stroke::new(1.0 * zoom, border),
         StrokeKind::Inside,
     );
-    if colors.inner_border.a() > 0 {
-        painter.rect_stroke(
-            rect.shrink(5.0 * zoom),
-            (NOTE_RADIUS - 5.0).max(0.0) * zoom,
-            Stroke::new(1.0 * zoom, colors.inner_border),
-            StrokeKind::Inside,
-        );
-    }
 
     let content_left = rect.left() + NOTE_PAD_X * zoom;
     let content_right = rect.right() - NOTE_PAD_X * zoom;
-    let head_top = rect.top() + NOTE_PAD_TOP * zoom;
-    let head_center_y = head_top + NOTE_HEAD_HEIGHT * 0.5 * zoom;
-
-    // Головка: ручка-точилка и надзаголовок тональности.
-    let grip_center = pos2(
-        rect.left() + (NOTE_PAD_X - 6.0 + 12.5) * zoom,
-        head_center_y,
-    );
-    draw_grip(painter, grip_center, zoom, colors.ink.gamma_multiply(0.5));
-    let kicker = text::layout_text(
-        ctx,
-        meta.kicker,
-        TextRole::NoteKicker.style(),
-        zoom,
-        colors.muted,
-        TextWrap::none(),
-    );
-    let kicker_pos = pos2(
-        rect.left() + 40.0 * zoom,
-        head_center_y - kicker.size().y * 0.5,
-    );
-    painter.galley(kicker_pos, kicker, colors.muted);
 
     // Заголовок (одна строка с многоточием).
     let title_style = TextRole::NoteTitle.style();
@@ -1644,7 +980,7 @@ fn draw_note(
         note.title.as_str()
     };
     let title_color = if title_empty {
-        colors.muted.gamma_multiply(0.8)
+        colors.muted
     } else {
         colors.ink
     };
@@ -1667,20 +1003,19 @@ fn draw_note(
     let body_box_height = note_body_box_height(ctx, note, zoom);
     let body_pos = layout::note_body_screen_pos(rect, zoom);
     if note.text.is_empty() {
-        let placeholder_color = colors.muted.gamma_multiply(0.8);
         let placeholder = text::layout_text(
             ctx,
             NOTE_BODY_PLACEHOLDER,
             TextRole::NoteBody.style(),
             zoom,
-            placeholder_color,
+            colors.muted,
             TextWrap {
                 max_width: NOTE_TEXT_WIDTH,
                 max_lines: Some(1),
                 break_anywhere: true,
             },
         );
-        painter.galley(body_pos, placeholder, placeholder_color);
+        painter.galley(body_pos, placeholder, colors.muted);
     } else {
         let body = text::layout_text(
             ctx,
@@ -1697,7 +1032,7 @@ fn draw_note(
         painter.galley(body_pos, body, colors.ink);
     }
 
-    // Подвал: разделитель, индикатор привязки/подсказка и название тона.
+    // Подвал: разделитель, индикатор привязки/подсказка слева и тон справа.
     let footer_top = body_top + body_box_height + NOTE_FOOTER_MARGIN_TOP * zoom;
     painter.line_segment(
         [
@@ -1722,13 +1057,14 @@ fn draw_note(
     let tone_width = tone_label.size().x;
     let tone_pos = pos2(content_right - tone_width, footer_text_top);
     painter.galley(tone_pos, tone_label, colors.muted);
+    let tone_dot_center = pos2(content_right - tone_width - 6.0 * zoom, footer_center_y);
+    painter.circle_filled(tone_dot_center, 2.0 * zoom, colors.stripe);
 
-    let left_limit = content_right - tone_width - 8.0 * zoom;
+    let left_limit = content_right - tone_width - 14.0 * zoom;
     if let Some(location_title) = attached_title {
-        let icon_size = 11.0 * zoom;
-        let icon_center = pos2(content_left + icon_size * 0.5, footer_center_y);
-        draw_pin_icon(painter, icon_center, icon_size, colors.muted);
-        let text_left = content_left + icon_size + 4.0 * zoom;
+        let dot_center = pos2(content_left + 2.0 * zoom, footer_center_y);
+        painter.circle_filled(dot_center, 2.0 * zoom, colors.muted);
+        let text_left = content_left + 8.0 * zoom;
         let available = (left_limit - text_left).max(0.0);
         if available > 4.0 * zoom {
             let title_galley = text::layout_text(
@@ -1742,10 +1078,6 @@ fn draw_note(
             painter.galley(pos2(text_left, footer_text_top), title_galley, colors.muted);
         }
     } else {
-        let icon_size = 10.0 * zoom;
-        let icon_center = pos2(content_left + icon_size * 0.5, footer_center_y);
-        draw_edit_icon(painter, icon_center, icon_size, colors.muted);
-        let text_left = content_left + icon_size + 4.0 * zoom;
         let hint = text::layout_text(
             ctx,
             "правится здесь",
@@ -1754,53 +1086,44 @@ fn draw_note(
             colors.muted,
             TextWrap::none(),
         );
-        painter.galley(pos2(text_left, footer_text_top), hint, colors.muted);
+        painter.galley(pos2(content_left, footer_text_top), hint, colors.muted);
     }
 }
 
-fn draw_grip(painter: &Painter, center: Pos2, zoom: f32, color: Color32) {
-    for column in [-2.0_f32, 2.0] {
-        for row in [-4.0_f32, 0.0, 4.0] {
-            painter.circle_filled(center + vec2(column * zoom, row * zoom), 1.15 * zoom, color);
-        }
+/// Цветная полоса тона слева шириной 3 px, повторяющая скруглённый левый
+/// край карточки.
+fn draw_note_stripe(painter: &Painter, rect: Rect, radius: f32, zoom: f32, color: Color32) {
+    let width = 3.0 * zoom;
+    let r = radius
+        .max(0.0)
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5);
+    if r <= 0.0 || width >= r {
+        let stripe = Rect::from_min_max(
+            rect.min,
+            pos2((rect.left() + width).min(rect.right()), rect.bottom()),
+        );
+        painter.rect_filled(stripe, 0.0, color);
+        return;
     }
-}
-
-fn draw_edit_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let width = (size * 0.14).max(1.0);
-    let stroke = Stroke::new(width, color);
-    painter.line_segment(
-        [
-            center + vec2(-size * 0.32, size * 0.28),
-            center + vec2(size * 0.32, -size * 0.36),
-        ],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            center + vec2(-size * 0.30, size * 0.42),
-            center + vec2(size * 0.18, size * 0.42),
-        ],
-        Stroke::new(width * 0.8, color),
-    );
-}
-
-fn draw_pin_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
-    let width = (size * 0.14).max(1.0);
-    let stroke = Stroke::new(width, color);
-    let head = pos2(center.x, center.y - size * 0.16);
-    let radius = size * 0.28;
-    painter.circle_stroke(head, radius, stroke);
-    painter.circle_filled(head, size * 0.09, color);
-    let tip = pos2(center.x, center.y + size * 0.5);
-    painter.line_segment(
-        [pos2(head.x - radius * 0.85, head.y + radius * 0.55), tip],
-        stroke,
-    );
-    painter.line_segment(
-        [pos2(head.x + radius * 0.85, head.y + radius * 0.55), tip],
-        stroke,
-    );
+    let ratio = ((width - r) / r).clamp(-1.0, 1.0);
+    let top_end = std::f32::consts::TAU - ratio.acos();
+    let bottom_start = ratio.acos();
+    let steps = 6;
+    let mut points = Vec::with_capacity(steps * 2 + 2);
+    let top_center = pos2(rect.left() + r, rect.top() + r);
+    for step in 0..=steps {
+        let t = step as f32 / steps as f32;
+        let angle = std::f32::consts::PI + (top_end - std::f32::consts::PI) * t;
+        points.push(top_center + vec2(angle.cos(), angle.sin()) * r);
+    }
+    let bottom_center = pos2(rect.left() + r, rect.bottom() - r);
+    for step in 0..=steps {
+        let t = step as f32 / steps as f32;
+        let angle = bottom_start + (std::f32::consts::PI - bottom_start) * t;
+        points.push(bottom_center + vec2(angle.cos(), angle.sin()) * r);
+    }
+    painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 // ----------------------------------------------------------------------
@@ -1832,15 +1155,18 @@ fn draw_path(
         colors.base
     });
     let casing_color = dim(p.path_casing);
+    let core_width = 2.25;
+    let casing_width = core_width + 2.0;
 
     let world_points = geometry.flatten(0.35);
     let screen_points: Vec<Pos2> = world_points.iter().map(|&point| view.pos(point)).collect();
     if screen_points.len() >= 2 {
-        let (casing_width, core_width): (f32, f32) = match path.kind {
-            PathKind::Road => (7.6, 3.1),
-            PathKind::Trail => (6.4, 2.3),
-            PathKind::Secret => (7.6, 3.7),
-        };
+        if visual.selected && !visual.dimmed {
+            painter.line(
+                screen_points.clone(),
+                Stroke::new((casing_width + 2.0) * zoom, p.accent_border),
+            );
+        }
         painter.line(
             screen_points.clone(),
             Stroke::new(casing_width * zoom, casing_color),
@@ -1934,36 +1260,15 @@ fn draw_path_label(
     let height = label.size[1] * zoom;
     let center = view.pos(label.center);
     let rect = layout::path_label_rect(center, zoom, label.size);
-    let radius = height * 0.5;
+    let radius = 4.0 * zoom;
     if width <= 0.0 || height <= 0.0 {
         return;
     }
 
-    let shadow_alpha = if visual.dimmed { 0.16 } else { 0.4 };
-    soft_shadow(
-        painter,
-        rect,
-        radius,
-        10.0 * zoom,
-        vec2(0.0, 3.0 * zoom),
-        shadow_alpha,
-        3,
-    );
-    if active {
-        let ring = if path.kind == PathKind::Secret {
-            p.label_ring_secret
-        } else {
-            p.label_ring
-        };
-        painter.rect_filled(rect.expand(3.0 * zoom), radius + 3.0 * zoom, dim(ring));
-    }
-    let background = if active {
-        p.label_bg_selected
-    } else {
-        p.label_bg
-    };
-    painter.rect_filled(rect, radius, dim(background));
-    let border = if active || visual.hovered {
+    painter.rect_filled(rect, radius, dim(p.label_bg));
+    let border = if visual.selected {
+        p.label_border_selected
+    } else if visual.hovered || visual.highlighted {
         colors.bright
     } else {
         p.label_border
@@ -1978,26 +1283,10 @@ fn draw_path_label(
     let left = rect.left();
     let middle_y = center.y;
 
-    // Точка-маркер вида пути (у тайной тропы — ромб).
+    // Точка-маркер вида пути.
     let dot_center = pos2(left + 12.0 * zoom, middle_y);
-    let dot_color = dim(colors.base);
-    if path.kind == PathKind::Secret {
-        let half = 3.2 * zoom;
-        let points = vec![
-            dot_center + vec2(0.0, -half),
-            dot_center + vec2(half, 0.0),
-            dot_center + vec2(0.0, half),
-            dot_center + vec2(-half, 0.0),
-        ];
-        painter.add(Shape::convex_polygon(points, dot_color, Stroke::NONE));
-    } else {
-        painter.circle_stroke(
-            dot_center,
-            4.2 * zoom,
-            Stroke::new(1.8 * zoom, dim(with_alpha(colors.base, 56))),
-        );
-        painter.circle_filled(dot_center, 3.0 * zoom, dot_color);
-    }
+    let dot_color = dim(if active { colors.bright } else { colors.base });
+    painter.circle_filled(dot_center, 2.25 * zoom, dot_color);
 
     // Название.
     let name_empty = path.name.is_empty();
@@ -2051,9 +1340,9 @@ fn draw_path_label(
         path.duration.as_str()
     };
     let duration_color = if duration_empty {
-        dim(p.muted)
+        dim(p.label_placeholder)
     } else {
-        dim(colors.bright)
+        dim(p.label_text)
     };
     let duration_galley = text::layout_text(
         ctx,
@@ -2107,11 +1396,11 @@ fn draw_draft(painter: &Painter, view: ViewTransform, project: &Project, draft: 
     }
     painter.line(
         screen_points.clone(),
-        Stroke::new(6.4 * zoom, p.path_draft_casing),
+        Stroke::new(4.25 * zoom, p.path_draft_casing),
     );
     let dashes = Shape::dashed_line(
         &screen_points,
-        Stroke::new(2.3 * zoom, p.path_draft_core),
+        Stroke::new(2.25 * zoom, p.path_draft_core),
         3.0 * zoom,
         8.0 * zoom,
     );
@@ -2121,7 +1410,7 @@ fn draw_draft(painter: &Painter, view: ViewTransform, project: &Project, draft: 
     painter.circle_stroke(
         tip,
         5.0 * zoom,
-        Stroke::new(2.4 * zoom, p.path_draft_tip_stroke),
+        Stroke::new(1.5 * zoom, p.path_draft_tip_stroke),
     );
 }
 
@@ -2164,11 +1453,7 @@ fn draw_waypoints(
 fn draw_waypoint(painter: &Painter, center: Pos2, zoom: f32, hovered: bool) {
     let p = &ATLAS_MASTER;
     let radius = WAYPOINT_RADIUS * zoom;
-    painter.circle_filled(
-        center + vec2(0.0, 2.0 * zoom),
-        radius + 2.0 * zoom,
-        Color32::from_rgba_premultiplied(0, 0, 0, 100),
-    );
+    painter.circle_filled(center, radius + 1.5 * zoom, p.selection_ring_dark);
     painter.circle_filled(
         center,
         radius,
@@ -2192,7 +1477,7 @@ fn draw_waypoint(painter: &Painter, center: Pos2, zoom: f32, hovered: bool) {
     );
     painter.circle_filled(
         center,
-        2.2 * zoom,
+        2.0 * zoom,
         if hovered {
             p.waypoint_hover_dot
         } else {
@@ -2235,76 +1520,27 @@ fn draw_anchors(
 
 fn draw_anchor(painter: &Painter, center: Pos2, zoom: f32, visual: AnchorVisual) {
     let p = &ATLAS_MASTER;
-    let base_radius = ANCHOR_RADIUS * zoom;
-    let hovered = visual.hovered && !visual.selected && !visual.draft_source;
-    let radius = if hovered {
-        base_radius * 1.16
-    } else {
-        base_radius
-    };
-    if visual.selected || visual.draft_source {
-        painter.circle_filled(center, radius + 10.0 * zoom, with_alpha(p.accent, 34));
-        painter.circle_filled(center, radius + 5.0 * zoom, p.anchor_selected_ring_inner);
-        painter.circle_filled(center, radius + 3.0 * zoom, p.anchor_selected_ring_outer);
-        circle_vertical_gradient(
-            painter,
-            center,
-            radius,
-            p.anchor_selected_top,
-            p.anchor_selected_bottom,
-        );
+    let radius = ANCHOR_RADIUS * zoom;
+    let selected = visual.selected || visual.draft_source;
+    let hovered = visual.hovered && !selected;
+    if selected {
+        painter.circle_filled(center, radius + 1.5 * zoom, p.selection_ring_dark);
+        painter.circle_filled(center, radius, p.anchor_selected_bg);
         painter.circle_stroke(
             center,
             radius,
-            Stroke::new(1.0 * zoom, p.anchor_selected_border),
+            Stroke::new(1.5 * zoom, p.anchor_selected_border),
         );
         painter.circle_filled(center, ANCHOR_DOT_RADIUS * zoom, p.anchor_selected_dot);
     } else {
-        painter.circle_filled(
-            center + vec2(0.0, 3.0 * zoom),
-            radius + 1.0 * zoom,
-            Color32::from_rgba_premultiplied(0, 0, 0, 110),
-        );
-        let (background, border, dot, ring, glow) = if hovered {
-            (
-                p.anchor_hover_bg,
-                p.anchor_hover_border,
-                p.anchor_hover_dot,
-                p.anchor_hover_ring,
-                p.anchor_hover_glow,
-            )
+        let (background, border, dot) = if hovered {
+            (p.anchor_hover_bg, p.anchor_hover_border, p.anchor_hover_dot)
         } else {
-            (
-                p.anchor_bg,
-                p.anchor_border,
-                p.anchor_dot,
-                p.anchor_dot_halo,
-                Color32::TRANSPARENT,
-            )
+            (p.anchor_bg, p.anchor_border, p.anchor_dot)
         };
-        if hovered {
-            painter.circle_stroke(center, radius + 2.0 * zoom, Stroke::new(4.0 * zoom, ring));
-        }
         painter.circle_filled(center, radius, background);
-        painter.circle_stroke(center, radius, Stroke::new(1.0 * zoom, border));
-        painter.circle_stroke(
-            center,
-            (radius - 2.5 * zoom).max(1.0),
-            Stroke::new(2.0 * zoom, p.anchor_inner_ring),
-        );
-        painter.circle_stroke(
-            center,
-            ANCHOR_DOT_RADIUS * zoom + 1.5 * zoom,
-            Stroke::new(1.5 * zoom, ring),
-        );
+        painter.circle_stroke(center, radius, Stroke::new(1.5 * zoom, border));
         painter.circle_filled(center, ANCHOR_DOT_RADIUS * zoom, dot);
-        if hovered {
-            painter.circle_stroke(
-                center,
-                ANCHOR_DOT_RADIUS * zoom + 2.5 * zoom,
-                Stroke::new(1.0 * zoom, glow),
-            );
-        }
     }
 }
 
@@ -2329,43 +1565,19 @@ fn draw_resize_handles(
 
 fn draw_resize_handle(painter: &Painter, center: Pos2, zoom: f32, hovered: bool) {
     let p = &ATLAS_MASTER;
-    let radius = RESIZE_HANDLE_RADIUS * zoom;
-    painter.circle_filled(
-        center + vec2(0.0, 4.0 * zoom),
-        radius + 4.0 * zoom,
-        Color32::from_rgba_premultiplied(0, 0, 0, 90),
-    );
-    painter.circle_filled(center, radius + 3.0 * zoom, p.resize_ring);
-    let (top, bottom, border, icon) = if hovered {
-        (
-            p.resize_hover_top,
-            p.resize_hover_bottom,
-            p.accent_bright,
-            p.resize_hover_icon,
-        )
+    let rect = Rect::from_center_size(center, Vec2::splat(10.0 * zoom));
+    let fill = if hovered {
+        p.resize_bg_hover
     } else {
-        (
-            p.resize_top,
-            p.resize_bottom,
-            p.resize_border,
-            p.resize_icon,
-        )
+        p.resize_bg
     };
-    circle_vertical_gradient(painter, center, radius, top, bottom);
-    painter.circle_stroke(center, radius, Stroke::new(1.0 * zoom, border));
-    let stroke = Stroke::new((1.4 * zoom).max(1.0), icon);
-    let reach = 3.4 * zoom;
-    let tip = 2.4 * zoom;
-    painter.line_segment(
-        [center + vec2(-reach, reach), center + vec2(reach, -reach)],
-        stroke,
+    painter.rect_filled(rect, 2.0 * zoom, fill);
+    painter.rect_stroke(
+        rect,
+        2.0 * zoom,
+        Stroke::new(1.0 * zoom, p.resize_border),
+        StrokeKind::Inside,
     );
-    let top_right = center + vec2(reach, -reach);
-    painter.line_segment([top_right, top_right + vec2(-tip, 0.0)], stroke);
-    painter.line_segment([top_right, top_right + vec2(0.0, tip)], stroke);
-    let bottom_left = center + vec2(-reach, reach);
-    painter.line_segment([bottom_left, bottom_left + vec2(tip, 0.0)], stroke);
-    painter.line_segment([bottom_left, bottom_left + vec2(0.0, -tip)], stroke);
 }
 
 /// Кольца выбранных локаций и заметок для верхнего оверлея: рисуются после
@@ -2377,58 +1589,31 @@ fn draw_selected_block_rings(
     project: &Project,
     overlay: &CanvasOverlay,
 ) {
+    let p = &ATLAS_MASTER;
     let zoom = view.zoom();
     for location in &project.locations {
         if overlay.selected_locations.contains(&location.id) {
             let frame = view.rect(location_frame_rect(location));
-            draw_selection_ring(painter, frame, FRAME_RADIUS * zoom, zoom);
+            draw_selection_ring(
+                painter,
+                frame,
+                FRAME_RADIUS * zoom,
+                zoom,
+                p.frame_selected_ring,
+            );
         }
     }
     for note in &project.notes {
         if overlay.selected_notes.contains(&note.id) {
             let rect = note_card_screen_rect(ctx, view, note);
-            draw_selection_ring(painter, rect, NOTE_RADIUS * zoom, zoom);
+            draw_selection_ring(
+                painter,
+                rect,
+                NOTE_RADIUS * zoom,
+                zoom,
+                p.selection_ring_dark,
+            );
         }
-    }
-}
-
-/// Свечение выбранного пути и путей подсвеченного маршрута для верхнего
-/// оверлея. Цвет свечения вычисляется по виду пути (`path_colors(kind)`):
-/// яркий тон для маршрута и основной тон для одиночного выбора; приглушённые
-/// пути маршрута свечения не получают.
-fn draw_selected_path_glows(
-    painter: &Painter,
-    view: ViewTransform,
-    project: &Project,
-    overlay: &CanvasOverlay,
-    route_highlight: Option<&HashSet<PathId>>,
-    geometries: &HashMap<PathId, PathGeometry>,
-) {
-    let zoom = view.zoom();
-    let route_active = route_highlight.is_some_and(|set| !set.is_empty());
-    for path in &project.paths {
-        let highlighted = route_highlight.is_some_and(|set| set.contains(&path.id));
-        let selected = overlay.selected_path.as_ref() == Some(&path.id);
-        let active = selected || highlighted;
-        let dimmed = route_active && !highlighted;
-        if !active || dimmed {
-            continue;
-        }
-        let Some(geometry) = geometries.get(&path.id) else {
-            continue;
-        };
-        let world_points = geometry.flatten(0.35);
-        let screen_points: Vec<Pos2> = world_points.iter().map(|&point| view.pos(point)).collect();
-        if screen_points.len() < 2 {
-            continue;
-        }
-        let colors = palette::path_colors(path.kind);
-        let glow_color = if highlighted {
-            with_alpha(colors.bright, 92)
-        } else {
-            with_alpha(colors.base, 51)
-        };
-        painter.line(screen_points, Stroke::new(15.0 * zoom, glow_color));
     }
 }
 
@@ -2465,14 +1650,12 @@ fn draw_group_frames(
         if let Some(bounds) = bounds {
             let frame = bounds.expand(GROUP_FRAME_PAD * zoom);
             let radius = GROUP_FRAME_RADIUS * zoom;
-            painter.rect_filled(frame, radius, palette::group_soft(group.color));
             painter.rect_stroke(
                 frame,
                 radius,
-                Stroke::new(1.5 * zoom, palette::group_border(group.color)),
+                Stroke::new(1.0 * zoom, palette::group_border(group.color)),
                 StrokeKind::Inside,
             );
-            let accent = palette::group_bright(group.color);
             let label_text = if group.name.is_empty() {
                 "Группа"
             } else {
@@ -2483,12 +1666,17 @@ fn draw_group_frames(
                 label_text,
                 TextRole::GroupLabel.style(),
                 zoom,
-                accent,
+                p.text,
                 TextWrap::none(),
             );
+            let dot_radius = 2.5 * zoom;
+            let dot_gap = 6.0 * zoom;
             let pad_x = 7.0 * zoom;
             let pad_y = 4.0 * zoom;
-            let badge_size = vec2(label.size().x + pad_x * 2.0, label.size().y + pad_y * 2.0);
+            let badge_size = vec2(
+                pad_x * 2.0 + dot_radius * 2.0 + dot_gap + label.size().x,
+                label.size().y + pad_y * 2.0,
+            );
             let mut badge_pos = pos2(frame.left(), frame.top() - badge_size.y - 4.0 * zoom);
             if badge_pos.y < viewport.top() + 2.0 {
                 badge_pos.y = frame.top() + 4.0 * zoom;
@@ -2497,14 +1685,21 @@ fn draw_group_frames(
                 badge_pos.x = viewport.left() + 2.0;
             }
             let badge = Rect::from_min_size(badge_pos, badge_size);
-            painter.rect_filled(badge, 7.0 * zoom, p.label_bg);
+            let badge_radius = 4.0 * zoom;
+            painter.rect_filled(badge, badge_radius, p.panel_2);
             painter.rect_stroke(
                 badge,
-                7.0 * zoom,
-                Stroke::new(1.0 * zoom, palette::group_border(group.color)),
+                badge_radius,
+                Stroke::new(1.0 * zoom, p.line),
                 StrokeKind::Inside,
             );
-            painter.galley(badge_pos + vec2(pad_x, pad_y), label, accent);
+            let dot_center = pos2(badge.left() + pad_x + dot_radius, badge.center().y);
+            painter.circle_filled(dot_center, dot_radius, palette::group_bright(group.color));
+            let label_pos = pos2(
+                badge.left() + pad_x + dot_radius * 2.0 + dot_gap,
+                badge.center().y - label.size().y * 0.5,
+            );
+            painter.galley(label_pos, label, p.text);
             info.group_frames_drawn += 1;
         }
     }
@@ -2528,7 +1723,7 @@ fn draw_group_frames(
             painter.rect_stroke(
                 frame,
                 radius,
-                Stroke::new(1.5 * zoom, p.multi_select_border),
+                Stroke::new(1.0 * zoom, p.multi_select_border),
                 StrokeKind::Inside,
             );
             info.multi_frames_drawn += 1;

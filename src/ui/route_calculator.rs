@@ -7,17 +7,27 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontId, Id, Label, Rect, Response, RichText, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    CornerRadius, CursorIcon, FontId, Frame, Id, Label, Margin, Pos2, Rect, Response, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::app::AtlasTab;
 use crate::model::{LocationId, MAX_ROUTE_ALTERNATIVES, PathId, Project};
 use crate::routes::{CostMatrix, Route, RouteError, RouteGraph, alternative_routes};
-use crate::theme::{BUTTON_HEIGHT, FontRole, palette, with_alpha};
+use crate::theme::{
+    BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette,
+};
 
+use super::modals::{FlatButtonKind, activated, flat_button, floating_shadow};
 use super::plural_ru;
-use super::widgets::{display_title, field_label, truncate_text};
+use super::top_bar::{UiIcon, paint_ui_icon};
+use super::widgets::{
+    display_title, field_label, flat_combo_scope, keyboard_activated, paint_focus_ring,
+    truncate_text,
+};
+
+/// Высота шапки плавающего окна калькулятора (px).
+const HEADER_HEIGHT: f32 = 36.0;
 
 /// Активная вкладка калькулятора.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -54,6 +64,7 @@ pub struct RouteDialogState {
     fingerprint: Option<u64>,
     matrix_cache: Option<(u64, CostMatrix)>,
     matrix_scroll: Vec2,
+    matrix_selected_row: Option<usize>,
 }
 
 impl Default for RouteDialogState {
@@ -70,6 +81,7 @@ impl Default for RouteDialogState {
             fingerprint: None,
             matrix_cache: None,
             matrix_scroll: Vec2::ZERO,
+            matrix_selected_row: None,
         }
     }
 }
@@ -235,29 +247,148 @@ pub fn show_route_calculator(
         state.matrix_cache = Some((fingerprint, CostMatrix::from_project(&tab.project)));
     }
 
-    let mut open = state.open;
-    let window = egui::Window::new("Калькулятор маршрутов")
-        .id(Id::unique("gridmap_route_calculator"))
-        .open(&mut open)
+    let p = palette();
+    let window_id = Id::unique("gridmap_route_calculator");
+    let drag_key = window_id.with("drag_pos");
+    let pending_pos = ctx.data(|data| data.get_temp::<Pos2>(drag_key));
+    let origin = pending_pos
+        .or_else(|| {
+            ctx.memory(|memory| memory.area_rect(window_id))
+                .map(|rect| rect.min)
+        })
+        .unwrap_or(pos2(340.0, 104.0));
+    let mut close_requested = false;
+    let mut drag_to = None;
+    let mut window = egui::Window::new("Калькулятор маршрутов")
+        .id(window_id)
+        .title_bar(false)
+        .movable(false)
         .collapsible(false)
         .resizable(false)
         .fade_in(false)
         .default_width(460.0)
-        .default_pos(pos2(340.0, 104.0));
+        .default_pos(pos2(340.0, 104.0))
+        .frame(
+            Frame::new()
+                .fill(p.panel_2)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(FLOATING_RADIUS as u8))
+                .shadow(floating_shadow())
+                .inner_margin(Margin::same(0)),
+        );
+    if let Some(pos) = pending_pos {
+        ctx.data_mut(|data| data.remove_temp::<Pos2>(drag_key));
+        window = window.current_pos(pos);
+    }
     let _ = window.show(ctx, |ui| {
-        ui.set_min_width(420.0);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        route_tabs(ui, state);
-        ui.add_space(10.0);
-        match state.tab {
-            RouteTab::Routes => routes_tab(ui, state, tab),
-            RouteTab::Matrix => matrix_tab(ui, state, tab),
-        }
+        ui.set_min_width(420.0);
+        let width = ui.available_width();
+        let (closed, moved) = window_header(ui, ctx, window_id, width, origin);
+        close_requested = closed;
+        drag_to = moved;
+        Frame::new()
+            .inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 10,
+                bottom: 14,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                route_tabs(ui, state);
+                ui.add_space(10.0);
+                match state.tab {
+                    RouteTab::Routes => routes_tab(ui, state, tab),
+                    RouteTab::Matrix => matrix_tab(ui, state, tab),
+                }
+            });
     });
-    state.open = open;
+    if let Some(next) = drag_to {
+        ctx.data_mut(|data| data.insert_temp(drag_key, next));
+    }
+    if close_requested {
+        state.open = false;
+    }
     if !state.open {
         tab.clear_route_highlight();
     }
+}
+
+/// Шапка окна 36 px: заголовок Inter SemiBold 12.5 и линейная кнопка закрытия 16 px.
+///
+/// Возвращает `(закрыть, новая позиция окна при перетаскивании шапки)`.
+fn window_header(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    window_id: Id,
+    width: f32,
+    origin: Pos2,
+) -> (bool, Option<Pos2>) {
+    let p = palette();
+    let (header_rect, _) = ui.allocate_exact_size(vec2(width, HEADER_HEIGHT), Sense::hover());
+    let close_rect = Rect::from_center_size(
+        pos2(header_rect.right() - 18.0, header_rect.center().y),
+        vec2(28.0, 28.0),
+    );
+    let drag_rect = Rect::from_min_max(
+        header_rect.min,
+        pos2(
+            (close_rect.left() - 4.0).max(header_rect.left()),
+            header_rect.max.y,
+        ),
+    );
+    let close_response = ui
+        .interact(close_rect, window_id.with("close"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Закрыть");
+    let drag_response = ui.interact(drag_rect, window_id.with("drag"), Sense::click_and_drag());
+    let painter = ui.painter().with_clip_rect(header_rect);
+    painter.line_segment(
+        [
+            pos2(header_rect.left(), header_rect.bottom() - 0.5),
+            pos2(header_rect.right(), header_rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, p.line),
+    );
+    let title = painter.layout_no_wrap(
+        "Калькулятор маршрутов".to_owned(),
+        FontId::new(12.5, FontRole::SansBold.family()),
+        p.text,
+    );
+    painter.galley(
+        pos2(
+            header_rect.left() + 14.0,
+            header_rect.center().y - title.size().y * 0.5,
+        ),
+        title,
+        p.text,
+    );
+    let close_hovered = close_response.hovered();
+    if close_hovered {
+        painter.rect_filled(
+            close_rect,
+            CornerRadius::same(CONTROL_RADIUS as u8),
+            p.surface_hover,
+        );
+    }
+    if close_response.has_focus() {
+        paint_focus_ring(&painter, close_rect, CONTROL_RADIUS);
+    }
+    paint_ui_icon(
+        &painter,
+        close_rect.center(),
+        16.0,
+        UiIcon::Close,
+        if close_hovered { p.text } else { p.muted },
+    );
+    let moved = if drag_response.dragged() {
+        ctx.request_repaint();
+        Some(origin + drag_response.drag_delta())
+    } else {
+        None
+    };
+    (activated(ui, &close_response), moved)
 }
 
 fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
@@ -287,35 +418,35 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
         ui.vertical(|ui| {
             field_label(ui, "Откуда");
             ui.add_space(4.0);
-            egui::ComboBox::from_id_salt("gridmap_route_from")
-                .selected_text(from_title)
-                .width(combo_w)
-                .show_ui(ui, |ui| {
-                    for (id, title) in &locations {
-                        ui.selectable_value(&mut new_from, Some(id.clone()), title);
-                    }
-                });
+            location_combo(
+                ui,
+                "gridmap_route_from",
+                from_title,
+                combo_w,
+                &locations,
+                &mut new_from,
+            );
         });
         ui.vertical(|ui| {
             ui.add_space(18.0);
-            if small_button(ui, "↔", swap_w, BUTTON_HEIGHT)
-                .on_hover_text("Поменять местами")
-                .clicked()
-            {
+            let swap = swap_button(ui, swap_w, BUTTON_HEIGHT);
+            let swap_clicked = swap.clicked() || keyboard_activated(ui, &swap);
+            let _ = swap.on_hover_text("Поменять местами");
+            if swap_clicked {
                 std::mem::swap(&mut new_from, &mut new_to);
             }
         });
         ui.vertical(|ui| {
             field_label(ui, "Куда");
             ui.add_space(4.0);
-            egui::ComboBox::from_id_salt("gridmap_route_to")
-                .selected_text(to_title)
-                .width(combo_w)
-                .show_ui(ui, |ui| {
-                    for (id, title) in &locations {
-                        ui.selectable_value(&mut new_to, Some(id.clone()), title);
-                    }
-                });
+            location_combo(
+                ui,
+                "gridmap_route_to",
+                to_title,
+                combo_w,
+                &locations,
+                &mut new_to,
+            );
         });
     });
     if new_from != state.from || new_to != state.to {
@@ -328,7 +459,14 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
     }
     ui.add_space(8.0);
     let can_calculate = state.from.is_some() && state.to.is_some();
-    if primary_button(ui, "Рассчитать", width, can_calculate).clicked() {
+    let calculate = flat_button(
+        ui,
+        "Рассчитать",
+        FlatButtonKind::Primary,
+        width,
+        can_calculate,
+    );
+    if can_calculate && activated(ui, &calculate) {
         recalculate(state, tab);
     }
     ui.add_space(10.0);
@@ -344,7 +482,7 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
     ui.add(
         Label::new(
             RichText::new(summary)
-                .font(FontId::new(10.5, FontRole::Sans.family()))
+                .font(FontId::new(11.0, FontRole::Sans.family()))
                 .color(p.muted),
         )
         .wrap(),
@@ -371,7 +509,7 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
     ui.add(
         Label::new(
             RichText::new("Нажмите на маршрут, чтобы подсветить его пути на полотне; остальные пути приглушаются.")
-                .font(FontId::new(10.5, FontRole::Sans.family()))
+                .font(FontId::new(11.0, FontRole::Sans.family()))
                 .color(p.field_note),
         )
         .wrap(),
@@ -402,20 +540,26 @@ fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
     ui.add(
         Label::new(
             RichText::new("Минимальное время в пути, часы. Строки — откуда, столбцы — куда; «—» — маршрута в этом направлении нет.")
-                .font(FontId::new(10.5, FontRole::Sans.family()))
+                .font(FontId::new(11.0, FontRole::Sans.family()))
                 .color(p.muted),
         )
         .wrap(),
     );
     ui.add_space(8.0);
     if let Some((_, matrix)) = &state.matrix_cache {
-        draw_matrix(ui, matrix, &titles, &mut state.matrix_scroll);
+        draw_matrix(
+            ui,
+            matrix,
+            &titles,
+            &mut state.matrix_scroll,
+            &mut state.matrix_selected_row,
+        );
     }
     ui.add_space(6.0);
     ui.add(
         Label::new(
             RichText::new("Колесо мыши — прокрутка, Shift+колесо — по горизонтали.")
-                .font(FontId::new(10.5, FontRole::Sans.family()))
+                .font(FontId::new(11.0, FontRole::Sans.family()))
                 .color(p.field_note),
         )
         .wrap(),
@@ -425,48 +569,71 @@ fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
 fn route_tabs(ui: &mut Ui, state: &mut RouteDialogState) {
     let p = palette();
     let width = ui.available_width();
-    let gap = 4.0;
+    let gap = 8.0;
     let tab_w = ((width - gap) / 2.0).max(80.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (tab, label) in [
-            (RouteTab::Routes, "Маршруты"),
-            (RouteTab::Matrix, "Матрица"),
-        ] {
-            let active = state.tab == tab;
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(tab_w, BUTTON_HEIGHT), Sense::click());
-            let hovered = response.hovered();
-            let fill = if active {
-                p.segmented_active
-            } else if hovered {
-                p.surface_hover
-            } else {
-                Color32::TRANSPARENT
-            };
-            let stroke = if active {
-                p.line_strong
-            } else {
-                Color32::TRANSPARENT
-            };
-            let painter = ui.painter().with_clip_rect(rect);
-            painter.rect_filled(rect, CornerRadius::same(8), fill);
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(8),
-                Stroke::new(1.0, stroke),
-                StrokeKind::Inside,
+    let (row_rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(row_rect.expand(3.0));
+    painter.line_segment(
+        [
+            pos2(row_rect.left(), row_rect.bottom() - 0.5),
+            pos2(row_rect.right(), row_rect.bottom() - 0.5),
+        ],
+        Stroke::new(1.0, p.line),
+    );
+    for (index, (tab, label)) in [
+        (RouteTab::Routes, "Маршруты"),
+        (RouteTab::Matrix, "Матрица"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let left = row_rect.left() + index as f32 * (tab_w + gap);
+        let tab_rect =
+            Rect::from_min_size(pos2(left, row_rect.top()), vec2(tab_w, row_rect.height()));
+        let response = ui
+            .interact(
+                tab_rect,
+                ui.scope_id().with(("route_tab", index)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let active = state.tab == tab;
+        let hovered = response.hovered();
+        if hovered && !active {
+            painter.rect_filled(
+                tab_rect.shrink2(vec2(0.0, 2.0)),
+                CornerRadius::same(CONTROL_RADIUS as u8),
+                p.surface_hover,
             );
-            let color = if active { p.text } else { p.segmented_text };
-            let font = FontId::new(12.0, FontRole::SansBold.family());
-            let galley = painter.layout_no_wrap(label.to_owned(), font, color);
-            let pos = rect.center() - galley.size() * 0.5;
-            painter.galley(pos, galley, color);
-            if response.clicked() {
-                state.tab = tab;
-            }
         }
-    });
+        if active {
+            let underline = Rect::from_min_size(
+                pos2(tab_rect.left(), tab_rect.bottom() - 2.0),
+                vec2(tab_rect.width(), 2.0),
+            );
+            painter.rect_filled(underline, CornerRadius::ZERO, p.accent);
+        }
+        if response.has_focus() {
+            paint_focus_ring(&painter, tab_rect, CONTROL_RADIUS);
+        }
+        let color = if active || hovered { p.text } else { p.text_2 };
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            FontId::new(12.0, FontRole::SansMedium.family()),
+            color,
+        );
+        painter.galley(
+            pos2(
+                tab_rect.center().x - galley.size().x * 0.5,
+                tab_rect.top() + (tab_rect.height() - 2.0 - galley.size().y) * 0.5,
+            ),
+            galley,
+            color,
+        );
+        if activated(ui, &response) {
+            state.tab = tab;
+        }
+    }
 }
 
 fn route_card(
@@ -489,46 +656,54 @@ fn route_card(
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let hovered = response.hovered();
     let fill = if selected {
-        p.surface_selected
+        p.accent_soft
     } else if hovered {
-        p.panel_3
+        p.surface_hover
     } else {
-        p.panel_2
+        p.panel
     };
     let stroke = if selected {
-        p.accent_border_strong
+        p.accent
     } else if hovered {
         p.line_strong
     } else {
         p.line
     };
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(10), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(10),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
+    let radius = CornerRadius::same(PANEL_RADIUS as u8);
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    if selected {
+        let strip_radius = CornerRadius {
+            nw: PANEL_RADIUS as u8,
+            sw: PANEL_RADIUS as u8,
+            ne: 0,
+            se: 0,
+        };
+        let strip = Rect::from_min_max(rect.min, pos2(rect.left() + 2.0, rect.max.y));
+        painter.rect_filled(strip, strip_radius, p.accent);
+    }
 
     let left = rect.left() + pad;
     let top = rect.top() + pad;
     let badge = Rect::from_min_size(pos2(left, top + 1.0), vec2(22.0, 22.0));
+    let badge_radius = CornerRadius::same(CONTROL_RADIUS as u8);
     painter.rect_filled(
         badge,
-        CornerRadius::same(7),
-        if selected { p.accent_soft } else { p.panel_3 },
+        badge_radius,
+        if selected { p.accent } else { p.panel_3 },
     );
     let badge_font = FontId::new(10.0, FontRole::MonoBold.family());
     let badge_text = (index + 1).to_string();
-    let badge_galley = painter.layout_no_wrap(badge_text, badge_font, p.accent_bright);
+    let badge_color = if selected { p.accent_ink } else { p.text_2 };
+    let badge_galley = painter.layout_no_wrap(badge_text, badge_font, badge_color);
     painter.galley(
         badge.center() - badge_galley.size() * 0.5,
         badge_galley,
-        p.accent_bright,
+        badge_color,
     );
     let total_text = format_hours_days(route.total_hours);
-    let total_font = FontId::new(16.0, FontRole::SerifBold.family());
+    let total_font = FontId::new(13.0, FontRole::MonoBold.family());
     let total_color = if selected { p.accent_bright } else { p.text };
     let total_galley = painter.layout_no_wrap(total_text, total_font, total_color);
     let total_pos = pos2(
@@ -537,7 +712,7 @@ fn route_card(
     );
     painter.galley(total_pos, total_galley, total_color);
     if selected {
-        let mark_font = FontId::new(10.0, FontRole::SansBold.family());
+        let mark_font = FontId::new(10.5, FontRole::SansMedium.family());
         let mark = painter.layout_no_wrap("выбран".to_owned(), mark_font, p.accent_bright);
         let mark_pos = pos2(
             rect.right() - pad - mark.size().x,
@@ -550,7 +725,7 @@ fn route_card(
     for (leg_index, leg) in route.legs.iter().enumerate() {
         let step = leg_index + 1;
         let step_text = format!("{step}.");
-        let mono_font = FontId::new(10.0, FontRole::MonoBold.family());
+        let mono_font = FontId::new(10.0, FontRole::Mono.family());
         let step_color = p.muted;
         let step_galley = painter.layout_no_wrap(step_text, mono_font, step_color);
         painter.galley(
@@ -568,7 +743,7 @@ fn route_card(
             hours_galley,
             hours_color,
         );
-        let name_font = FontId::new(11.0, FontRole::SansBold.family());
+        let name_font = FontId::new(11.5, FontRole::SansMedium.family());
         let name_x = left + 18.0;
         let name_max = (hours_x - 8.0 - name_x).max(30.0);
         let name = truncate_text(
@@ -589,7 +764,7 @@ fn route_card(
             location_display_title(project, &leg.from_location),
             location_display_title(project, &leg.to_location)
         );
-        let sub_font = FontId::new(10.0, FontRole::Sans.family());
+        let sub_font = FontId::new(10.5, FontRole::Sans.family());
         let sub_max = (rect.right() - pad - name_x).max(30.0);
         let sub = truncate_text(&painter, &route_line, sub_font.clone(), sub_max);
         let sub_color = p.muted;
@@ -627,6 +802,7 @@ fn sync_with_project(state: &mut RouteDialogState, tab: &mut AtlasTab) {
         state.fingerprint = Some(fingerprint);
         state.matrix_cache = None;
         state.matrix_scroll = Vec2::ZERO;
+        state.matrix_selected_row = None;
         tab.prune_route_highlight();
     }
     if state.calculated && (project_changed || selection_changed) {
@@ -740,16 +916,16 @@ fn path_display_name(project: &Project, id: &PathId) -> String {
 fn empty_box(ui: &mut Ui, message: &str) {
     let p = palette();
     egui::Frame::new()
-        .fill(with_alpha(p.text, 4))
-        .stroke(Stroke::new(1.0, p.line_strong))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(egui::Margin::symmetric(11, 10))
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0, p.line))
+        .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
                 Label::new(
                     RichText::new(message)
-                        .font(FontId::new(11.5, FontRole::Sans.family()))
+                        .font(FontId::new(12.0, FontRole::Sans.family()))
                         .color(p.text_2),
                 )
                 .wrap(),
@@ -757,66 +933,115 @@ fn empty_box(ui: &mut Ui, message: &str) {
         });
 }
 
-fn primary_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> Response {
-    let p = palette();
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(width, BUTTON_HEIGHT),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let hovered = enabled && response.hovered();
-    let fill = if !enabled {
-        p.panel_2
-    } else if hovered {
-        p.button_primary_hover_top
-    } else {
-        p.button_primary_top
-    };
-    let stroke = if enabled {
-        p.accent_border_strong
-    } else {
-        p.line
-    };
-    let color = if enabled { p.accent_ink } else { p.muted };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
-    let font = FontId::new(12.0, FontRole::SansBold.family());
-    let galley = painter.layout_no_wrap(label.to_owned(), font, color);
-    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
-    if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    }
+/// ComboBox выбора локации с линейным шевроном вместо треугольного глифа.
+fn location_combo(
+    ui: &mut Ui,
+    id_salt: &str,
+    selected: String,
+    width: f32,
+    locations: &[(LocationId, String)],
+    selection: &mut Option<LocationId>,
+) {
+    flat_combo_scope(ui, BUTTON_HEIGHT, |ui| {
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(selected)
+            .width(width)
+            .icon(|ui, rect, visuals, _open| {
+                let center = rect.center();
+                let stroke = Stroke::new(1.5, visuals.fg_stroke.color);
+                let half = 4.0;
+                ui.painter().line_segment(
+                    [
+                        pos2(center.x - half, center.y - half * 0.55),
+                        pos2(center.x, center.y + half * 0.55),
+                    ],
+                    stroke,
+                );
+                ui.painter().line_segment(
+                    [
+                        pos2(center.x, center.y + half * 0.55),
+                        pos2(center.x + half, center.y - half * 0.55),
+                    ],
+                    stroke,
+                );
+            })
+            .show_ui(ui, |ui| {
+                for (id, title) in locations {
+                    ui.selectable_value(selection, Some(id.clone()), title);
+                }
+            });
+    })
 }
 
-fn small_button(ui: &mut Ui, label: &str, width: f32, height: f32) -> Response {
+/// Кнопка смены направлений «Откуда/Куда»: линейная векторная иконка 16 px.
+fn swap_button(ui: &mut Ui, width: f32, height: f32) -> Response {
     let p = palette();
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let hovered = response.hovered();
-    let fill = if hovered { p.panel_3 } else { p.panel_2 };
-    let stroke = if hovered { p.accent_border } else { p.line };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
+    let pressed = response.is_pointer_button_down_on();
+    let fill = if pressed {
+        p.panel_3
+    } else if hovered {
+        p.surface_hover
+    } else {
+        p.input_bg
+    };
+    let stroke = if hovered || pressed {
+        p.line_strong
+    } else {
+        p.line
+    };
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    if response.has_focus() {
+        paint_focus_ring(&painter, rect, CONTROL_RADIUS);
+    }
+    let color = if hovered || pressed { p.text } else { p.text_2 };
+    let center = rect.center();
+    let stroke = Stroke::new(1.5, color);
+    let y_top = center.y - 3.0;
+    let y_bottom = center.y + 3.0;
+    painter.line_segment(
+        [pos2(center.x - 6.0, y_top), pos2(center.x + 6.0, y_top)],
+        stroke,
     );
-    let font = FontId::new(13.0, FontRole::MonoBold.family());
-    let color = if hovered { p.text } else { p.text_2 };
-    let galley = painter.layout_no_wrap(label.to_owned(), font, color);
-    painter.galley(rect.center() - galley.size() * 0.5, galley, color);
+    painter.line_segment(
+        [
+            pos2(center.x + 6.0, y_top),
+            pos2(center.x + 3.0, y_top - 3.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x + 6.0, y_top),
+            pos2(center.x + 3.0, y_top + 3.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - 6.0, y_bottom),
+            pos2(center.x + 6.0, y_bottom),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - 6.0, y_bottom),
+            pos2(center.x - 3.0, y_bottom - 3.0),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            pos2(center.x - 6.0, y_bottom),
+            pos2(center.x - 3.0, y_bottom + 3.0),
+        ],
+        stroke,
+    );
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
@@ -827,11 +1052,20 @@ const MATRIX_CELL_W: f32 = 94.0;
 const MATRIX_MAX_BODY_H: f32 = 340.0;
 
 #[allow(clippy::needless_range_loop)]
-fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut Vec2) {
+fn draw_matrix(
+    ui: &mut Ui,
+    matrix: &CostMatrix,
+    titles: &[String],
+    scroll: &mut Vec2,
+    selected_row: &mut Option<usize>,
+) {
     let p = palette();
     let count = matrix.size();
     if count == 0 {
         return;
+    }
+    if selected_row.is_some_and(|row| row >= count) {
+        *selected_row = None;
     }
     let avail = ui.available_width();
     let table_w = MATRIX_ROW_HEADER_W + count as f32 * MATRIX_CELL_W;
@@ -842,7 +1076,7 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
     scroll.x = scroll.x.clamp(0.0, max_x);
     scroll.y = scroll.y.clamp(0.0, max_y);
     let total_h = MATRIX_HEADER_H + body_h;
-    let (rect, response) = ui.allocate_exact_size(vec2(avail, total_h), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(avail, total_h), Sense::click());
     if response.hovered() {
         let (delta, shift) = ui.input(|input| (input.smooth_scroll_delta, input.modifiers.shift));
         if shift && delta.x == 0.0 {
@@ -865,17 +1099,51 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
 
     let first_row = ((scroll.y / MATRIX_ROW_H).floor() as usize).min(count);
     let last_row = (((scroll.y + body_h) / MATRIX_ROW_H).ceil() as usize).min(count);
+    let body_clip = Rect::from_min_max(pos2(left, body_top), pos2(rect.right(), body_bottom));
+    let pointer = ui.input(|input| input.pointer.hover_pos());
+    let hovered_row = pointer.and_then(|pos| {
+        if body_clip.contains(pos) {
+            let row = ((pos.y - body_top + scroll.y) / MATRIX_ROW_H).floor() as isize;
+            if row >= 0 && (row as usize) < count {
+                return Some(row as usize);
+            }
+        }
+        None
+    });
+    if response.clicked()
+        && let Some(pos) = response.interact_pointer_pos()
+        && body_clip.contains(pos)
+    {
+        let row = ((pos.y - body_top + scroll.y) / MATRIX_ROW_H).floor() as isize;
+        if row >= 0 && (row as usize) < count {
+            let row = row as usize;
+            *selected_row = if *selected_row == Some(row) {
+                None
+            } else {
+                Some(row)
+            };
+        }
+    }
 
     let data_clip = Rect::from_min_max(pos2(data_left, body_top), pos2(rect.right(), body_bottom));
     let data_painter = painter.with_clip_rect(data_clip);
     for row in first_row..last_row {
         let y = body_top + row as f32 * MATRIX_ROW_H - scroll.y;
-        if row & 1 == 1 {
-            let row_rect = Rect::from_min_max(
-                pos2(data_left, y),
-                pos2(rect.right(), (y + MATRIX_ROW_H).min(body_bottom)),
-            );
-            data_painter.rect_filled(row_rect, CornerRadius::ZERO, p.bg_2);
+        let row_rect = Rect::from_min_max(
+            pos2(data_left, y),
+            pos2(rect.right(), (y + MATRIX_ROW_H).min(body_bottom)),
+        );
+        let row_fill = if *selected_row == Some(row) {
+            Some(p.surface_selected)
+        } else if hovered_row == Some(row) {
+            Some(p.surface_hover)
+        } else if row & 1 == 1 {
+            Some(p.bg_2)
+        } else {
+            None
+        };
+        if let Some(fill) = row_fill {
+            data_painter.rect_filled(row_rect, CornerRadius::ZERO, fill);
         }
         for col in 0..count {
             let x = data_left + col as f32 * MATRIX_CELL_W - scroll.x;
@@ -889,8 +1157,8 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
             }
             let value = format_matrix_value(cost);
             let color = match cost {
-                None => p.faint,
-                Some(_) if row == col => p.muted,
+                None => p.muted,
+                Some(_) if row == col => p.text_2,
                 Some(_) => p.text,
             };
             let font = FontId::new(10.5, FontRole::MonoBold.family());
@@ -924,18 +1192,37 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
     row_painter.rect_filled(row_header_rect, CornerRadius::ZERO, p.panel_2);
     for row in first_row..last_row {
         let y = body_top + row as f32 * MATRIX_ROW_H - scroll.y;
+        let row_rect = Rect::from_min_max(
+            pos2(left, y),
+            pos2(data_left, (y + MATRIX_ROW_H).min(body_bottom)),
+        );
+        if *selected_row == Some(row) {
+            row_painter.rect_filled(row_rect, CornerRadius::ZERO, p.surface_selected);
+            let strip_h = (body_bottom - y).clamp(0.0, MATRIX_ROW_H);
+            row_painter.rect_filled(
+                Rect::from_min_size(pos2(left, y), vec2(2.0, strip_h)),
+                CornerRadius::ZERO,
+                p.accent,
+            );
+        } else if hovered_row == Some(row) {
+            row_painter.rect_filled(row_rect, CornerRadius::ZERO, p.surface_hover);
+        }
         let title = titles.get(row).map(String::as_str).unwrap_or("?");
-        let font = FontId::new(10.5, FontRole::SansBold.family());
+        let font = FontId::new(10.5, FontRole::MonoBold.family());
         let text = truncate_text(
             &row_painter,
             title,
             font.clone(),
-            MATRIX_ROW_HEADER_W - 16.0,
+            MATRIX_ROW_HEADER_W - 18.0,
         );
-        let color = p.text;
+        let color = if *selected_row == Some(row) {
+            p.text
+        } else {
+            p.text_2
+        };
         let galley = row_painter.layout_no_wrap(text, font, color);
         row_painter.galley(
-            pos2(left + 8.0, y + (MATRIX_ROW_H - galley.size().y) * 0.5),
+            pos2(left + 10.0, y + (MATRIX_ROW_H - galley.size().y) * 0.5),
             galley,
             color,
         );
@@ -958,9 +1245,9 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
             continue;
         }
         let title = titles.get(col).map(String::as_str).unwrap_or("?");
-        let font = FontId::new(10.0, FontRole::SansBold.family());
+        let font = FontId::new(10.0, FontRole::MonoBold.family());
         let text = truncate_text(&col_painter, title, font.clone(), MATRIX_CELL_W - 12.0);
-        let color = p.accent_bright;
+        let color = p.text_2;
         let galley = col_painter.layout_no_wrap(text, font, color);
         col_painter.galley(
             pos2(
@@ -978,7 +1265,7 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
 
     let corner = Rect::from_min_size(pos2(left, top), vec2(MATRIX_ROW_HEADER_W, MATRIX_HEADER_H));
     painter.rect_filled(corner, CornerRadius::ZERO, p.panel_3);
-    let corner_font = FontId::new(9.0, FontRole::SansBold.family());
+    let corner_font = FontId::new(9.0, FontRole::MonoBold.family());
     let corner_galley = painter.layout_no_wrap("ОТКУДА \\ КУДА".to_owned(), corner_font, p.muted);
     painter.galley(
         corner.center() - corner_galley.size() * 0.5,
@@ -995,7 +1282,7 @@ fn draw_matrix(ui: &mut Ui, matrix: &CostMatrix, titles: &[String], scroll: &mut
     );
     painter.rect_stroke(
         Rect::from_min_max(pos2(left, top), pos2(rect.right(), body_bottom)),
-        CornerRadius::same(6),
+        CornerRadius::same(PANEL_RADIUS as u8),
         Stroke::new(1.0, p.line),
         StrokeKind::Inside,
     );

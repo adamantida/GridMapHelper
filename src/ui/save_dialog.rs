@@ -11,17 +11,21 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use egui::{
-    Align, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, RichText,
-    Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, vec2,
+    Align, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect,
+    RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
 
 use crate::app::{AtlasTab, TabId, TabSet};
 use crate::assets::AssetStatus;
 use crate::model::limits::MAX_TITLE_CHARS;
 use crate::persistence::write_project_file;
-use crate::theme::{FontRole, palette, with_alpha};
+use crate::theme::{
+    BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette,
+};
 
+use super::modals::{FlatButtonKind, activated, flat_button, floating_shadow};
 use super::top_bar::{UiIcon, paint_ui_icon};
+use super::widgets::{keyboard_activated, paint_focus_ring};
 
 /// Расширение файла проекта без точки.
 pub const GRIDMAP_EXTENSION: &str = "gridmap";
@@ -706,14 +710,6 @@ pub fn save_tab_to(tab: &mut AtlasTab, target: &SaveTarget, title: &str) -> Resu
 // ----------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DialogButtonKind {
-    Primary,
-    Secondary,
-    Ghost,
-    Danger,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoxKind {
     Info,
     Error,
@@ -739,12 +735,13 @@ pub fn show_save_dialog(
     let p = palette();
     let has_current = mode_available(tab, SaveMode::Current);
     let modal = egui::Modal::new(Id::unique("gridmap_save_dialog"))
-        .backdrop_color(with_alpha(p.bg, 172))
+        .backdrop_color(p.scrim)
         .frame(
             Frame::new()
                 .fill(p.panel_2)
-                .stroke(Stroke::new(1.0, p.line_strong))
-                .corner_radius(CornerRadius::same(22))
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(FLOATING_RADIUS as u8))
+                .shadow(floating_shadow())
                 .inner_margin(Margin::same(24)),
         );
     let mut action = SaveDialogAction::None;
@@ -757,21 +754,13 @@ pub fn show_save_dialog(
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             save_badge(ui);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add(Label::new(
-                    RichText::new("СОХРАНЕНИЕ")
-                        .font(FontId::new(9.5, FontRole::SansBold.family()))
-                        .color(p.accent),
-                ));
-                ui.add(Label::new(
-                    RichText::new("Сохранить атлас")
-                        .font(FontId::new(24.0, FontRole::SerifBold.family()))
-                        .color(p.text),
-                ));
-            });
+            ui.add(Label::new(
+                RichText::new("Сохранить атлас")
+                    .font(FontId::new(17.0, FontRole::SansBold.family()))
+                    .color(p.text),
+            ));
         });
-        ui.add_space(16.0);
+        ui.add_space(18.0);
 
         // 1. Название проекта.
         super::widgets::field_label(ui, "Название проекта");
@@ -795,34 +784,9 @@ pub fn show_save_dialog(
         ui.add_space(14.0);
 
         // 2. Действие.
-        eyebrow(ui, "ДЕЙСТВИЕ");
-        ui.add_space(7.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if choice_chip(
-                ui,
-                SaveMode::NewFile.label(),
-                state.mode == SaveMode::NewFile,
-                true,
-            ) && state.mode != SaveMode::NewFile
-            {
-                state.mode = SaveMode::NewFile;
-                state.error = None;
-                state.overwrite_pending = false;
-            }
-            if choice_chip(
-                ui,
-                SaveMode::Current.label(),
-                state.mode == SaveMode::Current,
-                has_current,
-            ) && state.mode != SaveMode::Current
-                && has_current
-            {
-                state.mode = SaveMode::Current;
-                state.error = None;
-                state.overwrite_pending = false;
-            }
-        });
+        section_label(ui, "ДЕЙСТВИЕ");
+        ui.add_space(8.0);
+        mode_switch(ui, state, has_current);
         if state.mode == SaveMode::Current
             && let Some(path) = &tab.current_path
         {
@@ -832,13 +796,13 @@ pub fn show_save_dialog(
         ui.add_space(14.0);
 
         // 3. Куда сохранить.
-        eyebrow(ui, "КУДА СОХРАНИТЬ");
-        ui.add_space(7.0);
+        section_label(ui, "КУДА СОХРАНИТЬ");
+        ui.add_space(8.0);
         let editable = state.mode == SaveMode::NewFile;
         ui.add_enabled_ui(editable, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if dialog_button(ui, "Выбрать папку…", DialogButtonKind::Secondary).clicked() {
+                if dialog_button(ui, "Выбрать папку…", FlatButtonKind::Secondary) {
                     pick_folder = true;
                 }
                 let folder_text = state
@@ -914,7 +878,7 @@ pub fn show_save_dialog(
         Frame::new()
             .fill(p.input_bg)
             .stroke(Stroke::new(1.0, p.line))
-            .corner_radius(CornerRadius::same(8))
+            .corner_radius(CornerRadius::same(CONTROL_RADIUS as u8))
             .inner_margin(Margin::symmetric(9, 7))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -974,7 +938,7 @@ pub fn show_save_dialog(
             Frame::new()
                 .fill(p.danger_soft)
                 .stroke(Stroke::new(1.0, p.danger_border))
-                .corner_radius(CornerRadius::same(9))
+                .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
                 .inner_margin(Margin::symmetric(11, 9))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -989,10 +953,10 @@ pub fn show_save_dialog(
                     );
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if dialog_button(ui, "Перезаписать", DialogButtonKind::Danger).clicked() {
+                        if dialog_button(ui, "Перезаписать", FlatButtonKind::Danger) {
                             confirm_overwrite = true;
                         }
-                        if dialog_button(ui, "Отменить", DialogButtonKind::Ghost).clicked() {
+                        if dialog_button(ui, "Отменить", FlatButtonKind::Secondary) {
                             dismiss_overwrite = true;
                         }
                     });
@@ -1009,10 +973,10 @@ pub fn show_save_dialog(
                 SaveMode::NewFile => "Создать и сохранить",
                 SaveMode::Current => "Сохранить",
             };
-            if dialog_button(ui, primary_label, DialogButtonKind::Primary).clicked() {
+            if dialog_button(ui, primary_label, FlatButtonKind::Primary) {
                 primary_clicked = true;
             }
-            if dialog_button(ui, "Отмена", DialogButtonKind::Ghost).clicked() {
+            if dialog_button(ui, "Отмена", FlatButtonKind::Secondary) {
                 cancel_clicked = true;
             }
         });
@@ -1112,44 +1076,34 @@ fn folder_label(folder: &Path) -> String {
 
 fn save_badge(ui: &mut Ui) {
     let p = palette();
-    let (rect, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(12), p.accent_soft);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0, p.accent_border),
-        StrokeKind::Inside,
-    );
-    paint_ui_icon(
-        &painter.with_clip_rect(rect),
-        rect.center(),
-        20.0,
-        UiIcon::Save,
-        p.accent_bright,
-    );
+    let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    let radius = CornerRadius::same(PANEL_RADIUS as u8);
+    painter.rect_filled(rect, radius, p.panel_3);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+    paint_ui_icon(&painter, rect.center(), 20.0, UiIcon::Save, p.text_2);
 }
 
-fn eyebrow(ui: &mut Ui, text: &str) {
+fn section_label(ui: &mut Ui, text: &str) {
     let p = palette();
     ui.add(Label::new(
         RichText::new(text)
-            .font(FontId::new(9.5, FontRole::SansBold.family()))
-            .color(p.muted),
+            .font(FontId::new(11.5, FontRole::SansBold.family()))
+            .color(p.section_label),
     ));
 }
 
 fn info_box(ui: &mut Ui, text: &str, kind: BoxKind) {
     let p = palette();
     let (fill, stroke, color) = match kind {
-        BoxKind::Info => (p.accent_soft, p.accent_border, p.dirty_text),
-        BoxKind::Error => (p.danger_soft, p.danger_border, p.danger_hover),
+        BoxKind::Info => (p.panel_3, p.line, p.text_2),
+        BoxKind::Error => (p.danger_soft, p.danger_border, p.danger_text),
     };
     Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(11, 9))
+        .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
@@ -1173,13 +1127,14 @@ fn text_input(
     width: f32,
 ) -> bool {
     let p = palette();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, BUTTON_HEIGHT), Sense::hover());
     let fill = if enabled {
         p.input_bg
     } else {
         p.input_bg_readonly
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    ui.painter().rect_filled(rect, radius, fill);
     let text_color = if enabled { p.text } else { p.muted };
     let font = FontId::new(12.5, FontRole::Sans.family());
     let response = ui.put(
@@ -1205,59 +1160,94 @@ fn text_input(
     } else {
         p.line
     };
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    if enabled && response.has_focus() {
+        paint_focus_ring(&painter, rect, CONTROL_RADIUS);
+    }
+    ui.painter()
+        .rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
     enabled && response.changed()
 }
 
-fn choice_chip(ui: &mut Ui, label: &str, selected: bool, enabled: bool) -> bool {
+fn mode_switch(ui: &mut Ui, state: &mut SaveDialogState, has_current: bool) {
     let p = palette();
-    let font = FontId::new(12.0, FontRole::SansBold.family());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), p.text);
-    let width = galley.size().x + 34.0;
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), sense);
-    let hovered = enabled && response.hovered();
-    let (fill, stroke, text_color, dot_color) = if !enabled {
-        (Color32::TRANSPARENT, p.line_soft, p.faint, p.faint)
-    } else if selected {
-        (
-            p.accent_soft,
-            p.accent_border_strong,
-            p.text,
-            p.accent_bright,
-        )
-    } else if hovered {
-        (p.surface_hover, p.line_strong, p.text_2, p.muted)
-    } else {
-        (Color32::TRANSPARENT, p.line, p.text_2, p.muted)
-    };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(9), fill);
+    let font = FontId::new(12.0, FontRole::SansMedium.family());
+    let entries = [
+        (SaveMode::NewFile, SaveMode::NewFile.label(), true),
+        (SaveMode::Current, SaveMode::Current.label(), has_current),
+    ];
+    let widths: Vec<f32> = entries
+        .iter()
+        .map(|(_, label, _)| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), p.text);
+            galley.size().x + 28.0
+        })
+        .collect();
+    let total_w = widths.iter().sum::<f32>() + 4.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, BUTTON_HEIGHT), Sense::hover());
+    let container_radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    painter.rect_filled(rect, container_radius, p.segmented_bg);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0, stroke),
+        container_radius,
+        Stroke::new(1.0, p.line),
         StrokeKind::Inside,
     );
-    let dot_center = egui::pos2(rect.left() + 13.0, rect.center().y);
-    painter.circle_stroke(dot_center, 4.5, Stroke::new(1.2, dot_color));
-    if selected {
-        painter.circle_filled(dot_center, 2.2, dot_color);
+    let seg_radius = CornerRadius::same((CONTROL_RADIUS as u8).saturating_sub(2));
+    let mut x = rect.left() + 2.0;
+    for ((mode, label, enabled), width) in entries.into_iter().zip(widths) {
+        let seg = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(width, rect.height() - 4.0));
+        x += width;
+        let sense = if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(seg, ui.scope_id().with(("save_mode", label)), sense);
+        let selected = state.mode == mode;
+        let hovered = enabled && response.hovered();
+        let fill = if selected {
+            p.segmented_active
+        } else if hovered {
+            p.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let text_color = if !enabled {
+            p.faint
+        } else if selected {
+            p.segmented_active_text
+        } else if hovered {
+            p.text
+        } else {
+            p.segmented_text
+        };
+        painter.rect_filled(seg, seg_radius, fill);
+        if selected {
+            painter.rect_stroke(
+                seg,
+                seg_radius,
+                Stroke::new(1.0, p.accent_border),
+                StrokeKind::Inside,
+            );
+        }
+        if enabled && response.has_focus() {
+            paint_focus_ring(&painter, seg, CONTROL_RADIUS - 2.0);
+        }
+        let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), text_color);
+        painter.galley(seg.center() - galley.size() * 0.5, galley, text_color);
+        if enabled
+            && (response.clicked() || keyboard_activated(ui, &response))
+            && state.mode != mode
+        {
+            state.mode = mode;
+            state.error = None;
+            state.overwrite_pending = false;
+        }
     }
-    let text_pos = egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5);
-    painter.galley(text_pos, galley, text_color);
-    enabled && response.clicked()
 }
 
 fn small_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
@@ -1266,87 +1256,30 @@ fn small_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let text = super::widgets::truncate_text(ui.painter(), label, font.clone(), 140.0);
     let galley = ui.painter().layout_no_wrap(text, font, p.text_2);
     let width = (galley.size().x + 16.0).max(34.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
     let (fill, stroke, color) = if selected {
         (p.accent_soft, p.accent_border_strong, p.accent_bright)
     } else if response.hovered() {
         (p.surface_hover, p.line_strong, p.text)
     } else {
-        (p.panel_3, p.line, p.text_2)
+        (p.segmented_bg, p.line, p.segmented_text)
     };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(6), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    painter.rect_filled(rect, radius, fill);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    if response.has_focus() {
+        paint_focus_ring(&painter, rect, CONTROL_RADIUS);
+    }
     painter.galley(rect.center() - galley.size() * 0.5, galley, color);
-    response.clicked()
+    response.clicked() || keyboard_activated(ui, &response)
 }
 
-fn dialog_button(ui: &mut Ui, label: &str, kind: DialogButtonKind) -> egui::Response {
+fn dialog_button(ui: &mut Ui, label: &str, kind: FlatButtonKind) -> bool {
     let p = palette();
-    let font = FontId::new(12.0, FontRole::SansBold.family());
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), p.text);
-    let width = (galley.size().x + 26.0).max(88.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
-    let hovered = response.hovered();
-    let (fill, stroke, text) = match kind {
-        DialogButtonKind::Primary => (
-            if hovered {
-                p.button_primary_hover_top
-            } else {
-                p.button_primary_top
-            },
-            p.accent_border_strong,
-            p.accent_ink,
-        ),
-        DialogButtonKind::Secondary => (
-            if hovered { p.panel_3 } else { p.panel_2 },
-            if hovered {
-                p.accent_border
-            } else {
-                p.line_strong
-            },
-            p.text,
-        ),
-        DialogButtonKind::Ghost => (
-            if hovered {
-                p.surface_hover
-            } else {
-                Color32::TRANSPARENT
-            },
-            if hovered { p.line_strong } else { p.line },
-            p.text_2,
-        ),
-        DialogButtonKind::Danger => (
-            if hovered {
-                with_alpha(p.danger, 52)
-            } else {
-                p.danger_soft
-            },
-            p.danger_border,
-            if hovered {
-                p.danger_hover
-            } else {
-                p.danger_text
-            },
-        ),
-    };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(9), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
-    let galley = painter.layout_no_wrap(label.to_owned(), font, text);
-    let pos = rect.center() - galley.size() * 0.5;
-    painter.galley(pos, galley, text);
-    response
+    let font = FontId::new(12.5, FontRole::SansMedium.family());
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, p.text);
+    let width = (galley.size().x + 28.0).max(88.0);
+    let response = flat_button(ui, label, kind, width, true);
+    activated(ui, &response)
 }

@@ -13,38 +13,46 @@ use egui::{
 
 use crate::app::tab::AtlasTab;
 use crate::theme::FontRole;
-use crate::theme::palette::ATLAS_MASTER;
+use crate::theme::palette::{ATLAS_MASTER, CONTROL_RADIUS, PANEL_RADIUS};
 
 use super::input::{CanvasState, InputOutcome, cancel_pending_delete, confirm_pending_delete};
 use super::text::{self, TextStyle, TextWrap};
 
-fn modal_button(ui: &mut egui::Ui, width: f32, label: &str, primary: bool) -> bool {
+fn modal_button(ui: &mut egui::Ui, width: f32, label: &str, danger: bool) -> bool {
     let p = &ATLAS_MASTER;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 34.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::click());
     let hovered = response.hovered();
     let clicked = response.clicked_by(egui::PointerButton::Primary);
     let painter = ui.painter();
-    let (fill, stroke, text_color) = if primary {
+    let (fill, stroke, text_color) = if danger {
         (
             if hovered {
-                Color32::from_rgba_unmultiplied(239, 129, 116, 54)
+                p.danger_soft
             } else {
-                Color32::from_rgba_unmultiplied(239, 129, 116, 28)
+                Color32::TRANSPARENT
             },
             p.danger_border,
-            p.danger_text,
+            if hovered {
+                p.danger_hover
+            } else {
+                p.danger_text
+            },
         )
     } else {
         (
-            if hovered { p.panel_3 } else { p.panel_2 },
+            if hovered {
+                p.panel_3
+            } else {
+                Color32::TRANSPARENT
+            },
             p.line_strong,
             p.text,
         )
     };
-    painter.rect_filled(rect, 9.0, fill);
+    painter.rect_filled(rect, CONTROL_RADIUS, fill);
     painter.rect_stroke(
         rect,
-        9.0,
+        CONTROL_RADIUS,
         Stroke::new(1.0, stroke),
         egui::StrokeKind::Inside,
     );
@@ -52,7 +60,7 @@ fn modal_button(ui: &mut egui::Ui, width: f32, label: &str, primary: bool) -> bo
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontRole::SansBold.font_id(12.5),
+        FontRole::SansBold.font_id(12.0),
         text_color,
     );
     clicked
@@ -105,7 +113,7 @@ pub fn show_delete_confirmation(
     let bounds = ctx.content_rect();
     let width = 392.0;
     let content_width = width - 40.0;
-    let title_style = TextStyle::new(FontRole::SerifBold, 18.0, 1.25, 0.0, false);
+    let title_style = TextStyle::new(FontRole::SansBold, 16.0, 1.25, 0.0, false);
     let title_galley = text::layout_text(
         ctx,
         &pending.title,
@@ -125,11 +133,20 @@ pub fn show_delete_confirmation(
         TextWrap::width(content_width),
     );
     let message_height = message_galley.size().y;
-    let height = 20.0 + title_height + 10.0 + message_height + 20.0 + 34.0 + 20.0;
+    let height = 20.0 + title_height + 10.0 + message_height + 20.0 + 32.0 + 20.0;
     let top_left = egui::pos2(
         (bounds.center().x - width * 0.5).max(bounds.left() + 8.0),
         (bounds.center().y - height * 0.5).max(bounds.top() + 8.0),
     );
+    let _ = egui::Area::new(Id::unique("gridmap_delete_confirmation_scrim"))
+        .order(Order::Foreground)
+        .fixed_pos(bounds.min)
+        .movable(false)
+        .interactable(false)
+        .constrain(false)
+        .show(ctx, |ui| {
+            ui.painter().rect_filled(bounds, 0.0, p.scrim);
+        });
     let mut confirm = false;
     let mut cancel = false;
     let area = egui::Area::new(Id::unique("gridmap_delete_confirmation"))
@@ -142,14 +159,14 @@ pub fn show_delete_confirmation(
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         let frame = Frame::new()
             .fill(p.panel_2)
-            .stroke(Stroke::new(1.0, p.line_strong))
-            .corner_radius(CornerRadius::same(16))
+            .stroke(Stroke::new(1.0, p.line))
+            .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
             .inner_margin(Margin::same(20))
             .shadow(Shadow {
-                offset: [0, 20],
-                blur: 40,
+                offset: [0, 6],
+                blur: 16,
                 spread: 0,
-                color: Color32::from_black_alpha(170),
+                color: p.floating_shadow,
             });
         frame.show(ui, |ui| {
             ui.set_min_width(content_width);

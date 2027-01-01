@@ -321,25 +321,23 @@ fn text_roles_expose_expected_fonts_and_sizes() {
     let description = TextRole::LocationDescription.style();
     assert_eq!(description.role, FontRole::Sans);
     assert_eq!(description.base_size, 11.5);
-    let kicker = TextRole::NoteKicker.style();
-    assert_eq!(kicker.role, FontRole::SansBold);
-    assert_eq!(kicker.base_size, 9.0);
-    assert!(kicker.uppercase);
     let note_title = TextRole::NoteTitle.style();
-    assert_eq!(note_title.role, FontRole::SerifBold);
-    assert_eq!(note_title.base_size, 16.5);
+    assert_eq!(note_title.role, FontRole::SansBold);
+    assert_eq!(note_title.base_size, 12.5);
     let body = TextRole::NoteBody.style();
     assert_eq!(body.role, FontRole::Sans);
     assert_eq!(body.base_size, 12.0);
-    assert_eq!(TextRole::NoteFooter.style().role, FontRole::SansBold);
+    assert_eq!(TextRole::NoteFooter.style().role, FontRole::Mono);
+    assert_eq!(TextRole::NoteFooter.style().base_size, 10.5);
     let path_name = TextRole::PathName.style();
-    assert_eq!(path_name.role, FontRole::SansBold);
+    assert_eq!(path_name.role, FontRole::SansMedium);
     assert_eq!(path_name.base_size, 12.0);
+    assert_eq!(TextRole::PathDuration.style().role, FontRole::SansMedium);
     assert_eq!(TextRole::PathDuration.style().base_size, 12.0);
     let group = TextRole::GroupLabel.style();
-    assert_eq!(group.role, FontRole::SansBold);
-    assert_eq!(group.base_size, 10.0);
-    assert!(group.uppercase);
+    assert_eq!(group.role, FontRole::SansMedium);
+    assert_eq!(group.base_size, 10.5);
+    assert!(!group.uppercase);
     let badge = TextRole::Badge.style();
     assert_eq!(badge.role, FontRole::MonoBold);
     assert_eq!(badge.base_size, 10.0);
@@ -403,7 +401,7 @@ fn layout_measure_and_paint_text_work_headless() {
         assert!((rect.width() - single.x).abs() <= 1e-3);
         assert!((rect.height() - single.y).abs() <= 1e-3);
 
-        let upper = layout_text(
+        let label = layout_text(
             ui.ctx(),
             "Атлас",
             TextRole::GroupLabel.style(),
@@ -411,7 +409,8 @@ fn layout_measure_and_paint_text_work_headless() {
             Color32::WHITE,
             TextWrap::none(),
         );
-        assert_eq!(upper.text(), "АТЛАС");
+        assert!(!TextRole::GroupLabel.style().uppercase);
+        assert_eq!(label.text(), "Атлас");
 
         let body = TextRole::NoteBody.style();
         let long = "Очень длинная подпись пути для проверки переноса слов";
@@ -1436,7 +1435,6 @@ fn context_menu_location_lists_commands_layer_and_group_actions() {
         &Selection::None,
     );
     assert_eq!(model.target, ContextTarget::Location(loc_a.clone()));
-    assert_eq!(model.kicker, "Локация");
     assert_eq!(model.name, "Старый перевал");
     assert_eq!(
         menu_labels(&model),
@@ -1578,7 +1576,6 @@ fn context_menu_anchor_lists_properties_path_and_delete() {
         &Selection::None,
     );
     assert_eq!(model.target, ContextTarget::Anchor(pin_a.clone()));
-    assert_eq!(model.kicker, "Точка привязки");
     assert_eq!(model.name, "Северные ворота");
     assert_eq!(
         menu_labels(&model),
@@ -1621,7 +1618,6 @@ fn context_menu_path_choices_reflect_shape_routing_and_waypoints() {
         &ContextTarget::Path(curved.clone()),
         &Selection::None,
     );
-    assert_eq!(model.kicker, "Путь");
     assert_eq!(model.name, "Соляной тракт · 2 дня");
     assert_eq!(
         menu_sections(&model),
@@ -1886,7 +1882,6 @@ fn context_menu_note_tone_attachment_and_group_items() {
         &ContextTarget::Note(note_1.clone()),
         &Selection::Note(note_1.clone()),
     );
-    assert_eq!(model.kicker, "Заметка Мастера");
     assert_eq!(model.name, "Слух из таверны");
     assert_eq!(
         menu_sections(&model),
@@ -2075,7 +2070,6 @@ fn context_menu_group_multi_and_canvas_composition() {
         &ContextTarget::Group(grp_1.clone()),
         &Selection::Group(grp_1.clone()),
     );
-    assert_eq!(model.kicker, "Группа");
     assert_eq!(model.name, "Северный путь");
     assert_eq!(menu_sections(&model), vec!["Слой"]);
     assert_eq!(
@@ -2115,7 +2109,6 @@ fn context_menu_group_multi_and_canvas_composition() {
         &ContextTarget::Multi(grouped_blocks.clone()),
         &Selection::Multi(grouped_set.clone()),
     );
-    assert_eq!(model.kicker, "Выделение");
     assert_eq!(model.name, "2 блока");
     assert_eq!(model.target, ContextTarget::Multi(grouped_blocks));
     assert_eq!(menu_sections(&model), vec!["Слой"]);
@@ -2218,7 +2211,6 @@ fn context_menu_group_multi_and_canvas_composition() {
     let canvas_target = ContextTarget::Canvas { world: world_point };
     let model = context_menu_for(&project, &canvas_target, &Selection::None);
     assert_eq!(model.target, canvas_target);
-    assert_eq!(model.kicker, "Полотно");
     assert_eq!(model.name, "Земли Семи Ветров");
     assert_eq!(
         menu_labels(&model),
@@ -2362,7 +2354,6 @@ fn context_menu_missing_targets_fall_back_to_the_canvas_menu() {
     ] {
         let model = context_menu_for(&project, &target, &Selection::None);
         assert_eq!(model.target, fallback, "target {target:?}");
-        assert_eq!(model.kicker, "Полотно", "target {target:?}");
         assert_eq!(
             menu_labels(&model),
             vec![
@@ -2642,7 +2633,6 @@ fn context_menu_keyboard_skips_disabled_items_and_handles_empty_menus() {
     // A menu with no actionable items highlights nothing and ignores Enter/Space.
     let empty_model = ContextMenuModel {
         target: ContextTarget::Canvas { world: [0.0, 0.0] },
-        kicker: "Полотно".to_owned(),
         name: "Тест".to_owned(),
         items: vec![
             ContextMenuItem::section("Слой"),
@@ -2734,7 +2724,6 @@ fn context_menu_item_builders_and_actionability() {
 
     let model = ContextMenuModel {
         target: ContextTarget::Canvas { world: [0.0, 0.0] },
-        kicker: "Полотно".to_owned(),
         name: "Тест".to_owned(),
         items: vec![
             action,
@@ -2777,7 +2766,7 @@ fn context_menu_geometry_helpers_measure_and_clamp() {
             + CONTEXT_SECTION_HEIGHT
             + CONTEXT_SEPARATOR_HEIGHT
     );
-    assert_eq!(context_menu_height(&items), 150.0);
+    assert_eq!(context_menu_height(&items), 128.0);
 
     let project = demo_project();
     let canvas_model = context_menu_for(
@@ -2785,13 +2774,13 @@ fn context_menu_geometry_helpers_measure_and_clamp() {
         &ContextTarget::Canvas { world: [0.0, 0.0] },
         &Selection::None,
     );
-    assert_eq!(context_menu_height(&canvas_model.items), 182.0);
+    assert_eq!(context_menu_height(&canvas_model.items), 154.0);
     let flex_model = context_menu_for(
         &project,
         &ContextTarget::Path(PathId::from("way-flex")),
         &Selection::None,
     );
-    assert_eq!(context_menu_height(&flex_model.items), 665.0);
+    assert_eq!(context_menu_height(&flex_model.items), 601.0);
 
     let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 900.0));
     let size = vec2(CONTEXT_MENU_WIDTH, 300.0);
@@ -2855,7 +2844,12 @@ use crate::canvas::input::{
     ghost_at, handle_canvas_input, project_bounds, read_canvas_input, reset_zoom_100, zoom_by,
     zoom_camera_at,
 };
-use crate::canvas::tool_rail::{TOOL_BUTTONS, hint_text, show_tool_rail, tool_rail_layout};
+use crate::canvas::tool_rail::{
+    ADD_IMAGE_LABEL, DOCK_BUTTON, DOCK_GAP, DOCK_ICON_SIZE, DOCK_PADDING, DOCK_SEPARATOR_HEIGHT,
+    DOCK_SEPARATOR_WIDTH, DOCK_WIDTH, FIT_BUTTON_PADDING, STATUS_BAR_HEIGHT, STATUS_BUTTON_HEIGHT,
+    STATUS_GAP, STATUS_HINT_GAP, STATUS_ICON_SIZE, STATUS_PADDING, STATUS_PROGRESS_GAP,
+    TOOL_BUTTONS, ZOOM_BUTTON, ZOOM_LABEL_WIDTH, hint_text, show_status_bar, show_tool_dock,
+};
 use crate::geometry::{
     DEFAULT_BEND, MAX_ZOOM, MIN_ZOOM, layout_path_labels, path_geometry,
     resolved_waypoint_positions, wheel_zoom_factor,
@@ -3269,9 +3263,9 @@ fn input_drag_moves_locations_notes_resize_and_waypoints_through_actions() {
     // Alt+drag of an attached note moves it alone and updates (u, v).
     let mut tab = input_tab();
     let mut state = CanvasState::new();
-    press_world(&mut tab, &mut state, [150.0, 140.0], SelectModifiers::ALT);
+    press_world(&mut tab, &mut state, [100.0, 110.0], SelectModifiers::ALT);
     assert_eq!(tab.selection, Selection::Note(note_1.clone()));
-    drag_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::ALT);
+    drag_world(&mut tab, &mut state, [130.0, 130.0], SelectModifiers::ALT);
     let note = tab
         .project
         .notes
@@ -3284,16 +3278,16 @@ fn input_drag_moves_locations_notes_resize_and_waypoints_through_actions() {
     assert_eq!(attachment.location_id, loc_a);
     assert_close(attachment.u, 0.2, 1e-3);
     assert_close(attachment.v, 0.2, 1e-3);
-    release_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::ALT);
+    release_world(&mut tab, &mut state, [130.0, 130.0], SelectModifiers::ALT);
     assert_eq!(tab.history.undo_len(), 1);
 
     // Plain drag of a group member moves the whole group; the attached note follows
     // its location once and keeps its relative (u, v).
     let mut tab = input_tab();
     let mut state = CanvasState::new();
-    press_world(&mut tab, &mut state, [150.0, 140.0], SelectModifiers::NONE);
+    press_world(&mut tab, &mut state, [100.0, 110.0], SelectModifiers::NONE);
     assert_eq!(tab.selection, Selection::Group(GroupId::from("grp-1")));
-    drag_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::NONE);
+    drag_world(&mut tab, &mut state, [130.0, 130.0], SelectModifiers::NONE);
     let location = tab
         .project
         .locations
@@ -3320,7 +3314,7 @@ fn input_drag_moves_locations_notes_resize_and_waypoints_through_actions() {
         .find(|note| note.id == note_2)
         .expect("note-2");
     assert_eq!((other.x, other.y), (420.0, 330.0));
-    release_world(&mut tab, &mut state, [180.0, 160.0], SelectModifiers::NONE);
+    release_world(&mut tab, &mut state, [130.0, 130.0], SelectModifiers::NONE);
     assert_eq!(tab.history.undo_len(), 1);
     assert!(tab.undo());
     let location = tab
@@ -4750,7 +4744,6 @@ fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
     assert_eq!(tab.selection, Selection::Location(loc_b.clone()));
     let menu = state.context_menu.clone().expect("location menu");
     assert_eq!(menu.target, ContextTarget::Location(loc_b.clone()));
-    assert_eq!(menu.kicker, "Локация");
     assert_eq!(menu.screen_pos, pointer);
     assert_eq!(menu.highlighted, Some(0));
     assert!(menu.fresh);
@@ -4765,7 +4758,6 @@ fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
     assert_eq!(tab.selection, Selection::Note(note_2.clone()));
     let menu = state.context_menu.clone().expect("note menu");
     assert_eq!(menu.target, ContextTarget::Note(note_2.clone()));
-    assert_eq!(menu.kicker, "Заметка Мастера");
 
     // Anchor target.
     let mut tab = input_tab();
@@ -4776,7 +4768,6 @@ fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
     assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
     let menu = state.context_menu.clone().expect("anchor menu");
     assert_eq!(menu.target, ContextTarget::Anchor(pin_a.clone()));
-    assert_eq!(menu.kicker, "Точка привязки");
 
     // Path target (line midpoint).
     let mut tab = input_tab();
@@ -4788,7 +4779,6 @@ fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
     assert_eq!(tab.selection, Selection::Path(way_around.clone()));
     let menu = state.context_menu.clone().expect("path menu");
     assert_eq!(menu.target, ContextTarget::Path(way_around.clone()));
-    assert_eq!(menu.kicker, "Путь");
 
     // Waypoint marker of the selected Flex path targets the path.
     let mut tab = input_tab();
@@ -4825,7 +4815,6 @@ fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
     assert_eq!(tab.selection, Selection::Group(grp_1.clone()));
     let menu = state.context_menu.clone().expect("group menu");
     assert_eq!(menu.target, ContextTarget::Group(grp_1.clone()));
-    assert_eq!(menu.kicker, "Группа");
     assert_eq!(menu.name, "Северный путь");
 
     let mut tab = input_tab();
@@ -4853,7 +4842,6 @@ fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
     handle_canvas_input(&mut tab, &mut state, input_viewport(), &input);
     assert_eq!(tab.selection, selection);
     let menu = state.context_menu.clone().expect("multi menu");
-    assert_eq!(menu.kicker, "Выделение");
     assert_eq!(menu.name, "2 блока");
     assert!(matches!(menu.target, ContextTarget::Multi(_)));
 
@@ -4872,7 +4860,6 @@ fn input_secondary_click_targets_objects_and_preserves_canvas_selection() {
             world: [1300.0, 700.0]
         }
     );
-    assert_eq!(menu.kicker, "Полотно");
     assert!(menu.items.iter().any(|item| item.label == "Наверх"));
     assert!(
         menu.items
@@ -4986,7 +4973,6 @@ fn input_context_menu_keyboard_navigation_and_command_execution() {
     let mut state = CanvasState::new();
     open(&mut tab, &mut state, [1300.0, 700.0]);
     let menu = state.context_menu.clone().expect("canvas menu");
-    assert_eq!(menu.kicker, "Полотно");
     assert_eq!(
         menu.highlighted_command(),
         Some(&ContextCommand::CreateNoteAt {
@@ -5097,38 +5083,26 @@ fn input_read_canvas_input_normalises_events_and_captures_keyboard_in_inline_edi
 // Task 10: панель инструментов (модель, раскладка, подсказки, headless-клики)
 // ----------------------------------------------------------------------
 
-fn click_ui_at(
-    ctx: &Context,
-    pointer: Pos2,
-    mut run: impl FnMut(&Context) -> InputOutcome,
-) -> InputOutcome {
-    let press = RawInput {
-        events: vec![
-            Event::PointerMoved(pointer),
-            Event::PointerButton {
-                pos: pointer,
-                button: PointerButton::Primary,
-                pressed: true,
-                modifiers: Modifiers::NONE,
-            },
-        ],
-        ..input()
-    };
-    let _ = run_ui_cleared(ctx, press, |ui| run(ui.ctx()));
-    let release = RawInput {
-        events: vec![Event::PointerButton {
-            pos: pointer,
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: Modifiers::NONE,
-        }],
-        ..input()
-    };
-    run_ui_cleared(ctx, release, |ui| run(ui.ctx()))
-}
-
 #[test]
-fn tool_rail_buttons_and_hints_match_the_plan() {
+fn tool_dock_buttons_and_hints_match_the_plan() {
+    assert_eq!(DOCK_WIDTH, 48.0);
+    assert_eq!(STATUS_BAR_HEIGHT, 28.0);
+    assert_eq!(DOCK_BUTTON, 36.0);
+    assert_eq!(DOCK_PADDING, 6.0);
+    assert_eq!(DOCK_GAP, 4.0);
+    assert_eq!(DOCK_ICON_SIZE, 18.0);
+    assert_eq!(DOCK_SEPARATOR_HEIGHT, 9.0);
+    assert_eq!(DOCK_SEPARATOR_WIDTH, 24.0);
+    assert_eq!(STATUS_BUTTON_HEIGHT, 24.0);
+    assert_eq!(ZOOM_BUTTON, 24.0);
+    assert_eq!(ZOOM_LABEL_WIDTH, 52.0);
+    assert_eq!(STATUS_ICON_SIZE, 16.0);
+    assert_eq!(FIT_BUTTON_PADDING, 8.0);
+    assert_eq!(STATUS_PADDING, 8.0);
+    assert_eq!(STATUS_GAP, 2.0);
+    assert_eq!(STATUS_PROGRESS_GAP, 12.0);
+    assert_eq!(STATUS_HINT_GAP, 12.0);
+    assert_eq!(ADD_IMAGE_LABEL, "Добавить изображение");
     assert_eq!(TOOL_BUTTONS.len(), 5);
     let tools: Vec<Tool> = TOOL_BUTTONS.iter().map(|button| button.tool).collect();
     assert_eq!(
@@ -5189,80 +5163,59 @@ fn tool_rail_buttons_and_hints_match_the_plan() {
     );
 }
 
-#[test]
-fn tool_rail_layout_fits_wide_narrow_and_offset_viewports() {
-    let wide = tool_rail_layout(input_viewport());
-    assert_eq!(
-        wide.rail_rect,
-        Rect::from_min_size(pos2(16.0, 20.0), vec2(56.0, 297.0))
-    );
-    assert_eq!(
-        wide.zoom_rect,
-        Rect::from_min_size(pos2(88.0, 844.0), vec2(213.0, 38.0))
-    );
-    assert_eq!(
-        wide.hint_rect,
-        Some(Rect::from_min_size(pos2(440.0, 844.0), vec2(560.0, 38.0)))
-    );
-    let narrow = tool_rail_layout(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0)));
-    assert_eq!(
-        narrow.rail_rect,
-        Rect::from_min_size(pos2(12.0, 14.0), vec2(56.0, 297.0))
-    );
-    assert_eq!(
-        narrow.zoom_rect,
-        Rect::from_min_size(pos2(80.0, 450.0), vec2(213.0, 38.0))
-    );
-    assert!(narrow.hint_rect.is_none());
-
-    let offset = tool_rail_layout(Rect::from_min_size(pos2(100.0, 50.0), vec2(1200.0, 700.0)));
-    assert_eq!(
-        offset.rail_rect,
-        Rect::from_min_size(pos2(116.0, 70.0), vec2(56.0, 297.0))
-    );
-    assert_eq!(
-        offset.zoom_rect,
-        Rect::from_min_size(pos2(188.0, 694.0), vec2(213.0, 38.0))
-    );
-    assert_eq!(
-        offset.hint_rect,
-        Some(Rect::from_min_size(pos2(420.0, 694.0), vec2(560.0, 38.0)))
-    );
-
-    // The hint pill appears only from the minimum viewport width.
-    let threshold = tool_rail_layout(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
-    let hint = threshold.hint_rect.expect("hint at threshold width");
-    assert_eq!(hint.width(), 560.0);
-    assert_eq!(hint.height(), 38.0);
-    assert_eq!(hint.center(), pos2(500.0, 763.0));
-    let below = tool_rail_layout(Rect::from_min_size(Pos2::ZERO, vec2(999.0, 800.0)));
-    assert!(below.hint_rect.is_none());
+fn click_ui_with(
+    ctx: &Context,
+    pointer: Pos2,
+    mut run: impl FnMut(&mut egui::Ui) -> InputOutcome,
+) -> InputOutcome {
+    let press = RawInput {
+        events: vec![
+            Event::PointerMoved(pointer),
+            Event::PointerButton {
+                pos: pointer,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..input()
+    };
+    let _ = run_ui_cleared(ctx, press, |ui| run(ui));
+    let release = RawInput {
+        events: vec![Event::PointerButton {
+            pos: pointer,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..input()
+    };
+    run_ui_cleared(ctx, release, |ui| run(ui))
 }
 
 #[test]
-fn show_tool_rail_headless_renders_and_handles_clicks() {
+fn show_tool_dock_headless_renders_and_handles_clicks() {
     let ctx = headless_ctx();
     let mut tab = input_tab();
     let mut state = CanvasState::new();
-    let viewport = input_viewport();
+    let rect = Rect::from_min_size(pos2(0.0, 80.0), vec2(DOCK_WIDTH, 792.0));
+    let run = |ui: &mut egui::Ui, tab: &mut AtlasTab, state: &mut CanvasState| -> InputOutcome {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            show_tool_dock(ui, tab, state)
+        })
+        .inner
+    };
 
-    // Plain frame renders rail, zoom controls and hint without a panic.
-    let outcome = run_ui_cleared(&ctx, input(), |ui| {
-        show_tool_rail(ui.ctx(), &mut tab, &mut state, viewport)
-    });
+    // A plain frame renders dock buttons, the separator and "Добавить изображение".
+    let outcome = run_ui_cleared(&ctx, input(), |ui| run(ui, &mut tab, &mut state));
     assert_eq!(outcome, InputOutcome::default());
     assert_eq!(tab.tool, Tool::Select);
 
-    // egui 0.38 needs a sizing pass for a new Area before it becomes interactive.
-    let outcome = run_ui_cleared(&ctx, input(), |ui| {
-        show_tool_rail(ui.ctx(), &mut tab, &mut state, viewport)
-    });
-    assert_eq!(outcome, InputOutcome::default());
-
-    // Tool buttons: content origin = rail min + 1 px stroke + 7 px padding.
-    let rail = tool_rail_layout(viewport).rail_rect;
-    let button_x = rail.left() + 1.0 + 7.0 + 21.0;
-    let button_y = |index: usize| rail.top() + 1.0 + 7.0 + 21.0 + index as f32 * 46.0;
+    // Buttons are 36x36 at 6 px padding with a 4 px vertical gap.
+    let center_x = rect.left() + DOCK_PADDING + DOCK_BUTTON * 0.5;
+    let button_y = |index: usize| {
+        rect.top() + DOCK_PADDING + DOCK_BUTTON * 0.5 + index as f32 * (DOCK_BUTTON + DOCK_GAP)
+    };
     for (index, tool) in [
         (1usize, Tool::Hand),
         (2, Tool::Point),
@@ -5270,95 +5223,156 @@ fn show_tool_rail_headless_renders_and_handles_clicks() {
         (4, Tool::Note),
         (0, Tool::Select),
     ] {
-        let outcome = click_ui_at(&ctx, pos2(button_x, button_y(index)), |ctx| {
-            show_tool_rail(ctx, &mut tab, &mut state, viewport)
+        let outcome = click_ui_with(&ctx, pos2(center_x, button_y(index)), |ui| {
+            run(ui, &mut tab, &mut state)
         });
         assert!(outcome.repaint, "button {index}");
         assert_eq!(tab.tool, tool, "button {index}");
     }
-    let outcome = click_ui_at(&ctx, pos2(button_x, button_y(0)), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let outcome = click_ui_with(&ctx, pos2(center_x, button_y(0)), |ui| {
+        run(ui, &mut tab, &mut state)
     });
     assert!(!outcome.repaint, "clicking the active tool is a no-op");
     assert_eq!(tab.tool, Tool::Select);
 
-    // "Добавить изображение" only reports the intent.
-    let add_image_y = rail.top() + 1.0 + 7.0 + 5.0 * 42.0 + 6.0 * 4.0 + 7.0 + 21.0;
-    let outcome = click_ui_at(&ctx, pos2(button_x, add_image_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    // "Добавить изображение" sits below the separator and only reports the intent.
+    let add_image_y = rect.top()
+        + DOCK_PADDING
+        + 5.0 * (DOCK_BUTTON + DOCK_GAP)
+        + DOCK_SEPARATOR_HEIGHT
+        + DOCK_GAP
+        + DOCK_BUTTON * 0.5;
+    let outcome = click_ui_with(&ctx, pos2(center_x, add_image_y), |ui| {
+        run(ui, &mut tab, &mut state)
     });
     assert!(outcome.add_image_requested);
     assert!(outcome.repaint);
     assert_eq!(tab.tool, Tool::Select);
     assert_eq!(tab.history.undo_len(), 0);
+}
 
-    // Zoom controls: minus, percent reset, plus and fit.
-    let zoom = tool_rail_layout(viewport).zoom_rect;
-    let zoom_y = zoom.top() + 1.0 + 19.0;
-    let minus_x = zoom.left() + 1.0 + 5.0 + 14.5;
-    let label_x = minus_x + 14.5 + 2.0 + 24.0;
-    let plus_x = label_x + 24.0 + 2.0 + 14.5;
-    let fit_x = plus_x + 14.5 + 2.0 + 9.0 + 2.0 + 40.0;
+#[test]
+fn show_status_bar_headless_handles_zoom_and_progress() {
+    let ctx = headless_ctx();
+    let mut tab = input_tab();
+    let state = CanvasState::new();
+    let viewport = input_viewport();
+    let bar = Rect::from_min_size(pos2(0.0, 872.0), vec2(1440.0, STATUS_BAR_HEIGHT));
 
-    let outcome = click_ui_at(&ctx, pos2(plus_x, zoom_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let (fit_text_w, progress_text_w) = run_ui_cleared(&ctx, input(), |ui| {
+        let fit = ui
+            .painter()
+            .layout_no_wrap(
+                "Вписать".to_owned(),
+                FontRole::SansMedium.font_id(11.5),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        let progress = ui
+            .painter()
+            .layout_no_wrap(
+                "AVIF 2 из 5".to_owned(),
+                FontRole::Mono.font_id(11.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        (fit, progress)
+    });
+    let fit_w = (fit_text_w + FIT_BUTTON_PADDING * 2.0).max(ZOOM_BUTTON);
+    let zoom_w =
+        ZOOM_BUTTON + STATUS_GAP + ZOOM_LABEL_WIDTH + STATUS_GAP + ZOOM_BUTTON + STATUS_GAP + fit_w;
+    let progress_w = progress_text_w + STATUS_PROGRESS_GAP;
+    let controls_left = bar.right() - STATUS_PADDING - (progress_w + zoom_w) + progress_w;
+    let control_y =
+        bar.top() + (STATUS_BAR_HEIGHT - STATUS_BUTTON_HEIGHT) * 0.5 + STATUS_BUTTON_HEIGHT * 0.5;
+    let minus_x = controls_left + ZOOM_BUTTON * 0.5;
+    let label_x = controls_left + ZOOM_BUTTON + STATUS_GAP + ZOOM_LABEL_WIDTH * 0.5;
+    let plus_x = controls_left
+        + ZOOM_BUTTON
+        + STATUS_GAP
+        + ZOOM_LABEL_WIDTH
+        + STATUS_GAP
+        + ZOOM_BUTTON * 0.5;
+
+    let run = |ui: &mut egui::Ui,
+               rect: Rect,
+               tab: &mut AtlasTab,
+               state: &CanvasState,
+               encoding: Option<(usize, usize)>|
+     -> InputOutcome {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            show_status_bar(ui, tab, state, viewport, encoding)
+        })
+        .inner
+    };
+
+    // A plain frame renders the hint, progress and zoom controls without a panic.
+    let outcome = run_ui_cleared(&ctx, input(), |ui| {
+        run(ui, bar, &mut tab, &state, Some((2, 5)))
+    });
+    assert_eq!(outcome, InputOutcome::default());
+
+    // Zoom controls stay aligned and clickable while AVIF progress is shown.
+    let outcome = click_ui_with(&ctx, pos2(plus_x, control_y), |ui| {
+        run(ui, bar, &mut tab, &state, Some((2, 5)))
     });
     assert!(outcome.repaint);
     assert_close(tab.camera.zoom, 1.15, 1e-4);
-    let outcome = click_ui_at(&ctx, pos2(label_x, zoom_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let outcome = click_ui_with(&ctx, pos2(label_x, control_y), |ui| {
+        run(ui, bar, &mut tab, &state, Some((2, 5)))
     });
     assert!(outcome.repaint);
     assert_close(tab.camera.zoom, 1.0, 1e-4);
-    let outcome = click_ui_at(&ctx, pos2(minus_x, zoom_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let outcome = click_ui_with(&ctx, pos2(minus_x, control_y), |ui| {
+        run(ui, bar, &mut tab, &state, Some((2, 5)))
     });
     assert!(outcome.repaint);
     assert_close(tab.camera.zoom, 1.0 / 1.15, 1e-4);
-    let outcome = click_ui_at(&ctx, pos2(label_x, zoom_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let outcome = click_ui_with(&ctx, pos2(label_x, control_y), |ui| {
+        run(ui, bar, &mut tab, &state, Some((2, 5)))
     });
     assert!(outcome.repaint);
     assert_close(tab.camera.zoom, 1.0, 1e-4);
-    let outcome = click_ui_at(&ctx, pos2(label_x, zoom_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let outcome = click_ui_with(&ctx, pos2(label_x, control_y), |ui| {
+        run(ui, bar, &mut tab, &state, Some((2, 5)))
     });
     assert!(!outcome.repaint, "already at 100%");
 
+    // Without progress the controls shift right; "Вписать" fits the viewport.
+    let plain_bar = Rect::from_min_size(pos2(0.0, 872.0), vec2(1440.0, STATUS_BAR_HEIGHT));
+    let plain_left = plain_bar.right() - STATUS_PADDING - zoom_w;
+    let plain_fit_x = plain_left + zoom_w - fit_w * 0.5;
     let mut expected = Camera::default();
     expected.fit_view(
         project_bounds(&tab.project).expect("demo bounds"),
         [1440.0, 900.0],
     );
-    let outcome = click_ui_at(&ctx, pos2(fit_x, zoom_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let outcome = click_ui_with(&ctx, pos2(plain_fit_x, control_y), |ui| {
+        run(ui, plain_bar, &mut tab, &state, None)
     });
     assert!(outcome.repaint);
     assert_eq!(tab.camera, expected);
-    let outcome = click_ui_at(&ctx, pos2(fit_x, zoom_y), |ctx| {
-        show_tool_rail(ctx, &mut tab, &mut state, viewport)
+    let outcome = click_ui_with(&ctx, pos2(plain_fit_x, control_y), |ui| {
+        run(ui, plain_bar, &mut tab, &state, None)
     });
     assert!(!outcome.repaint, "already fitted");
 
-    // Narrow viewport with an active draft renders the draft hint without panicking.
+    // A narrow bar with progress and an active draft hint clips text without panicking.
     tab.tool = Tool::Road;
-    state.draft = Some(DraftPath::to_cursor(
+    let mut draft_state = CanvasState::new();
+    draft_state.draft = Some(DraftPath::to_cursor(
         AnchorId::from("pin-a"),
         [500.0, 300.0],
     ));
-    state.ghost = Some(AnchorGhost {
-        location_id: LocationId::from("loc-a"),
-        u: 0.5,
-        v: 0.5,
-        world: [150.0, 100.0],
-    });
-    let narrow = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
+    let narrow = Rect::from_min_size(pos2(0.0, 472.0), vec2(260.0, STATUS_BAR_HEIGHT));
     let outcome = run_ui_cleared(&ctx, input(), |ui| {
-        show_tool_rail(ui.ctx(), &mut tab, &mut state, narrow)
+        run(ui, narrow, &mut tab, &draft_state, Some((1, 3)))
     });
     assert_eq!(outcome, InputOutcome::default());
     assert_eq!(tab.tool, Tool::Road);
-    assert!(state.draft.is_some());
+    assert!(draft_state.draft.is_some());
 }
 
 // ----------------------------------------------------------------------
@@ -5768,7 +5782,7 @@ fn inline_target_at_world_maps_plaques_notes_and_path_labels() {
 
     // Note-2 title (y = 371..393.6) and body (y = 395.6..477).
     assert_eq!(
-        inline_target_at_world(&project, [500.0, 382.0], &labels),
+        inline_target_at_world(&project, [500.0, 350.0], &labels),
         Some(InlineTarget::NoteTitle(note_2.clone()))
     );
     assert_eq!(
@@ -5859,11 +5873,11 @@ fn inline_text_rect_tracks_target_geometry_and_zoom() {
             .expect("location title origin");
         let rect = inline_text_rect(&ctx, &project, camera, viewport, &title_target)
             .expect("location title rect");
-        assert_close(origin.x, 41.0 * zoom, 1e-3);
+        assert_close(origin.x, 14.0 * zoom, 1e-3);
         assert_close(origin.y, 211.0 * zoom, 1e-3);
         assert_close(rect.min.x + inset, origin.x, 1e-3);
         assert_close(rect.min.y + inset, origin.y, 1e-3);
-        assert_close(rect.width(), (300.0 - 57.0) * zoom + 2.0 * inset, 1e-3);
+        assert_close(rect.width(), (300.0 - 24.0) * zoom + 2.0 * inset, 1e-3);
         let title_height = TextRole::LocationTitle.style().line_height_px(zoom);
         assert_close(rect.height(), title_height + 2.0 * inset, 1e-3);
 
@@ -7182,7 +7196,6 @@ fn regression_t10_qa12_menu_reopen_hits_measured_shifted_path_label() {
     assert_eq!(tab.selection, Selection::Path(way.clone()));
     let menu = state.context_menu.clone().expect("path menu after reopen");
     assert_eq!(menu.target, ContextTarget::Path(way.clone()));
-    assert_eq!(menu.kicker, "Путь");
     assert_eq!(menu.highlighted, Some(0));
 }
 
@@ -7610,7 +7623,7 @@ fn regression_t10_qa11_inline_origin_matches_drawn_text_positions() {
             (
                 InlineTarget::LocationTitle(location.id.clone()),
                 crate::canvas::layout::location_title_screen_pos(image, zoom),
-                243.0,
+                276.0,
             ),
         ];
         for (target, drawn_pos, field_width) in cases {
@@ -7625,4 +7638,49 @@ fn regression_t10_qa11_inline_origin_matches_drawn_text_positions() {
             assert_close(rect.width(), field_width * zoom + 2.0 * inset, 1e-3);
         }
     }
+}
+
+#[test]
+fn note_chrome_height_matches_geometry_estimate_and_redesign_metrics() {
+    let project = demo_project();
+    let note = project.notes[1].clone();
+    let ctx = headless_ctx();
+    let chrome = crate::canvas::layout::note_chrome_height();
+    assert_close(chrome, crate::geometry::NOTE_BASE_HEIGHT, 1e-3);
+    assert_close(crate::geometry::NOTE_BASE_HEIGHT, 70.225, 1e-6);
+    assert_close(crate::canvas::layout::note_title_top_offset(), 12.0, 1e-6);
+    assert_close(crate::canvas::layout::note_title_box_height(), 17.625, 1e-6);
+    assert_close(crate::canvas::layout::note_body_top_offset(), 31.625, 1e-6);
+    assert_close(crate::canvas::layout::PLAQUE_TEXT_LEFT, 10.0, 1e-6);
+    assert_close(crate::canvas::layout::PLAQUE_TEXT_TOP, 9.0, 1e-6);
+    assert_close(crate::canvas::layout::PLAQUE_TEXT_SIDE_INSET, 24.0, 1e-6);
+    assert_close(crate::canvas::layout::PLAQUE_PAD_X, 4.0, 1e-6);
+    assert_close(crate::canvas::layout::PLAQUE_TOP_GAP, 2.0, 1e-6);
+    assert_close(crate::canvas::layout::PATH_LABEL_NAME_LEFT, 28.0, 1e-6);
+    assert_close(crate::canvas::layout::PATH_LABEL_DURATION_LEFT, 44.0, 1e-6);
+    for zoom in [0.5_f32, 1.0, 2.0] {
+        let total = crate::canvas::layout::note_total_height(&ctx, &note, zoom);
+        let body = crate::canvas::layout::note_body_box_height(&ctx, &note, zoom);
+        assert_close(total, chrome * zoom + body, 1e-3);
+        assert!(total >= (chrome + crate::geometry::NOTE_MIN_TEXT_HEIGHT) * zoom - 1e-3);
+    }
+    assert_close(
+        crate::geometry::note_rect(&note).height,
+        crate::geometry::note_height(&note),
+        1e-4,
+    );
+    assert_close(
+        crate::geometry::note_height(&note),
+        crate::geometry::NOTE_BASE_HEIGHT
+            + (crate::geometry::NOTE_MIN_TEXT_HEIGHT).max(
+                (note
+                    .text
+                    .chars()
+                    .count()
+                    .div_ceil(crate::geometry::NOTE_TEXT_CHARS_PER_LINE) as f32)
+                    * crate::geometry::NOTE_TEXT_LINE_HEIGHT
+                    + crate::geometry::NOTE_TEXT_LINE_PADDING,
+            ),
+        1e-3,
+    );
 }

@@ -12,16 +12,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui::{Frame, Margin, Pos2, Rect, vec2};
+use egui::{Frame, Margin, Pos2, Rect, pos2, vec2};
 
 use crate::assets::{
     AssetStatus, DecodedImage, JobToken, PipelineEvent, WorkerPool, asset_id_for_bytes,
     encode_data_url, register_pending_image_from_bytes, sniff_image_media_type,
 };
 use crate::canvas::{
-    CanvasOverlay, CanvasRenderState, CanvasState, InputOutcome, TextureCache, ZOOM_BUTTON_FACTOR,
-    fit_atlas, handle_canvas_input_egui, render_canvas, show_context_menu,
-    show_delete_confirmation, show_inline_editor, show_tool_rail, zoom_by,
+    CanvasOverlay, CanvasRenderState, CanvasState, DOCK_WIDTH, InputOutcome, STATUS_BAR_HEIGHT,
+    TextureCache, ZOOM_BUTTON_FACTOR, fit_atlas, handle_canvas_input_egui, paint_anchor_ghost,
+    render_canvas, show_context_menu, show_delete_confirmation, show_empty_status_bar,
+    show_empty_tool_dock, show_inline_editor, show_status_bar, show_tool_dock, zoom_by,
 };
 use crate::demo;
 use crate::geometry::Camera;
@@ -172,6 +173,9 @@ pub struct GridMapApp {
     pub tabs: TabSet,
     /// Общий LRU-кэш текстур (ключ `(TabId, AssetId)`).
     pub textures: TextureCache,
+    /// Кэшированная текстура иконки приложения 24 px из `assets/icon.png`.
+    /// В headless-режиме может отсутствовать.
+    pub app_icon: Option<egui::TextureHandle>,
     /// Состояние инспектора (свёрнутые секции, черновики полей).
     pub inspector: InspectorState,
     /// Окно калькулятора маршрутов; `None` — закрыто.
@@ -228,6 +232,7 @@ impl GridMapApp {
         Self {
             tabs,
             textures: TextureCache::new(),
+            app_icon: None,
             inspector: InspectorState::default(),
             route_dialog: None,
             route_dialogs: HashMap::new(),
@@ -252,7 +257,9 @@ impl GridMapApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::theme::apply(&cc.egui_ctx);
         configure_style(&cc.egui_ctx);
-        Self::new_headless()
+        let mut app = Self::new_headless();
+        app.app_icon = load_app_icon(&cc.egui_ctx);
+        app
     }
 
     // ------------------------------------------------------------------
@@ -1610,6 +1617,23 @@ impl GridMapApp {
     }
 }
 
+/// Текущая область полотна по размерам панелей: окно минус шапка, панель
+/// документа, строка состояния, док и (если открыт) инспектор. Используется
+/// строкой состояния и командами зума в кадре ресайза, не дожидаясь
+/// обновления `last_viewport` из `CentralPanel`.
+fn canvas_viewport_rect(window: Rect, inspector_open: bool) -> Rect {
+    let inspector_w = if inspector_open {
+        palette::InspectorDensity::for_window_width(window.width()).width
+    } else {
+        0.0
+    };
+    let left = window.left() + DOCK_WIDTH;
+    let top = window.top() + CHROME_HEIGHT + TOP_BAR_HEIGHT;
+    let right = (window.right() - inspector_w).max(left);
+    let bottom = (window.bottom() - STATUS_BAR_HEIGHT).max(top);
+    Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+}
+
 impl eframe::App for GridMapApp {
     // В eframe 0.38 обязательный метод отрисовки называется `ui` (не `update`).
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1617,7 +1641,19 @@ impl eframe::App for GridMapApp {
         self.begin_frame(&ctx);
         self.handle_global_shortcuts(&ctx);
 
-        // 1. Шапка окна: меню, вкладки, «+», GitHub, кнопки окна.
+        // Область полотна текущего кадра (включая кадр ресайза): используется
+        // командами меню/панели и строкой состояния до отрисовки CentralPanel.
+        let window_rect = ctx.content_rect();
+        if window_rect.is_positive() {
+            self.last_viewport = canvas_viewport_rect(
+                window_rect,
+                self.ui.inspector_open
+                    && self.canvas.pending_delete.is_none()
+                    && self.tabs.active().is_some(),
+            );
+        }
+
+        // 1. Шапка окна (32 px): меню, вкладки, «+», GitHub, кнопки окна.
         let mut chrome_action = ChromeAction::None;
         {
             let tabs = &self.tabs;
@@ -1628,7 +1664,7 @@ impl eframe::App for GridMapApp {
                 .exact_size(CHROME_HEIGHT)
                 .frame(
                     Frame::new()
-                        .fill(palette().chrome_top)
+                        .fill(palette().chrome)
                         .inner_margin(Margin::same(0)),
                 )
                 .show(ui, |ui| {
@@ -1639,41 +1675,118 @@ impl eframe::App for GridMapApp {
             self.apply_chrome_action(&ctx, chrome_action);
         }
 
-        // 2. Тулбар атласа.
+        // 2. Панель документа (48 px): иконка, название, статус, действия.
         let mut bar_action = ChromeAction::None;
         {
             let tabs = &self.tabs;
             let ui_state = &self.ui;
+            let app_icon = self.app_icon.as_ref();
             egui::Panel::top("gridmap_top_bar")
                 .resizable(false)
                 .show_separator_line(false)
                 .exact_size(TOP_BAR_HEIGHT)
                 .frame(
                     Frame::new()
-                        .fill(palette().chrome_top)
+                        .fill(palette().chrome)
                         .inner_margin(Margin::same(0)),
                 )
                 .show(ui, |ui| {
-                    bar_action = show_top_bar(ui, tabs, ui_state);
+                    bar_action = show_top_bar(ui, tabs, ui_state, app_icon);
                 });
         }
         if bar_action.is_some() {
             self.apply_chrome_action(&ctx, bar_action);
         }
 
-        // 3. Инспектор справа.
+        // 3. Строка состояния (28 px) — до боковых панелей и полотна, чтобы
+        //    занимать всю ширину окна под доком и инспектором.
+        let mut panel_outcome = InputOutcome::default();
+        {
+            let Self {
+                tabs,
+                canvas,
+                ui: ui_state,
+                last_viewport,
+                ..
+            } = self;
+            let encoding = ui_state.encoding;
+            let window_rect = ctx.content_rect();
+            let viewport = if window_rect.is_positive() {
+                canvas_viewport_rect(
+                    window_rect,
+                    ui_state.inspector_open
+                        && canvas.pending_delete.is_none()
+                        && tabs.active().is_some(),
+                )
+            } else {
+                *last_viewport
+            };
+            *last_viewport = viewport;
+            egui::Panel::bottom("gridmap_status_bar")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(STATUS_BAR_HEIGHT)
+                .frame(
+                    Frame::new()
+                        .fill(palette().panel)
+                        .inner_margin(Margin::same(0)),
+                )
+                .show(ui, |ui| {
+                    if let Some(tab) = tabs.active_mut() {
+                        panel_outcome.merge(show_status_bar(ui, tab, canvas, viewport, encoding));
+                    } else {
+                        show_empty_status_bar(ui);
+                    }
+                });
+        }
+
+        // 4. Левый док инструментов (48 px): занимает место в раскладке,
+        //    полотно сдвигается вправо на ширину дока.
+        {
+            let Self { tabs, canvas, .. } = self;
+            egui::Panel::left("gridmap_tool_dock")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_size(DOCK_WIDTH)
+                .frame(
+                    Frame::new()
+                        .fill(palette().panel)
+                        .inner_margin(Margin::same(0)),
+                )
+                .show(ui, |ui| {
+                    if let Some(tab) = tabs.active_mut() {
+                        panel_outcome.merge(show_tool_dock(ui, tab, canvas));
+                    } else {
+                        show_empty_tool_dock(ui);
+                    }
+                });
+        }
+
+        // 5. Инспектор справа (сворачиваемая панель, если открыт).
         let mut inspector_delete: Option<InspectorDeleteRequest> = None;
+        let mut hide_inspector = false;
         if self.ui.inspector_open && self.canvas.pending_delete.is_none() {
             let Self {
                 tabs, inspector, ..
             } = self;
             if let Some(tab) = tabs.active_mut() {
-                inspector_delete = show_inspector_panel(ui, tab, inspector).delete_request;
+                let response = show_inspector_panel(ui, tab, inspector);
+                inspector_delete = response.delete_request;
+                if response.hide_requested {
+                    // Кнопка сворачивания в шапке панели: фиксируем черновик и
+                    // скрываем панель со следующего кадра, чтобы полотно заняло
+                    // освободившееся место без потери введённого текста.
+                    inspector.commit_pending(tab);
+                    hide_inspector = true;
+                }
             }
         }
+        if hide_inspector {
+            self.ui.inspector_open = false;
+        }
 
-        // 4. Полотно: ввод → отрисовка → пустое состояние → inline-редактор →
-        //    контекстное меню → панель инструментов → подтверждение удаления.
+        // 6. Полотно: ввод → отрисовка → призрак якоря → пустое состояние →
+        //    inline-редактор → контекстное меню → подтверждение удаления.
         // При открытом модальном/справочном окне ввод полотна не обрабатывается:
         // модалки изолируют клавиатуру (Delete, Ctrl+Z/Y/G, инструменты, зум и т.д.).
         let modal_open = self.any_modal_open();
@@ -1689,7 +1802,7 @@ impl eframe::App for GridMapApp {
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
-                        .fill(palette().bg)
+                        .fill(palette().viewport)
                         .inner_margin(Margin::same(0)),
                 )
                 .show(ui, |ui| {
@@ -1723,20 +1836,23 @@ impl eframe::App for GridMapApp {
                         route_highlight: tab.route_highlight.as_ref(),
                     };
                     let _frame_info = render_canvas(&painter, viewport, &render_state, textures);
+                    if let Some(ghost) = &canvas.ghost {
+                        paint_anchor_ghost(&painter, viewport, tab.camera, ghost);
+                    }
                     show_empty_state(ui, &tab.project);
                     let inline = show_inline_editor(&ctx, viewport, tab);
                     outcome.repaint |= inline.repaint;
                     outcome.merge(show_context_menu(&ctx, tab, canvas, viewport));
-                    outcome.merge(show_tool_rail(&ctx, tab, canvas, viewport));
                     if !modal_open {
                         outcome.merge(show_delete_confirmation(&ctx, tab, canvas));
                     }
                     canvas_outcome = outcome;
                 });
         }
-        self.handle_input_outcome(&ctx, canvas_outcome);
+        panel_outcome.merge(canvas_outcome);
+        self.handle_input_outcome(&ctx, panel_outcome);
 
-        // 5. Калькулятор маршрутов (плавающее окно).
+        // 7. Калькулятор маршрутов (плавающее окно).
         let mut route_window_closed = false;
         if self.ui.route_calculator_open && self.canvas.pending_delete.is_none() {
             let Self {
@@ -1764,10 +1880,10 @@ impl eframe::App for GridMapApp {
             self.clear_all_route_highlights();
         }
 
-        // 6. Модальные и справочные окна, тосты.
+        // 8. Модальные и справочные окна, тосты.
         self.show_modals(&ctx);
 
-        // 7. Изменение размера окна за края и углы.
+        // 9. Изменение размера окна за края и углы.
         if !self.ui.maximized && !self.any_modal_open() {
             show_resize_borders(&ctx);
         }
@@ -1814,6 +1930,30 @@ fn load_window_icon() -> Option<egui::IconData> {
         width,
         height,
     })
+}
+
+/// Иконка приложения для панели документа: `assets/icon.png` уменьшается до
+/// 48 px (показывается как 24 px) и один раз загружается в текстуру egui.
+/// Возвращает `None`, если PNG не декодируется.
+fn load_app_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    const ICON_PX: u32 = 48;
+    let image = image::load_from_memory(include_bytes!("../../assets/icon.png")).ok()?;
+    let rgba = image.to_rgba8();
+    let resized = image::imageops::resize(
+        &rgba,
+        ICON_PX,
+        ICON_PX,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [ICON_PX as usize, ICON_PX as usize],
+        resized.as_raw(),
+    );
+    Some(ctx.load_texture(
+        "gridmap_app_icon",
+        color_image,
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 /// Задаёт базовые размеры текста и отступы стандартных виджетов egui (меню, поля).

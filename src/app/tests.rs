@@ -4155,7 +4155,7 @@ fn canvas_input_double_click_opens_inline_editor_and_commit_cancel_update_histor
         &mut tab,
         &mut state,
         canvas_viewport(),
-        &CanvasInput::double_click(pos2(500.0, 352.0), SelectModifiers::NONE),
+        &CanvasInput::double_click(pos2(500.0, 320.0), SelectModifiers::NONE),
     );
     assert!(outcome.repaint);
     assert_eq!(
@@ -4202,7 +4202,7 @@ fn canvas_input_double_click_opens_inline_editor_and_commit_cancel_update_histor
         &mut tab,
         &mut state,
         canvas_viewport(),
-        &CanvasInput::double_click(pos2(500.0, 352.0), SelectModifiers::NONE),
+        &CanvasInput::double_click(pos2(500.0, 320.0), SelectModifiers::NONE),
     );
     assert!(tab.inline_edit.is_some());
     let outcome = canvas_key(&mut tab, &mut state, egui::Key::Escape);
@@ -4220,7 +4220,7 @@ mod task11_app_tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use egui::{Context, Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2, vec2};
+    use egui::{Context, Event, Key, Modifiers, Pos2, RawInput, Rect, Vec2, pos2, vec2};
     use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
     use crate::app::{
@@ -4335,6 +4335,7 @@ mod task11_app_tests {
     fn task11_new_headless_and_default_expose_demo_state() {
         let app = GridMapApp::new_headless();
         assert_eq!(app.tabs.len(), 1);
+        assert!(app.app_icon.is_none(), "headless app has no icon texture");
         let active = app.tabs.active().expect("demo tab must be active");
         assert_eq!(active.project.title, DEMO_TITLE);
         assert_eq!(active.display_title(), DEMO_TITLE);
@@ -9505,5 +9506,457 @@ mod task11_app_tests {
         assert_eq!(toast.kind, ToastKind::Alert);
         assert!(toast.message.contains("изображение недоступно"));
         assert!(toast.message.contains("Пропавший"));
+    }
+
+    // ------------------------------------------------------------------
+    // Строгий тёмный редизайн: раскладка, панели, статус-бар, прогресс
+    // ------------------------------------------------------------------
+
+    fn task11_raw_size(width: f32, height: f32, events: Vec<Event>, time: Option<f64>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+            events,
+            time,
+            ..RawInput::default()
+        }
+    }
+
+    fn task11_rects_with_fill(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            task11_visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Rect(rect) = shape
+                    && rect.fill == fill
+                {
+                    out.push(rect.rect);
+                }
+            });
+        }
+        out
+    }
+
+    fn task11_app_click_with(
+        ctx: &Context,
+        app: &mut GridMapApp,
+        width: f32,
+        height: f32,
+        pos: Pos2,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let now = ctx.input(|input| input.time);
+        let press = task11_raw_size(
+            width,
+            height,
+            vec![Event::PointerMoved(pos), task11_pointer_button(pos, true)],
+            Some(now + 1.0),
+        );
+        let _ = task11_app_frame(ctx, app, press);
+        let release = task11_raw_size(
+            width,
+            height,
+            vec![task11_pointer_button(pos, false)],
+            Some(now + 1.05),
+        );
+        task11_app_frame(ctx, app, release)
+    }
+
+    fn task11_click_app_text_with(
+        ctx: &Context,
+        app: &mut GridMapApp,
+        width: f32,
+        height: f32,
+        label: &str,
+        y_min: f32,
+        y_max: f32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let input = || task11_raw_size(width, height, Vec::new(), None);
+        let _ = task11_app_frame(ctx, app, input());
+        let shapes = task11_app_frame(ctx, app, input());
+        let target = task11_text_positions(&shapes)
+            .into_iter()
+            .find(|(text, pos, size)| {
+                text == label && {
+                    let center_y = pos.y + size.y * 0.5;
+                    center_y >= y_min && center_y <= y_max
+                }
+            })
+            .map(|(_, pos, size)| pos + size * 0.5)
+            .unwrap_or_else(|| panic!("App frame must paint «{label}» in band {y_min}..{y_max}"));
+        task11_app_click_with(ctx, app, width, height, target)
+    }
+
+    #[test]
+    fn redesign_app_ui_layout_matches_three_window_sizes_and_hides_inspector() {
+        let palette = crate::theme::palette();
+        for (width, height, inspector_w) in [
+            (1440.0_f32, 900.0_f32, 360.0_f32),
+            (1280.0, 800.0, 320.0),
+            (1100.0, 700.0, 320.0),
+        ] {
+            let ctx = task11_frame_ctx();
+            let mut app = GridMapApp::new_headless();
+            assert!(
+                app.app_icon.is_none(),
+                "headless app must not need an icon texture"
+            );
+            let input = || task11_raw_size(width, height, Vec::new(), None);
+            let _ = task11_app_frame(&ctx, &mut app, input());
+            let shapes = task11_app_frame(&ctx, &mut app, input());
+
+            // Canvas viewport: top bars 32+48, dock 48, status bar 28, inspector 360/320.
+            let expected =
+                Rect::from_min_max(pos2(48.0, 80.0), pos2(width - inspector_w, height - 28.0));
+            assert_eq!(
+                app.last_viewport, expected,
+                "canvas viewport at {width}x{height}"
+            );
+            assert!(app.ui.inspector_open);
+            assert_eq!(app.ui.encoding, None);
+
+            let chrome = task11_rects_with_fill(&shapes, palette.chrome);
+            assert!(
+                chrome.iter().any(|rect| {
+                    rect.top().abs() <= 0.5
+                        && (rect.height() - 32.0).abs() <= 0.5
+                        && (rect.width() - width).abs() <= 0.5
+                }),
+                "window chrome must be a {width}x32 surface: {chrome:?}"
+            );
+            assert!(
+                chrome.iter().any(|rect| {
+                    (rect.top() - 32.0).abs() <= 0.5
+                        && (rect.height() - 48.0).abs() <= 0.5
+                        && (rect.width() - width).abs() <= 0.5
+                }),
+                "document bar must be a {width}x48 surface: {chrome:?}"
+            );
+
+            let panel = task11_rects_with_fill(&shapes, palette.panel);
+            let body_height = height - 108.0;
+            assert!(
+                panel.iter().any(|rect| {
+                    rect.left().abs() <= 0.5
+                        && (rect.top() - 80.0).abs() <= 0.5
+                        && (rect.width() - 48.0).abs() <= 0.5
+                        && (rect.height() - body_height).abs() <= 0.5
+                }),
+                "tool dock must be a 48x{body_height} panel at (0,80): {panel:?}"
+            );
+            assert!(
+                panel.iter().any(|rect| {
+                    rect.left().abs() <= 0.5
+                        && (rect.top() - (height - 28.0)).abs() <= 0.5
+                        && (rect.width() - width).abs() <= 0.5
+                        && (rect.height() - 28.0).abs() <= 0.5
+                }),
+                "status bar must be a {width}x28 panel at the bottom: {panel:?}"
+            );
+            assert!(
+                panel.iter().any(|rect| {
+                    (rect.left() - (width - inspector_w)).abs() <= 0.5
+                        && (rect.top() - 80.0).abs() <= 0.5
+                        && (rect.width() - inspector_w).abs() <= 0.5
+                        && (rect.height() - body_height).abs() <= 0.5
+                }),
+                "inspector must be a {inspector_w}x{body_height} panel at the right: {panel:?}"
+            );
+            let viewport_rects = task11_rects_with_fill(&shapes, palette.viewport);
+            assert!(
+                viewport_rects
+                    .iter()
+                    .any(|rect| rect.min.distance(expected.min) <= 1.0
+                        && rect.max.distance(expected.max) <= 1.0),
+                "canvas viewport surface must match {expected:?}: {viewport_rects:?}"
+            );
+
+            let texts = task11_text_positions(&shapes);
+            let find_band = |predicate: &dyn Fn(&str) -> bool, y_min: f32, y_max: f32| {
+                texts.iter().find(|(text, pos, size)| {
+                    predicate(text) && {
+                        let center_y = pos.y + size.y * 0.5;
+                        center_y >= y_min && center_y <= y_max
+                    }
+                })
+            };
+            let top_band = (32.0, 80.0);
+            let bottom_band = (height - 28.0, height);
+            let status_label = status_text(app.tabs.active().expect("demo tab"));
+            let title = find_band(
+                &|text| text.starts_with("Земли Семи"),
+                top_band.0,
+                top_band.1,
+            )
+            .expect("top bar must paint the atlas title");
+            let status = find_band(&|text| text == status_label, top_band.0, top_band.1)
+                .expect("top bar must paint the save status");
+            let load = find_band(&|text| text == "Загрузить", top_band.0, top_band.1)
+                .expect("top bar must paint «Загрузить»");
+            let save = find_band(&|text| text == "Сохранить", top_band.0, top_band.1)
+                .expect("top bar must paint «Сохранить»");
+            for (label, (_, pos, size)) in [
+                ("title", title),
+                ("status", status),
+                ("Загрузить", load),
+                ("Сохранить", save),
+            ] {
+                let center_y = pos.y + size.y * 0.5;
+                assert!(
+                    (32.0..=80.0).contains(&center_y),
+                    "top bar «{label}» must sit in the 48 px document bar, got center y {center_y}"
+                );
+            }
+            assert!(
+                title.1.x + title.2.x <= status.1.x - 6.0,
+                "title must not overlap the status pill at {width}px: title={:?} status={:?}",
+                (title.1, title.2),
+                (status.1, status.2)
+            );
+            assert!(
+                status.1.x + status.2.x <= load.1.x - 6.0,
+                "status pill must not overlap «Загрузить» at {width}px"
+            );
+            assert!(
+                save.1.x >= 0.0 && save.1.x + save.2.x <= width,
+                "«Сохранить» must stay inside the window at {width}px"
+            );
+            // Compact (< 1240 px) hides the toggle labels but keeps action labels.
+            let inspector_in_top_bar = texts.iter().any(|(text, pos, size)| {
+                text == "Инспектор" && {
+                    let center_y = pos.y + size.y * 0.5;
+                    (32.0..=80.0).contains(&center_y)
+                }
+            });
+            if width >= 1240.0 {
+                assert!(
+                    inspector_in_top_bar,
+                    "wide top bar must paint the «Инспектор» toggle label"
+                );
+                assert!(
+                    find_band(&|text| text == "Калькулятор", top_band.0, top_band.1).is_some(),
+                    "wide top bar must paint the «Калькулятор» toggle label"
+                );
+            } else {
+                assert!(
+                    !inspector_in_top_bar,
+                    "compact top bar must hide the toggle labels"
+                );
+            }
+            // Zoom readout stays inside the bottom 28 px status bar.
+            let zoom_text = format!(
+                "{}%",
+                (app.tabs.active().expect("demo tab").camera.zoom * 100.0).round() as i32
+            );
+            let zoom = find_band(&|text| text == zoom_text, bottom_band.0, bottom_band.1)
+                .unwrap_or_else(|| panic!("status bar must paint zoom {zoom_text}"));
+            let zoom_center_y = zoom.1.y + zoom.2.y * 0.5;
+            assert!(
+                zoom_center_y >= height - 28.0 && zoom_center_y <= height,
+                "zoom readout must be inside the 28 px status bar, got y {zoom_center_y}"
+            );
+            let hint = find_band(
+                &|text| text.starts_with("Тяните карточки"),
+                bottom_band.0,
+                bottom_band.1,
+            )
+            .expect("status bar must paint the active tool hint");
+            let hint_center_y = hint.1.y + hint.2.y * 0.5;
+            assert!(
+                hint_center_y >= height - 28.0 && hint_center_y <= height,
+                "tool hint must be inside the status bar, got y {hint_center_y}"
+            );
+            assert!(
+                hint.1.x + hint.2.x <= zoom.1.x,
+                "tool hint must not overlap zoom controls"
+            );
+
+            // Hiding the inspector returns its width to the canvas.
+            app.apply_chrome_action(&ctx, ChromeAction::ToggleInspector);
+            assert!(!app.ui.inspector_open);
+            let _ = task11_app_frame(&ctx, &mut app, input());
+            assert_eq!(
+                app.last_viewport,
+                Rect::from_min_max(pos2(48.0, 80.0), pos2(width, height - 28.0)),
+                "hidden inspector must expand the canvas to the right edge at {width}px"
+            );
+            app.apply_chrome_action(&ctx, ChromeAction::ToggleInspector);
+            let _ = task11_app_frame(&ctx, &mut app, input());
+            assert_eq!(app.last_viewport, expected);
+        }
+    }
+
+    #[test]
+    fn redesign_app_ui_status_bar_shows_avif_progress_and_hides_it_from_top_bar() {
+        let ctx = task11_frame_ctx();
+        let mut app = GridMapApp::new_headless();
+        let tab_id = app.tabs.active_id().expect("demo tab");
+        app.encoding.insert(
+            tab_id,
+            EncodingProgress {
+                completed: 2,
+                total: 5,
+            },
+        );
+        let _ = task11_app_frame(&ctx, &mut app, task11_screen_input(Vec::new()));
+        let shapes = task11_app_frame(&ctx, &mut app, task11_screen_input(Vec::new()));
+        let texts = task11_text_positions(&shapes);
+        let progress = texts
+            .iter()
+            .find(|(text, _, _)| text == "AVIF 2 из 5")
+            .expect("status bar must paint AVIF progress");
+        let progress_center_y = progress.1.y + progress.2.y * 0.5;
+        assert!(
+            (872.0..=900.0).contains(&progress_center_y),
+            "AVIF progress must sit in the 28 px bottom status bar, got {progress_center_y}"
+        );
+        assert!(
+            !texts.iter().any(|(text, pos, size)| {
+                text.contains("AVIF")
+                    && pos.y + size.y * 0.5 >= 32.0
+                    && pos.y + size.y * 0.5 <= 80.0
+            }),
+            "AVIF progress must not be painted in the document bar: {texts:?}"
+        );
+        let zoom_text = format!(
+            "{}%",
+            (app.tabs.active().expect("demo tab").camera.zoom * 100.0).round() as i32
+        );
+        let zoom = texts
+            .iter()
+            .find(|(text, _, _)| text == &zoom_text)
+            .expect("zoom readout must be painted");
+        assert!(
+            progress.1.x + progress.2.x <= zoom.1.x,
+            "AVIF progress must stay left of the zoom readout"
+        );
+        let hint = texts
+            .iter()
+            .find(|(text, _, _)| text.starts_with("Тяните карточки"))
+            .expect("tool hint must be painted");
+        assert!(
+            hint.1.x + hint.2.x <= progress.1.x - 6.0,
+            "tool hint must be clipped before AVIF progress: hint right {}, progress left {}",
+            hint.1.x + hint.2.x,
+            progress.1.x
+        );
+        let status = status_text(app.tabs.active().expect("demo tab"));
+        assert!(
+            texts.iter().any(|(text, _, _)| &**text == status),
+            "save status must stay in the document bar"
+        );
+        assert_eq!(app.tabs.active().expect("demo tab").history.undo_len(), 0);
+    }
+
+    #[test]
+    fn redesign_app_ui_toggles_and_inspector_hide_commits_draft() {
+        let ctx = task11_frame_ctx();
+        let palette = crate::theme::palette();
+        let mut app = GridMapApp::new_headless();
+        let width = 1440.0_f32;
+        let height = 900.0_f32;
+        {
+            let tab = app.tabs.active_mut().expect("demo tab");
+            tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+        }
+        let input = || task11_raw_size(width, height, Vec::new(), None);
+        let _ = task11_app_frame(&ctx, &mut app, input());
+        let initial_shapes = task11_app_frame(&ctx, &mut app, input());
+        let field_rects: Vec<Rect> = {
+            let mut rects = task11_rects_with_fill(&initial_shapes, palette.input_bg);
+            rects.retain(|rect| {
+                rect.width() > 100.0
+                    && ((rect.height() - crate::theme::FIELD_HEIGHT).abs() <= 0.5
+                        || rect.height() >= 60.0)
+            });
+            rects.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            rects
+        };
+        assert!(!field_rects.is_empty(), "inspector title field must render");
+        let title_rect = field_rects[0];
+
+        // Top bar toggle opens the calculator without changing the canvas viewport.
+        let _ =
+            task11_click_app_text_with(&ctx, &mut app, width, height, "Калькулятор", 32.0, 80.0);
+        assert!(app.ui.route_calculator_open);
+        assert!(app.route_dialog.is_some());
+        let shapes = task11_app_frame(&ctx, &mut app, input());
+        let texts: Vec<String> = task11_text_positions(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "Калькулятор маршрутов"),
+            "calculator floating window must be painted: {texts:?}"
+        );
+        assert_eq!(
+            app.last_viewport,
+            Rect::from_min_max(pos2(48.0, 80.0), pos2(1080.0, 872.0)),
+            "floating calculator must not change the canvas viewport"
+        );
+
+        // Click the location title field and type a draft.
+        let _ = task11_app_click_with(&ctx, &mut app, width, height, title_rect.center());
+        let now = ctx.input(|input| input.time);
+        let select_all = task11_raw_size(
+            width,
+            height,
+            vec![task11_key_event(Key::A, true, false, Modifiers::COMMAND)],
+            Some(now + 2.0),
+        );
+        let _ = task11_app_frame(&ctx, &mut app, select_all);
+        let typed = task11_raw_size(
+            width,
+            height,
+            vec![Event::Text("Свёрнутый перевал".to_owned())],
+            Some(now + 2.05),
+        );
+        let _ = task11_app_frame(&ctx, &mut app, typed);
+        assert_eq!(
+            task11_location(app.tabs.active().expect("demo tab"), DEMO_PASS_ID).title,
+            "Старый перевал",
+            "draft must not commit until blur/collapse"
+        );
+        assert_eq!(app.tabs.active().expect("demo tab").history.undo_len(), 0);
+
+        // Hide-inspector button in its 40 px header commits the draft and hides the panel.
+        let density = crate::theme::InspectorDensity::for_window_width(width);
+        let hide_pos = pos2(
+            width - (density.side_padding - 8.0).max(4.0) - 16.0,
+            80.0 + 20.0,
+        );
+        let _ = task11_app_click_with(&ctx, &mut app, width, height, hide_pos);
+        assert!(
+            !app.ui.inspector_open,
+            "collapse button must hide the inspector"
+        );
+        assert_eq!(
+            task11_location(app.tabs.active().expect("demo tab"), DEMO_PASS_ID).title,
+            "Свёрнутый перевал",
+            "hide_requested must commit the pending title draft"
+        );
+        assert_eq!(app.tabs.active().expect("demo tab").history.undo_len(), 1);
+        let shapes = task11_app_frame(&ctx, &mut app, input());
+        assert_eq!(
+            app.last_viewport,
+            Rect::from_min_max(pos2(48.0, 80.0), pos2(width, height - 28.0)),
+            "hidden inspector must give its width to the canvas"
+        );
+        assert!(
+            !task11_text_positions(&shapes)
+                .iter()
+                .any(|(text, _, _)| text == "Название и описание"),
+            "hidden inspector must not paint its sections"
+        );
+
+        // Reopening the inspector from the top bar restores the 360 px panel.
+        let _ = task11_click_app_text_with(&ctx, &mut app, width, height, "Инспектор", 32.0, 80.0);
+        assert!(app.ui.inspector_open);
+        let _ = task11_app_frame(&ctx, &mut app, input());
+        assert_eq!(
+            app.last_viewport,
+            Rect::from_min_max(pos2(48.0, 80.0), pos2(1080.0, 872.0)),
+            "reopened inspector must reserve its width again"
+        );
     }
 }

@@ -11,7 +11,8 @@ use egui::{
 };
 
 use crate::app::{
-    AtlasTab, BlockRef, ConfirmAction, ConfirmDialog, Selection, TabId, Toast, ToastKind,
+    AppUiState, AtlasTab, BlockRef, ConfirmAction, ConfirmDialog, Selection, TabId, TabSet, Toast,
+    ToastKind,
 };
 use crate::assets::{
     AssetStore, DecodedImage, asset_id_for_bytes, asset_id_from_hash, content_hash,
@@ -20,7 +21,7 @@ use crate::assets::{
 use crate::demo::{
     DEMO_FORGOTTEN_TRAIL_ID, DEMO_GROUP_ID, DEMO_HARBOR_ID, DEMO_OBSERVATORY_ID, DEMO_PASS_ID,
     DEMO_RUMOR_NOTE_ID, DEMO_SALT_ROAD_ID, DEMO_SECRET_NOTE_ID, DEMO_SMUGGLERS_TRAIL_ID,
-    demo_project, demo_tab,
+    DEMO_TITLE, demo_project, demo_tab,
 };
 use crate::geometry::{MAX_BEND, MIN_BEND};
 use crate::model::*;
@@ -1859,7 +1860,7 @@ fn inspector_collapsing_section_commits_title_draft() {
     let title_rect = fields[0];
     let header = text_shape_positions(&frame.shapes)
         .into_iter()
-        .find(|shape| shape.text == "НАЗВАНИЕ И ОПИСАНИЕ")
+        .find(|shape| shape.text == "Название и описание")
         .expect("location.main section header must render");
     let header_click = pos2(header.pos.x + 24.0, header.pos.y + header.size.y * 0.5);
 
@@ -1881,7 +1882,7 @@ fn inspector_collapsing_section_commits_title_draft() {
     assert!(
         texts
             .iter()
-            .any(|shape| shape.text == "НАЗВАНИЕ И ОПИСАНИЕ")
+            .any(|shape| shape.text == "Название и описание")
     );
     assert!(
         !texts
@@ -2142,19 +2143,19 @@ fn inspector_overview_ignores_invalid_thumbnail_without_panicking() {
 
 #[test]
 fn inspector_density_tokens_keep_compact_rows_and_widths() {
-    assert_eq!(DENSE_ROW_HEIGHT, 34.0);
-    assert_eq!(FIELD_HEIGHT, 34.0);
-    assert_eq!(BUTTON_HEIGHT, 34.0);
-    assert_eq!(LEDGER_HEIGHT, 34.0);
-    assert_eq!(InspectorDensity::WIDE.dense_row_height, 34.0);
-    assert_eq!(InspectorDensity::NARROW.dense_row_height, 34.0);
-    assert_eq!(InspectorDensity::WIDE.ledger_height, 34.0);
-    assert_eq!(InspectorDensity::WIDE.field_height, 34.0);
-    assert_eq!(InspectorDensity::WIDE.button_height, 34.0);
-    assert_eq!(InspectorDensity::WIDE.width, 400.0);
-    assert_eq!(InspectorDensity::NARROW.width, 360.0);
-    assert_eq!(InspectorDensity::WIDE.side_padding, 18.0);
-    assert_eq!(InspectorDensity::NARROW.side_padding, 16.0);
+    assert_eq!(DENSE_ROW_HEIGHT, 32.0);
+    assert_eq!(FIELD_HEIGHT, 32.0);
+    assert_eq!(BUTTON_HEIGHT, 32.0);
+    assert_eq!(LEDGER_HEIGHT, 32.0);
+    assert_eq!(InspectorDensity::WIDE.dense_row_height, 32.0);
+    assert_eq!(InspectorDensity::NARROW.dense_row_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.ledger_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.field_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.button_height, 32.0);
+    assert_eq!(InspectorDensity::WIDE.width, 360.0);
+    assert_eq!(InspectorDensity::NARROW.width, 320.0);
+    assert_eq!(InspectorDensity::WIDE.side_padding, 16.0);
+    assert_eq!(InspectorDensity::NARROW.side_padding, 14.0);
     assert_eq!(
         InspectorDensity::for_window_width(1440.0),
         InspectorDensity::WIDE
@@ -3479,7 +3480,6 @@ mod task11_ui_tests {
         assert_eq!(state.file_name, slug);
         assert_eq!((state.encoding_completed, state.encoding_total), (1, 2));
         for expected in [
-            "СОХРАНЕНИЕ",
             "Сохранить атлас",
             "Название проекта",
             "ДЕЙСТВИЕ",
@@ -3856,8 +3856,9 @@ mod task11_ui_tests {
         let action = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
         assert_eq!(action, ChromeAction::None);
 
-        let (action, output) =
-            run_ui_frame(&ctx, screen_input(), |ui| show_top_bar(ui, &tabs, &state));
+        let (action, output) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_top_bar(ui, &tabs, &state, None)
+        });
         assert_eq!(action, ChromeAction::None);
         let texts: Vec<String> = text_shape_positions(&output.shapes)
             .into_iter()
@@ -3876,7 +3877,9 @@ mod task11_ui_tests {
                 "top bar must paint «{label}», painted: {texts:?}"
             );
         }
-        let action = run_ui_cleared(&ctx, screen_input(), |ui| show_top_bar(ui, &tabs, &state));
+        let action = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_top_bar(ui, &tabs, &state, None)
+        });
         assert_eq!(action, ChromeAction::None);
 
         // Compact toolbar and narrow chrome with a dirty tab, flags and encoding progress.
@@ -3897,14 +3900,15 @@ mod task11_ui_tests {
         });
         assert_eq!(action, ChromeAction::None);
         let action = run_ui_cleared(&ctx, screen_input_size(1000.0, 400.0), |ui| {
-            show_top_bar(ui, &tabs, &compact_state)
+            show_top_bar(ui, &tabs, &compact_state, None)
         });
         assert_eq!(action, ChromeAction::None);
 
         // Empty tab set renders empty-state labels without panicking.
         let empty = TabSet::new();
-        let (action, output) =
-            run_ui_frame(&ctx, screen_input(), |ui| show_top_bar(ui, &empty, &state));
+        let (action, output) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_top_bar(ui, &empty, &state, None)
+        });
         assert_eq!(action, ChromeAction::None);
         let texts: Vec<String> = text_shape_positions(&output.shapes)
             .into_iter()
@@ -3927,8 +3931,10 @@ mod task11_ui_tests {
 
     #[test]
     fn task11_constants_and_projects_dir_match_shell_contract() {
-        assert_eq!(CHROME_HEIGHT, 38.0);
-        assert_eq!(TOP_BAR_HEIGHT, 64.0);
+        assert_eq!(CHROME_HEIGHT, 32.0);
+        assert_eq!(TOP_BAR_HEIGHT, 48.0);
+        assert_eq!(crate::canvas::tool_rail::DOCK_WIDTH, 48.0);
+        assert_eq!(crate::canvas::tool_rail::STATUS_BAR_HEIGHT, 28.0);
         assert_eq!(SLUG_MAX_CHARS, 48);
         assert_eq!(DEFAULT_FILE_SLUG, "gridmap-atlas");
         assert_eq!(MAX_SAVE_NAME_CHARS, 100);
@@ -4348,7 +4354,7 @@ fn inspector_overview_loads_thumbnails_lazily_when_locations_section_expands() {
     let (_, initial) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
     let header = text_shape_positions(&initial.shapes)
         .into_iter()
-        .find(|shape| shape.text == "ЛОКАЦИИ")
+        .find(|shape| shape.text == "Локации")
         .expect("overview.locations header must render");
     let header_click = pos2(header.pos.x + 24.0, header.pos.y + header.size.y * 0.5);
 
@@ -4427,4 +4433,499 @@ fn inspector_thumbnail_uv_cover_crops_portrait_square_and_landscape() {
     assert_close(landscape.width(), 0.5);
     assert_close(landscape.height(), 1.0);
     assert_eq!(tab.history.undo_len(), 0);
+}
+
+// ----------------------------------------------------------------------
+// Строгий тёмный редизайн: панель инспектора, модалки, матрица, шапка
+// ----------------------------------------------------------------------
+
+fn painted_rects_with_fill(
+    shapes: &[egui::epaint::ClippedShape],
+    fill: egui::Color32,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(rect) = shape
+                && rect.fill == fill
+            {
+                out.push(rect.rect);
+            }
+        });
+    }
+    out
+}
+
+fn inspector_panel_frame(
+    ctx: &Context,
+    input: RawInput,
+    tab: &mut AtlasTab,
+    state: &mut InspectorState,
+) -> (InspectorResponse, FrameOutput) {
+    run_ui_frame(ctx, input, |ui| show_inspector_panel(ui, tab, state))
+}
+
+#[test]
+fn redesign_inspector_panel_widths_and_hide_button_commit_draft() {
+    let ctx = headless_ctx();
+    for (width, height, expected_w) in [
+        (1440.0_f32, 900.0_f32, 360.0_f32),
+        (1280.0, 800.0, 320.0),
+        (1100.0, 700.0, 320.0),
+    ] {
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = InspectorState::default();
+        let input = || screen_input_size(width, height);
+        let _ = inspector_panel_frame(&ctx, input(), &mut tab, &mut state);
+        let (response, frame) = inspector_panel_frame(&ctx, input(), &mut tab, &mut state);
+        assert_eq!(response.delete_request, None);
+        assert!(!response.hide_requested);
+
+        let panel_rects = painted_rects_with_fill(&frame.shapes, palette().panel);
+        let panel_surface = panel_rects
+            .iter()
+            .filter(|rect| rect.height() >= height - 1.0)
+            .copied()
+            .collect::<Vec<_>>();
+        assert!(
+            !panel_surface.is_empty(),
+            "inspector panel background must be painted at {width}x{height}"
+        );
+        let min_x = panel_surface
+            .iter()
+            .map(|rect| rect.left())
+            .fold(f32::INFINITY, f32::min);
+        let max_x = panel_surface
+            .iter()
+            .map(|rect| rect.right())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (max_x - width).abs() <= 1.0,
+            "panel must reach the right window edge: max_x={max_x}, width={width}"
+        );
+        assert!(
+            (max_x - min_x - expected_w).abs() <= 1.0,
+            "panel width at {width}px must be {expected_w}, got {}",
+            max_x - min_x
+        );
+
+        let header_title = text_shape_positions(&frame.shapes)
+            .into_iter()
+            .find(|shape| shape.text == "Инспектор")
+            .expect("inspector header title must be painted");
+        assert!(
+            header_title.pos.x >= min_x && header_title.pos.x + header_title.size.x <= max_x,
+            "header title must fit inside the panel"
+        );
+        assert!(
+            header_title.pos.y >= 0.0 && header_title.pos.y + header_title.size.y <= 40.5,
+            "header title must stay in the 40 px header band"
+        );
+        for shape in text_shape_positions(&frame.shapes) {
+            assert!(
+                shape.pos.x >= min_x - 1.0 && shape.pos.x + shape.size.x <= width + 1.0,
+                "inspector text «{}» must not overflow the panel at {width}px: x={} right={} panel={min_x}..{width}",
+                shape.text,
+                shape.pos.x,
+                shape.pos.x + shape.size.x
+            );
+        }
+    }
+
+    // Collapse button in the header commits the pending title draft via
+    // InspectorState::commit_pending and reports hide_requested on release.
+    let mut tab = demo_tab(TabId::new(1));
+    tab.selection = Selection::Location(LocationId::from(DEMO_PASS_ID));
+    let mut state = InspectorState::default();
+    let input = || screen_input_size(1440.0, 900.0);
+    let _ = inspector_panel_frame(&ctx, input(), &mut tab, &mut state);
+    let (_, frame) = inspector_panel_frame(&ctx, input(), &mut tab, &mut state);
+    let fields = input_field_rects(&frame.shapes);
+    assert!(!fields.is_empty(), "location title field must render");
+    let title_rect = fields[0];
+    let now = ctx.input(|input| input.time);
+    let press = RawInput {
+        events: vec![
+            Event::PointerMoved(title_rect.center()),
+            pointer_button_event(title_rect.center(), true),
+        ],
+        time: Some(now + 1.0),
+        ..input()
+    };
+    let _ = inspector_panel_frame(&ctx, press, &mut tab, &mut state);
+    let release = RawInput {
+        events: vec![pointer_button_event(title_rect.center(), false)],
+        time: Some(now + 1.05),
+        ..input()
+    };
+    let _ = inspector_panel_frame(&ctx, release, &mut tab, &mut state);
+    let select_all = RawInput {
+        events: vec![key_event(Key::A, Modifiers::COMMAND)],
+        time: Some(now + 1.1),
+        ..input()
+    };
+    let _ = inspector_panel_frame(&ctx, select_all, &mut tab, &mut state);
+    let typed = RawInput {
+        events: vec![text_event("Свёрнутый перевал")],
+        time: Some(now + 1.15),
+        ..input()
+    };
+    let _ = inspector_panel_frame(&ctx, typed, &mut tab, &mut state);
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Старый перевал");
+    assert_eq!(tab.history.undo_len(), 0);
+
+    let density = InspectorDensity::for_window_width(1440.0);
+    let hide_pos = pos2(1440.0 - (density.side_padding - 8.0).max(4.0) - 16.0, 20.0);
+    let press = RawInput {
+        events: vec![
+            Event::PointerMoved(hide_pos),
+            pointer_button_event(hide_pos, true),
+        ],
+        time: Some(now + 2.0),
+        ..input()
+    };
+    let (response, _) = inspector_panel_frame(&ctx, press, &mut tab, &mut state);
+    assert!(
+        !response.hide_requested,
+        "press alone must not hide the panel"
+    );
+    let release = RawInput {
+        events: vec![pointer_button_event(hide_pos, false)],
+        time: Some(now + 2.05),
+        ..input()
+    };
+    let (response, _) = inspector_panel_frame(&ctx, release, &mut tab, &mut state);
+    assert!(
+        response.hide_requested,
+        "collapse button must report hide_requested"
+    );
+
+    // Hiding commits the pending draft (via field blur and/or commit_pending);
+    // no draft may remain after the panel is hidden.
+    assert_eq!(demo_location(&tab, DEMO_PASS_ID).title, "Свёрнутый перевал");
+    assert_eq!(tab.history.undo_len(), 1);
+    assert!(
+        !state.commit_pending(&mut tab),
+        "hide must not leave a pending draft"
+    );
+}
+
+fn dialog_frame(
+    ctx: &Context,
+    input: RawInput,
+    show: fn(&Context, &mut bool) -> bool,
+    open: &mut bool,
+) -> (bool, FrameOutput) {
+    run_ui_frame(ctx, input, |ui| show(ui.ctx(), open))
+}
+
+#[test]
+fn redesign_shortcuts_and_about_modals_close_via_esc_backdrop_and_close_button() {
+    let ctx = headless_ctx();
+    for (show, title, width) in [
+        (
+            show_shortcuts_dialog as fn(&Context, &mut bool) -> bool,
+            "Горячие клавиши",
+            520.0_f32,
+        ),
+        (show_about_dialog, "О программе", 400.0),
+    ] {
+        // Esc closes the modal and sets *open = false.
+        let mut open = true;
+        let _ = dialog_frame(&ctx, screen_input(), show, &mut open);
+        let _ = dialog_frame(&ctx, screen_input(), show, &mut open);
+        assert!(open, "{title}: modal must start open");
+        let mut esc = screen_input();
+        esc.events.push(escape_event());
+        let (still, _) = dialog_frame(&ctx, esc, show, &mut open);
+        assert!(!still && !open, "{title}: Esc must close the modal");
+
+        // Clicking the scrim (backdrop) outside the dialog closes it.
+        let mut open = true;
+        let _ = dialog_frame(&ctx, screen_input(), show, &mut open);
+        let _ = dialog_frame(&ctx, screen_input(), show, &mut open);
+        let backdrop = pos2(12.0, 12.0);
+        let mut press = screen_input();
+        press.events = vec![
+            Event::PointerMoved(backdrop),
+            pointer_button_event(backdrop, true),
+        ];
+        let _ = dialog_frame(&ctx, press, show, &mut open);
+        let mut release = screen_input();
+        release.events = vec![pointer_button_event(backdrop, false)];
+        let (still, _) = dialog_frame(&ctx, release, show, &mut open);
+        assert!(
+            !still && !open,
+            "{title}: clicking the backdrop must close the modal"
+        );
+
+        // The title-bar close button closes it too.
+        let mut open = true;
+        let _ = dialog_frame(&ctx, screen_input(), show, &mut open);
+        let (still, frame) = dialog_frame(&ctx, screen_input(), show, &mut open);
+        assert!(still && open, "{title}: modal must stay open");
+        let texts = text_shape_positions(&frame.shapes);
+        let header = texts
+            .iter()
+            .find(|shape| shape.text == title)
+            .unwrap_or_else(|| panic!("{title}: title must be painted"));
+        let close = pos2(
+            header.pos.x + width - 14.0,
+            header.pos.y + header.size.y * 0.5,
+        );
+        let mut press = screen_input();
+        press.events = vec![
+            Event::PointerMoved(close),
+            pointer_button_event(close, true),
+        ];
+        let _ = dialog_frame(&ctx, press, show, &mut open);
+        let mut release = screen_input();
+        release.events = vec![pointer_button_event(close, false)];
+        let (still, _) = dialog_frame(&ctx, release, show, &mut open);
+        assert!(
+            !still && !open,
+            "{title}: the close button must close the modal"
+        );
+    }
+}
+
+#[test]
+fn redesign_route_matrix_selected_row_resets_when_project_changes() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = default_route_state();
+    state.tab = RouteTab::Matrix;
+    run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab)
+    });
+    let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab)
+    });
+    assert!(
+        painted_rects_with_fill(&frame.shapes, palette().surface_selected).is_empty(),
+        "no matrix row is selected initially"
+    );
+    let row_header = text_shape_positions(&frame.shapes)
+        .into_iter()
+        .filter(|shape| shape.text.starts_with("Старый"))
+        .max_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
+        .expect("matrix row header must be painted");
+    let row_pos = pos2(
+        row_header.pos.x + 8.0,
+        row_header.pos.y + row_header.size.y * 0.5,
+    );
+    let mut press = screen_input();
+    press.events = vec![
+        Event::PointerMoved(row_pos),
+        pointer_button_event(row_pos, true),
+    ];
+    run_ui_cleared(&ctx, press, |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab)
+    });
+    let mut release = screen_input();
+    release.events = vec![pointer_button_event(row_pos, false)];
+    run_ui_cleared(&ctx, release, |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab)
+    });
+    let (_, selected_frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab)
+    });
+    assert!(
+        !painted_rects_with_fill(&selected_frame.shapes, palette().surface_selected).is_empty(),
+        "clicking a matrix row must highlight it"
+    );
+
+    // The next frame with the same project keeps the selected row.
+    let (_, stable_frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab)
+    });
+    assert!(
+        !painted_rects_with_fill(&stable_frame.shapes, palette().surface_selected).is_empty(),
+        "selected row must persist while the project is unchanged"
+    );
+
+    // Changing the project invalidates the matrix cache and resets the selected row.
+    let road = tab
+        .project
+        .paths
+        .iter_mut()
+        .find(|path| path.id.as_str() == DEMO_SALT_ROAD_ID)
+        .expect("demo road must exist");
+    road.travel_hours = 90.0;
+    let (_, reset_frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+        show_route_calculator(ui.ctx(), &mut state, &mut tab)
+    });
+    assert!(
+        painted_rects_with_fill(&reset_frame.shapes, palette().surface_selected).is_empty(),
+        "project change must reset the matrix selected row"
+    );
+    let reset_texts: Vec<String> = text_shape_positions(&reset_frame.shapes)
+        .into_iter()
+        .map(|shape| shape.text)
+        .collect();
+    assert!(
+        reset_texts.iter().any(|text| text == "90"),
+        "matrix must recalculate changed travel hours: {reset_texts:?}"
+    );
+    assert_eq!(tab.history.undo_len(), 0);
+}
+
+fn chrome_click(ctx: &Context, pos: Pos2, tabs: &TabSet, state: &AppUiState) -> ChromeAction {
+    let press = input_with_events(vec![
+        Event::PointerMoved(pos),
+        pointer_button_event(pos, true),
+    ]);
+    let _ = run_ui_cleared(ctx, press, |ui| window_chrome(ui, tabs, state));
+    let release = input_with_events(vec![pointer_button_event(pos, false)]);
+    run_ui_cleared(ctx, release, |ui| window_chrome(ui, tabs, state))
+}
+
+#[test]
+fn redesign_chrome_geometry_close_hover_and_tabs_match_contract() {
+    let ctx = headless_ctx();
+    let mut tabs = TabSet::new();
+    let id = tabs.new_tab();
+    *tabs.active_mut().expect("new tab must be active") = demo_tab(id);
+    let state = AppUiState::default();
+    let width = 1440.0_f32;
+    for _ in 0..2 {
+        let _ = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    }
+
+    // Window buttons are 46x32: close w-23, maximize w-69, minimize w-115.
+    assert_eq!(
+        chrome_click(&ctx, pos2(width - 23.0, 16.0), &tabs, &state),
+        ChromeAction::Exit
+    );
+    assert_eq!(
+        chrome_click(&ctx, pos2(width - 69.0, 16.0), &tabs, &state),
+        ChromeAction::ToggleMaximize
+    );
+    assert_eq!(
+        chrome_click(&ctx, pos2(width - 115.0, 16.0), &tabs, &state),
+        ChromeAction::Minimize
+    );
+    // GitHub button centre is w-157 and «+» centre is w-190 at y=16.
+    let github_hover = input_with_events(vec![Event::PointerMoved(pos2(width - 157.0, 16.0))]);
+    let (_, _) = run_ui_frame(&ctx, github_hover, |ui| window_chrome(ui, &tabs, &state));
+    assert_eq!(
+        chrome_click(&ctx, pos2(width - 190.0, 16.0), &tabs, &state),
+        ChromeAction::NewProject
+    );
+
+    // Close button hover paints the muted red window_close_hover surface.
+    let close_hover = input_with_events(vec![Event::PointerMoved(pos2(width - 23.0, 16.0))]);
+    let (_, frame) = run_ui_frame(&ctx, close_hover, |ui| window_chrome(ui, &tabs, &state));
+    let hover_rects = painted_rects_with_fill(&frame.shapes, palette().window_close_hover);
+    assert!(
+        hover_rects.iter().any(|rect| {
+            (rect.width() - 46.0).abs() <= 1.0
+                && (rect.height() - 32.0).abs() <= 1.0
+                && (rect.right() - width).abs() <= 1.0
+        }),
+        "close hover must paint a 46x32 window_close_hover rect: {hover_rects:?}"
+    );
+
+    // Active tab surface is 32 px high with a 2 px accent underline.
+    let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    let tab_surfaces = painted_rects_with_fill(&frame.shapes, palette().panel_2);
+    assert!(
+        tab_surfaces.iter().any(|rect| {
+            (rect.top() - 0.0).abs() <= 1.0
+                && (rect.height() - 32.0).abs() <= 1.0
+                && rect.width() >= 96.0
+        }),
+        "active tab must paint a 32 px panel_2 surface: {tab_surfaces:?}"
+    );
+    let mut accent_lines = Vec::new();
+    for clipped in &frame.shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::LineSegment { points, stroke } = shape
+                && stroke.color == palette().accent
+                && (stroke.width - 2.0).abs() <= 0.01
+            {
+                accent_lines.push(*points);
+            }
+        });
+    }
+    assert!(
+        accent_lines.iter().any(|[a, b]| {
+            (a.y - 31.0).abs() <= 1.0 && (b.y - 31.0).abs() <= 1.0 && (b.x - a.x) >= 90.0
+        }),
+        "active tab must paint a 2 px accent underline: {accent_lines:?}"
+    );
+}
+
+#[test]
+fn redesign_inspector_overview_and_entity_type_labels_are_flat_and_clear() {
+    let ctx = headless_ctx();
+    let mut state = InspectorState::default();
+    let mut tab = demo_tab(TabId::new(1));
+
+    let (_, overview) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+    let overview_texts: Vec<String> = text_shape_positions(&overview.shapes)
+        .into_iter()
+        .map(|shape| shape.text)
+        .collect();
+    for expected in ["Обзор", "Пути", "Локации", "Подсказки", DEMO_TITLE] {
+        assert!(
+            overview_texts.iter().any(|text| text == expected),
+            "overview must paint «{expected}»: {overview_texts:?}"
+        );
+    }
+    for old_upper in ["ЛОКАЦИИ", "ПУТИ", "ПУТИ И ПОДПИСИ", "ПОДСКАЗКИ"]
+    {
+        assert!(
+            !overview_texts.iter().any(|text| text == old_upper),
+            "section labels must not be uppercased: found «{old_upper}»"
+        );
+    }
+
+    let mut multi = HashSet::new();
+    multi.insert(BlockRef::Location(LocationId::from(DEMO_HARBOR_ID)));
+    multi.insert(BlockRef::Location(LocationId::from(DEMO_OBSERVATORY_ID)));
+    let cases: Vec<(Selection, &str, &str)> = vec![
+        (
+            Selection::Location(LocationId::from(DEMO_PASS_ID)),
+            "Локация",
+            "Название и описание",
+        ),
+        (
+            Selection::Anchor(AnchorId::from("pin-pass-north")),
+            "Точка привязки",
+            "Привязка к картинке",
+        ),
+        (
+            Selection::Path(PathId::from(DEMO_SALT_ROAD_ID)),
+            "Путь",
+            "Подпись на стрелке",
+        ),
+        (
+            Selection::Note(NoteId::from(DEMO_RUMOR_NOTE_ID)),
+            "Заметка",
+            "Текст заметки",
+        ),
+        (
+            Selection::Group(GroupId::from(DEMO_GROUP_ID)),
+            "Группа",
+            "Название и цвет",
+        ),
+        (Selection::Multi(multi), "Несколько объектов", "Состав"),
+    ];
+    for (selection, kind, section) in cases {
+        tab.selection = selection.clone();
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        let texts: Vec<String> = text_shape_positions(&frame.shapes)
+            .into_iter()
+            .map(|shape| shape.text)
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == kind),
+            "{selection:?} must paint entity type «{kind}»: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == section),
+            "{selection:?} must paint section «{section}»: {texts:?}"
+        );
+    }
 }

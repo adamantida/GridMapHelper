@@ -5,13 +5,18 @@
 //! действие, а `app` (Task 11) применяет `ConfirmAction` и закрывает состояние.
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
+    Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::app::{ConfirmDialog, Toast, ToastKind};
 use crate::model::Project;
-use crate::theme::{BUTTON_HEIGHT, FontRole, palette, with_alpha};
+use crate::theme::{
+    BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette, with_alpha,
+};
+
+use super::top_bar::{UiIcon, paint_ui_icon};
+use super::widgets::{keyboard_activated, paint_focus_ring};
 
 /// Выбор пользователя в диалоге подтверждения.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,53 +98,132 @@ pub fn show_empty_state(ui: &mut Ui, project: &Project) -> bool {
     let rect = ui.max_rect();
     let painter = ui.painter().with_clip_rect(rect);
     let width = (rect.width() - 72.0).clamp(220.0, 430.0);
-    let title_font = FontId::new(24.0, FontRole::SerifBold.family());
+    let title_font = FontId::new(17.0, FontRole::SansBold.family());
     let hint_font = FontId::new(12.5, FontRole::Sans.family());
     let title = painter.layout_no_wrap(state.title.to_owned(), title_font, p.text);
-    let hint = painter.layout(state.hint.to_owned(), hint_font, p.text_2, width);
+    let hint = painter.layout(state.hint.to_owned(), hint_font, p.muted, width);
     let title_size = title.size();
     let hint_size = hint.size();
-    let emblem = 62.0;
-    let gap = 16.0;
-    let total = emblem + gap + title_size.y + 10.0 + hint_size.y;
+    let emblem = 34.0;
+    let gap = 14.0;
+    let total = emblem + gap + title_size.y + 8.0 + hint_size.y;
     let top = rect.center().y - total * 0.5;
     let center = pos2(rect.center().x, top + emblem * 0.5);
-
-    painter.circle_filled(center, emblem * 0.5, p.accent_soft);
-    painter.circle_stroke(center, emblem * 0.5, Stroke::new(1.0, p.accent_border));
-    let diamond = [
-        pos2(center.x, center.y - 17.0),
-        pos2(center.x + 11.0, center.y),
-        pos2(center.x, center.y + 17.0),
-        pos2(center.x - 11.0, center.y),
-    ];
-    painter.add(egui::Shape::closed_line(
-        diamond.to_vec(),
-        Stroke::new(1.4, p.accent_bright),
-    ));
-    painter.line_segment(
-        [
-            pos2(center.x - 4.0, center.y - 4.0),
-            pos2(center.x + 4.0, center.y + 4.0),
-        ],
-        Stroke::new(1.2, p.accent_bright),
-    );
-    painter.line_segment(
-        [
-            pos2(center.x + 4.0, center.y - 4.0),
-            pos2(center.x - 4.0, center.y + 4.0),
-        ],
-        Stroke::new(1.2, p.accent_bright),
-    );
-
+    paint_map_icon(&painter, center, emblem, p.accent);
     let title_pos = pos2(rect.center().x - title_size.x * 0.5, top + emblem + gap);
     painter.galley(title_pos, title, p.text);
     let hint_pos = pos2(
         rect.center().x - hint_size.x * 0.5,
-        title_pos.y + title_size.y + 10.0,
+        title_pos.y + title_size.y + 8.0,
     );
-    painter.galley(hint_pos, hint, p.text_2);
+    painter.galley(hint_pos, hint, p.muted);
     true
+}
+
+/// Мягкая тень плавающих поверхностей и тостов: offset [0, 6], blur 16.
+pub(super) fn floating_shadow() -> egui::Shadow {
+    egui::Shadow {
+        offset: [0, 6],
+        blur: 16,
+        spread: 0,
+        color: palette().floating_shadow,
+    }
+}
+
+/// Вид плоской кнопки диалога или калькулятора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FlatButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+/// Рисует плоскую кнопку без градиентов и свечений.
+///
+/// Primary — заливка `accent`/`accent_ink`, hover `accent_bright`, pressed
+/// `accent_pressed`; Secondary — прозрачная с рамкой `line_strong`; Danger —
+/// рамка `danger_border` и текст `danger_text`.
+pub(super) fn flat_button(
+    ui: &mut Ui,
+    label: &str,
+    kind: FlatButtonKind,
+    width: f32,
+    enabled: bool,
+) -> Response {
+    let p = palette();
+    let font = FontId::new(12.5, FontRole::SansMedium.family());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, BUTTON_HEIGHT), sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let (fill, stroke, text_color) = if !enabled {
+        (p.panel, p.line, p.faint)
+    } else {
+        match kind {
+            FlatButtonKind::Primary => (
+                if pressed {
+                    p.accent_pressed
+                } else if hovered {
+                    p.accent_bright
+                } else {
+                    p.accent
+                },
+                p.accent,
+                p.accent_ink,
+            ),
+            FlatButtonKind::Secondary => (
+                if pressed {
+                    p.panel_3
+                } else if hovered {
+                    p.surface_hover
+                } else {
+                    Color32::TRANSPARENT
+                },
+                p.line_strong,
+                if hovered || pressed { p.text } else { p.text_2 },
+            ),
+            FlatButtonKind::Danger => (
+                if pressed {
+                    with_alpha(p.danger, 64)
+                } else if hovered {
+                    p.danger_soft
+                } else {
+                    Color32::TRANSPARENT
+                },
+                p.danger_border,
+                if hovered || pressed {
+                    p.danger_hover
+                } else {
+                    p.danger_text
+                },
+            ),
+        }
+    };
+    let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    let painter = ui.painter().with_clip_rect(rect.expand(4.0));
+    painter.rect_filled(rect, radius, fill);
+    if !enabled || kind != FlatButtonKind::Primary {
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, stroke), StrokeKind::Inside);
+    }
+    if enabled && response.has_focus() {
+        paint_focus_ring(&painter, rect, CONTROL_RADIUS);
+    }
+    let galley = painter.layout_no_wrap(label.to_owned(), font, text_color);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, text_color);
+    if enabled {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Нажатие кнопки мышью, Enter или Space при клавиатурном фокусе.
+pub(super) fn activated(ui: &Ui, response: &Response) -> bool {
+    response.clicked() || keyboard_activated(ui, response)
 }
 
 /// Показывает модальное подтверждение и возвращает выбор пользователя.
@@ -148,21 +232,24 @@ pub fn show_empty_state(ui: &mut Ui, project: &Project) -> bool {
 /// затемнению и кнопка отмены дают [`ConfirmChoice::Cancel`]. Кнопка сохранения
 /// показывается только при `dialog.save_label.is_some()`.
 pub fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog) -> Option<ConfirmChoice> {
-    let response = modal_shell(ctx, "gridmap_confirm_dialog", |ui| {
+    let response = modal_shell(ctx, "gridmap_confirm_dialog", 382.0, |ui| {
         modal_header(ui, &dialog.title, &dialog.message);
         ui.add_space(20.0);
         let mut choice = None;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if let Some(save_label) = &dialog.save_label
-                && modal_button(ui, save_label, ModalButton::Primary).clicked()
-            {
-                choice = Some(ConfirmChoice::Save);
+            if let Some(save_label) = &dialog.save_label {
+                let response = modal_button(ui, save_label, FlatButtonKind::Primary);
+                if activated(ui, &response) {
+                    choice = Some(ConfirmChoice::Save);
+                }
             }
-            if modal_button(ui, &dialog.confirm_label, ModalButton::Danger).clicked() {
+            let response = modal_button(ui, &dialog.confirm_label, FlatButtonKind::Danger);
+            if activated(ui, &response) {
                 choice = Some(ConfirmChoice::Confirm);
             }
-            if modal_button(ui, &dialog.cancel_label, ModalButton::Ghost).clicked() {
+            let response = modal_button(ui, &dialog.cancel_label, FlatButtonKind::Secondary);
+            if activated(ui, &response) {
                 choice = Some(ConfirmChoice::Cancel);
             }
         });
@@ -183,15 +270,15 @@ pub fn show_confirm_dialog(ctx: &egui::Context, dialog: &ConfirmDialog) -> Optio
 /// очищает сохранённый `ErrorDialog`.
 pub fn show_error_dialog(ctx: &egui::Context, dialog: &ErrorDialog) -> bool {
     let p = palette();
-    let response = modal_shell(ctx, "gridmap_error_dialog", |ui| {
+    let response = modal_shell(ctx, "gridmap_error_dialog", 382.0, |ui| {
         modal_header(ui, &dialog.title, &dialog.message);
         if let Some(details) = &dialog.details {
             ui.add_space(12.0);
             Frame::new()
                 .fill(p.input_bg)
                 .stroke(Stroke::new(1.0, p.line))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(9, 7))
+                .corner_radius(CornerRadius::same(CONTROL_RADIUS as u8))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical()
@@ -213,7 +300,8 @@ pub fn show_error_dialog(ctx: &egui::Context, dialog: &ErrorDialog) -> bool {
         ui.add_space(20.0);
         let mut closed = false;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if modal_button(ui, &dialog.close_label, ModalButton::Primary).clicked() {
+            let response = modal_button(ui, &dialog.close_label, FlatButtonKind::Primary);
+            if activated(ui, &response) {
                 closed = true;
             }
         });
@@ -222,24 +310,26 @@ pub fn show_error_dialog(ctx: &egui::Context, dialog: &ErrorDialog) -> bool {
     response.inner || response.should_close()
 }
 
-/// Общий каркас модального окна: затемнение, фон, рамка, ширина и вертикальный layout.
+/// Общий каркас модального окна: scrim, плоская поверхность, рамка, тень и ширина.
 fn modal_shell<R>(
     ctx: &egui::Context,
     id: &'static str,
+    width: f32,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::ModalResponse<R> {
     let p = palette();
     egui::Modal::new(Id::unique(id))
-        .backdrop_color(with_alpha(p.bg, 158))
+        .backdrop_color(p.scrim)
         .frame(
             Frame::new()
                 .fill(p.panel_2)
-                .stroke(Stroke::new(1.0, p.line_strong))
-                .corner_radius(CornerRadius::same(22))
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(FLOATING_RADIUS as u8))
+                .shadow(floating_shadow())
                 .inner_margin(Margin::same(24)),
         )
         .show(ctx, |ui| {
-            ui.set_width(382.0);
+            ui.set_width(width);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 add_contents(ui)
@@ -248,28 +338,23 @@ fn modal_shell<R>(
         })
 }
 
-/// Общий заголовок модалок подтверждения и ошибки: значок, заголовок и сообщение.
+/// Общий заголовок модалок подтверждения и ошибки: линейная иконка, заголовок и сообщение.
 fn modal_header(ui: &mut Ui, title: &str, message: &str) {
     let p = palette();
-    icon_badge(
-        ui,
-        42.0,
-        12,
-        "!",
-        p.danger_soft,
-        p.danger_border,
-        p.danger_text,
-    );
-    ui.add_space(14.0);
-    ui.add(
-        Label::new(
-            RichText::new(title)
-                .font(FontId::new(22.0, FontRole::SerifBold.family()))
-                .color(p.text),
-        )
-        .wrap(),
-    );
-    ui.add_space(7.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
+        paint_alert_icon(ui.painter(), icon_rect.center(), 16.0, p.danger_text);
+        ui.add(
+            Label::new(
+                RichText::new(title)
+                    .font(FontId::new(17.0, FontRole::SansBold.family()))
+                    .color(p.text),
+            )
+            .wrap(),
+        );
+    });
+    ui.add_space(8.0);
     ui.add(
         Label::new(
             RichText::new(message)
@@ -280,7 +365,56 @@ fn modal_header(ui: &mut Ui, title: &str, message: &str) {
     );
 }
 
-/// Показывает тосты в верхней части окна (по центру, под шапкой).
+/// Заголовок справочного окна с кнопкой закрытия (линейный крестик 16 px).
+fn modal_title_bar(ui: &mut Ui, title: &str, close: &mut bool) {
+    let p = palette();
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    let close_rect =
+        Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(28.0, 28.0));
+    let close_response = ui
+        .interact(
+            close_rect,
+            ui.scope_id().with("modal_close"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Закрыть");
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    let hovered = close_response.hovered();
+    if hovered {
+        painter.rect_filled(
+            close_rect,
+            CornerRadius::same(CONTROL_RADIUS as u8),
+            p.surface_hover,
+        );
+    }
+    if close_response.has_focus() {
+        paint_focus_ring(&painter, close_rect, CONTROL_RADIUS);
+    }
+    paint_ui_icon(
+        &painter,
+        close_rect.center(),
+        16.0,
+        UiIcon::Close,
+        if hovered { p.text } else { p.muted },
+    );
+    let galley = painter.layout_no_wrap(
+        title.to_owned(),
+        FontId::new(17.0, FontRole::SansBold.family()),
+        p.text,
+    );
+    painter.galley(
+        pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
+        galley,
+        p.text,
+    );
+    if activated(ui, &close_response) {
+        *close = true;
+    }
+}
+
+/// Показывает тосты в верхней части окна (по центру, под панелью документа).
 ///
 /// Тосты не перехватывают ввод; временем жизни управляет `App`.
 pub fn show_toasts(ctx: &egui::Context, toasts: &[Toast]) {
@@ -289,7 +423,7 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &[Toast]) {
     }
     egui::Area::new(Id::unique("gridmap_toasts"))
         .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 80.0))
+        .anchor(Align2::CENTER_TOP, vec2(0.0, 88.0))
         .interactable(false)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -314,105 +448,135 @@ pub fn show_drop_overlay(ctx: &egui::Context) -> bool {
         egui::Order::Tooltip,
         Id::unique("gridmap_drop_overlay"),
     ));
-    painter.rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(8, 12, 9, 204),
-    );
+    painter.rect_filled(rect, CornerRadius::ZERO, p.scrim);
     let panel = Rect::from_center_size(
         rect.center(),
         vec2((rect.width() - 96.0).clamp(360.0, 620.0), 196.0),
     );
-    painter.rect_filled(panel, CornerRadius::same(18), p.panel_2);
-    painter.rect_stroke(
+    painter.rect_filled(
         panel,
-        CornerRadius::same(18),
-        Stroke::new(1.5, p.accent_bright),
-        StrokeKind::Inside,
+        CornerRadius::same(FLOATING_RADIUS as u8),
+        with_alpha(p.panel_2, 236),
     );
+    let border_rect = panel.shrink(1.0);
+    let corners = [
+        border_rect.left_top(),
+        border_rect.right_top(),
+        border_rect.right_bottom(),
+        border_rect.left_bottom(),
+        border_rect.left_top(),
+    ];
+    let dash_stroke = Stroke::new(1.5, p.accent);
+    for shape in egui::Shape::dashed_line(&corners, dash_stroke, 7.0, 5.0) {
+        painter.add(shape);
+    }
     let title = painter.layout_no_wrap(
         "Отпустите, чтобы добавить изображения".to_owned(),
-        FontRole::SerifBold.font_id(24.0),
+        FontId::new(17.0, FontRole::SansBold.family()),
         p.text,
     );
     let hint = painter.layout_no_wrap(
         "PNG, JPEG, WebP, GIF, BMP, SVG, AVIF · до 40 МБ на файл".to_owned(),
-        FontRole::Sans.font_id(12.5),
+        FontId::new(12.5, FontRole::Sans.family()),
         p.text_2,
     );
-    let title_pos = pos2(
-        panel.center().x - title.size().x * 0.5,
-        panel.center().y - 38.0,
+    let title_h = title.size().y;
+    let hint_h = hint.size().y;
+    let gap = 12.0;
+    let total_h = title_h + gap + hint_h;
+    let top = panel.center().y - total_h * 0.5;
+    painter.galley(
+        pos2(panel.center().x - title.size().x * 0.5, top),
+        title,
+        p.text,
     );
-    let hint_pos = pos2(
-        panel.center().x - hint.size().x * 0.5,
-        panel.center().y + 16.0,
+    painter.galley(
+        pos2(panel.center().x - hint.size().x * 0.5, top + title_h + gap),
+        hint,
+        p.text_2,
     );
-    painter.galley(title_pos, title, p.text);
-    painter.galley(hint_pos, hint, p.text_2);
     true
 }
 
 /// Справочное окно «Горячие клавиши»; возвращает `true`, пока окно открыто.
 pub fn show_shortcuts_dialog(ctx: &egui::Context, open: &mut bool) -> bool {
-    let _ = egui::Window::new("Горячие клавиши")
-        .open(open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(480.0)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.columns(2, |columns| {
-                for (index, (keys, label)) in SHORTCUTS.iter().enumerate() {
-                    shortcut_row(&mut columns[index % 2], keys, label);
-                }
-            });
-            ui.add_space(6.0);
+    if !*open {
+        return false;
+    }
+    let mut close = false;
+    let response = modal_shell(ctx, "gridmap_shortcuts_dialog", 520.0, |ui| {
+        modal_title_bar(ui, "Горячие клавиши", &mut close);
+        ui.add_space(16.0);
+        ui.columns(2, |columns| {
+            for column in columns.iter_mut() {
+                column.spacing_mut().item_spacing.y = 6.0;
+            }
+            for (index, (keys, label)) in SHORTCUTS.iter().enumerate() {
+                shortcut_row(&mut columns[index % 2], keys, label);
+            }
         });
+        ui.add_space(4.0);
+    });
+    if close || response.should_close() {
+        *open = false;
+    }
     *open
 }
 
 /// Окно «О программе»; возвращает `true`, пока окно открыто.
 pub fn show_about_dialog(ctx: &egui::Context, open: &mut bool) -> bool {
+    if !*open {
+        return false;
+    }
     let p = palette();
-    let _ = egui::Window::new("О программе")
-        .open(open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(380.0)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.label(
+    let mut close = false;
+    let response = modal_shell(ctx, "gridmap_about_dialog", 400.0, |ui| {
+        modal_title_bar(ui, "О программе", &mut close);
+        ui.add_space(16.0);
+        ui.add(
+            Label::new(
                 RichText::new("GridMapHelper")
-                    .font(FontId::new(22.0, FontRole::SerifBold.family()))
+                    .font(FontId::new(15.0, FontRole::SansBold.family()))
                     .color(p.text),
-            );
-            ui.label(
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        ui.add(
+            Label::new(
                 RichText::new("«Атлас Мастера» — настольный редактор атласа для D&D")
-                    .font(FontId::new(12.0, FontRole::Sans.family()))
+                    .font(FontId::new(12.5, FontRole::Sans.family()))
                     .color(p.text_2),
-            );
-            ui.add_space(10.0);
-            ui.label(
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+        ui.add(
+            Label::new(
                 RichText::new(
                     "Локации в рамках, точки привязки, направленные пути с временем в пути, заметки, слои, группы, калькулятор маршрутов и матрица минимальных затрат.",
                 )
-                .font(FontId::new(11.5, FontRole::Sans.family()))
+                .font(FontId::new(12.5, FontRole::Sans.family()))
                 .color(p.text_2),
-            );
-            ui.add_space(10.0);
-            ui.label(
+            )
+            .wrap(),
+        );
+        ui.add_space(12.0);
+        ui.add(
+            Label::new(
                 RichText::new(format!(
                     "Версия {} · формат проекта .gridmap v1",
                     env!("CARGO_PKG_VERSION")
                 ))
-                .font(FontId::new(10.5, FontRole::Mono.family()))
+                .font(FontId::new(11.0, FontRole::Mono.family()))
                 .color(p.muted),
-            );
-            ui.add_space(6.0);
-        });
+            )
+            .wrap(),
+        );
+    });
+    if close || response.should_close() {
+        *open = false;
+    }
     *open
 }
 
@@ -437,158 +601,122 @@ const SHORTCUTS: [(&str, &str); 18] = [
     ("Esc", "Отмена / снять выделение"),
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModalButton {
-    Primary,
-    Danger,
-    Ghost,
-}
-
-fn modal_button(ui: &mut Ui, label: &str, kind: ModalButton) -> Response {
+fn modal_button(ui: &mut Ui, label: &str, kind: FlatButtonKind) -> Response {
     let p = palette();
-    let font = FontId::new(12.0, FontRole::SansBold.family());
+    let font = FontId::new(12.5, FontRole::SansMedium.family());
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, p.text);
-    let width = (galley.size().x + 24.0).max(84.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, BUTTON_HEIGHT), Sense::click());
-    let hovered = response.hovered();
-    let (fill, stroke, text) = match kind {
-        ModalButton::Primary => (
-            if hovered {
-                p.button_primary_hover_top
-            } else {
-                p.button_primary_top
-            },
-            p.accent_border_strong,
-            p.accent_ink,
-        ),
-        ModalButton::Danger => (
-            if hovered {
-                with_alpha(p.danger, 52)
-            } else {
-                p.danger_soft
-            },
-            p.danger_border,
-            if hovered {
-                p.danger_hover
-            } else {
-                p.danger_text
-            },
-        ),
-        ModalButton::Ghost => (
-            if hovered {
-                p.surface_hover
-            } else {
-                Color32::TRANSPARENT
-            },
-            if hovered { p.line_strong } else { p.line },
-            p.text_2,
-        ),
-    };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(8), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
-    let font = FontId::new(12.0, FontRole::SansBold.family());
-    let galley = painter.layout_no_wrap(label.to_owned(), font, text);
-    let pos = rect.center() - galley.size() * 0.5;
-    painter.galley(pos, galley, text);
-    response
+    let width = (galley.size().x + 28.0).max(88.0);
+    flat_button(ui, label, kind, width, true)
 }
 
-fn icon_badge(
-    ui: &mut Ui,
-    size: f32,
-    radius: u8,
-    glyph: &str,
-    fill: Color32,
-    stroke: Color32,
-    color: Color32,
-) {
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(radius), fill);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(radius),
-        Stroke::new(1.0, stroke),
-        StrokeKind::Inside,
-    );
-    let font = FontId::new(20.0, FontRole::SansBold.family());
-    let galley = painter.layout_no_wrap(glyph.to_owned(), font, color);
-    let pos = rect.center() - galley.size() * 0.5;
-    painter.galley(pos, galley, color);
+/// Линейная иконка предупреждения/ошибки 16 px (треугольник с восклицательным знаком).
+fn paint_alert_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size.max(10.0) * 0.5;
+    let stroke = Stroke::new(1.5, color);
+    let pt = |x: f32, y: f32| pos2(center.x + x * s, center.y + y * s);
+    let triangle = vec![pt(0.0, -0.9), pt(0.95, 0.8), pt(-0.95, 0.8)];
+    painter.add(egui::Shape::closed_line(triangle, stroke));
+    painter.line_segment([pt(0.0, -0.32), pt(0.0, 0.22)], stroke);
+    painter.circle_filled(pt(0.0, 0.52), (s * 0.16).max(1.0), color);
+}
+
+/// Линейная иконка пустого атласа: сложенная карта-схема.
+fn paint_map_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size.max(16.0) * 0.5;
+    let stroke = Stroke::new(1.5, color);
+    let pt = |x: f32, y: f32| pos2(center.x + x * s, center.y + y * s);
+    let outline = vec![
+        pt(-0.9, -0.55),
+        pt(-0.3, -0.8),
+        pt(0.3, -0.55),
+        pt(0.9, -0.8),
+        pt(0.9, 0.55),
+        pt(0.3, 0.8),
+        pt(-0.3, 0.55),
+        pt(-0.9, 0.8),
+    ];
+    painter.add(egui::Shape::closed_line(outline, stroke));
+    painter.line_segment([pt(-0.3, -0.8), pt(-0.3, 0.55)], stroke);
+    painter.line_segment([pt(0.3, -0.55), pt(0.3, 0.8)], stroke);
 }
 
 fn toast_widget(ui: &mut Ui, toast: &Toast) {
     let p = palette();
-    let font = FontId::new(12.0, FontRole::SansBold.family());
+    let font = FontId::new(12.0, FontRole::Sans.family());
     let galley = ui
         .painter()
         .layout(toast.message.clone(), font, p.text, 460.0);
     let text_size = galley.size();
-    let width = (22.0 + 9.0 + text_size.x + 25.0).clamp(120.0, 540.0);
-    let height = (text_size.y + 18.0).max(40.0);
+    let stripe_w = 3.0;
+    let pad_left = stripe_w + 10.0;
+    let icon_w = 16.0;
+    let gap = 8.0;
+    let pad_right = 14.0;
+    let width = (pad_left + icon_w + gap + text_size.x + pad_right).clamp(140.0, 560.0);
+    let height = (text_size.y + 18.0).max(36.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let radius = CornerRadius::same(PANEL_RADIUS as u8);
+    ui.painter().add(floating_shadow().as_shape(rect, radius));
     let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, CornerRadius::same(12), p.panel_2);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0, p.line_strong),
-        StrokeKind::Inside,
-    );
-    let icon_rect = Rect::from_min_size(
-        pos2(rect.left() + 11.0, rect.center().y - 11.0),
-        vec2(22.0, 22.0),
-    );
-    let (fill, color, glyph) = match toast.kind {
-        ToastKind::Info => (p.accent_soft, p.accent_bright, Some("i")),
-        ToastKind::Success => (p.mint_soft, p.mint, None),
-        ToastKind::Alert => (p.danger_soft, p.danger_text, Some("!")),
+    painter.rect_filled(rect, radius, p.panel_2);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+    let (stripe_color, icon_color) = match toast.kind {
+        ToastKind::Info => (p.accent, p.accent),
+        ToastKind::Success => (p.saved_dot, p.saved_text),
+        ToastKind::Alert => (p.danger, p.danger_text),
     };
-    painter.rect_filled(icon_rect, CornerRadius::same(7), fill);
-    if let Some(glyph) = glyph {
-        let icon_font = FontId::new(12.0, FontRole::SansBold.family());
-        let icon = painter.layout_no_wrap(glyph.to_owned(), icon_font, color);
-        let icon_pos = icon_rect.center() - icon.size() * 0.5;
-        painter.galley(icon_pos, icon, color);
-    } else {
-        let center = icon_rect.center();
-        let check = [
-            pos2(center.x - 4.5, center.y + 0.2),
-            pos2(center.x - 1.2, center.y + 3.4),
-            pos2(center.x + 4.6, center.y - 3.2),
-        ];
-        painter.add(egui::Shape::line(check.to_vec(), Stroke::new(1.7, color)));
-    }
-    let text_pos = pos2(icon_rect.right() + 9.0, rect.center().y - text_size.y * 0.5);
+    let stripe_radius = CornerRadius {
+        nw: PANEL_RADIUS as u8,
+        sw: PANEL_RADIUS as u8,
+        ne: 0,
+        se: 0,
+    };
+    let stripe = Rect::from_min_max(rect.min, pos2(rect.left() + stripe_w, rect.max.y));
+    painter.rect_filled(stripe, stripe_radius, stripe_color);
+    let icon_center = pos2(rect.left() + pad_left + icon_w * 0.5, rect.center().y);
+    paint_toast_icon(&painter, icon_center, toast.kind, icon_color);
+    let text_pos = pos2(
+        rect.left() + pad_left + icon_w + gap,
+        rect.center().y - text_size.y * 0.5,
+    );
     painter.galley(text_pos, galley, p.text);
+}
+
+fn paint_toast_icon(painter: &Painter, center: Pos2, kind: ToastKind, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let pt = |x: f32, y: f32| pos2(center.x + x, center.y + y);
+    match kind {
+        ToastKind::Info => {
+            painter.circle_stroke(center, 6.5, stroke);
+            painter.line_segment([pt(0.0, -3.2), pt(0.0, 0.6)], stroke);
+            painter.circle_filled(pt(0.0, 3.2), 1.1, color);
+        }
+        ToastKind::Success => {
+            let points = vec![pt(-4.6, 0.2), pt(-1.3, 3.4), pt(4.8, -3.2)];
+            painter.add(egui::Shape::line(points, Stroke::new(1.7, color)));
+        }
+        ToastKind::Alert => {
+            let triangle = vec![pt(0.0, -5.5), pt(5.4, 4.6), pt(-5.4, 4.6)];
+            painter.add(egui::Shape::closed_line(triangle, Stroke::new(1.4, color)));
+            painter.line_segment([pt(0.0, -2.0), pt(0.0, 1.2)], Stroke::new(1.4, color));
+            painter.circle_filled(pt(0.0, 2.9), 0.9, color);
+        }
+    }
 }
 
 fn shortcut_row(ui: &mut Ui, keys: &str, label: &str) {
     let p = palette();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let font = FontId::new(10.5, FontRole::MonoBold.family());
-        let galley = ui
-            .painter()
-            .layout_no_wrap(keys.to_owned(), font, p.accent_bright);
+        let font = FontId::new(10.5, FontRole::Mono.family());
+        let galley = ui.painter().layout_no_wrap(keys.to_owned(), font, p.text);
         let width = (galley.size().x + 12.0).max(24.0);
         let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), p.panel_3);
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(5),
-            Stroke::new(1.0, p.line),
-            StrokeKind::Inside,
-        );
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, p.accent_bright);
+        let radius = CornerRadius::same(CONTROL_RADIUS as u8);
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, radius, p.panel_3);
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        painter.galley(rect.center() - galley.size() * 0.5, galley, p.text);
         ui.add(Label::new(
             RichText::new(label)
                 .font(FontId::new(11.5, FontRole::Sans.family()))
