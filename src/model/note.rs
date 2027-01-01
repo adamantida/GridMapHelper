@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::ids::{GroupId, LocationId, NoteId};
-use super::limits::DEFAULT_BLOCK_Z;
+use super::limits::{DEFAULT_BLOCK_Z, NOTE_DEFAULT_WIDTH};
 
 /// Текстовая заметка на полотне.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -12,6 +12,12 @@ pub struct Note {
     pub id: NoteId,
     pub x: f32,
     pub y: f32,
+    /// Ширина заметки в мировых px.
+    #[serde(default = "default_note_width")]
+    pub width: f32,
+    /// Явная высота заметки в мировых px; `None` — автоматическая по содержимому.
+    #[serde(default)]
+    pub height: Option<f32>,
     pub tone: NoteTone,
     pub title: String,
     pub text: String,
@@ -45,4 +51,8 @@ pub struct NoteAttachment {
 
 fn default_block_z() -> i32 {
     DEFAULT_BLOCK_Z
+}
+
+fn default_note_width() -> f32 {
+    NOTE_DEFAULT_WIDTH
 }

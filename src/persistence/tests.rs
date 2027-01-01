@@ -76,6 +76,8 @@ fn free_note(id: &str) -> NoteDto {
         id: NoteId::from(id),
         x: 0.0,
         y: 0.0,
+        width: None,
+        height: None,
         tone: NoteTone::Parchment,
         title: "Заметка".to_owned(),
         text: String::new(),
@@ -146,6 +148,8 @@ fn valid_file() -> ProjectFile {
                 id: NoteId::from("note-rumor"),
                 x: -604.0,
                 y: 96.0,
+                width: None,
+                height: None,
                 tone: NoteTone::Parchment,
                 title: "Слух из таверны".to_owned(),
                 text: "На перевале снова видели огни.".to_owned(),
@@ -252,6 +256,8 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     assert_eq!(note.attached_to, None);
     assert_eq!(note.attach_u, 0.0);
     assert_eq!(note.attach_v, 0.0);
+    assert_eq!(note.width, None);
+    assert_eq!(note.height, None);
 
     validate_project_file(&file).expect("legacy DTO must validate");
     let loaded = file.to_domain().expect("legacy DTO must convert to domain");
@@ -262,7 +268,147 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     assert_eq!(loaded.project.paths[0].z_index, 5);
     assert_eq!(loaded.project.notes[0].attachment, None);
     assert_eq!(loaded.project.notes[0].z_index, 0);
+    assert_eq!(loaded.project.notes[0].width, NOTE_DEFAULT_WIDTH);
+    assert_eq!(loaded.project.notes[0].height, None);
     assert_eq!(loaded.saved_at, "2026-12-20T00:00:00Z");
+}
+
+// ---------------------------------------------------------------------------
+// QA: размеры заметки (width/height) в DTO, JSON и валидации
+// ---------------------------------------------------------------------------
+
+#[test]
+fn qa_note_width_height_serde_defaults_roundtrip_and_validation_bounds() {
+    // Старый JSON без width/height валиден и получает дефолты.
+    let legacy_note = json!({
+        "id": "note-legacy",
+        "x": 12.0,
+        "y": 34.0,
+        "tone": "parchment",
+        "title": "Старая заметка",
+        "text": "Текст."
+    });
+    let note_dto: NoteDto = serde_json::from_value(legacy_note.clone())
+        .expect("legacy note without width/height must deserialize");
+    assert_eq!(note_dto.width, None);
+    assert_eq!(note_dto.height, None);
+    assert_eq!(note_dto.x, 12.0);
+
+    let mut file = valid_file();
+    file.project.notes[0].width = None;
+    file.project.notes[0].height = None;
+    validate_project_file(&file).expect("legacy note without size must validate");
+    let loaded = file.to_domain().expect("legacy note must convert");
+    let legacy_domain = &loaded.project.notes[0];
+    assert_eq!(legacy_domain.width, NOTE_DEFAULT_WIDTH);
+    assert_eq!(legacy_domain.height, None);
+
+    // Ресайзнутая заметка сохраняет width/height в DTO и JSON roundtrip.
+    let mut file = valid_file();
+    file.project.notes[0].width = Some(360.0);
+    file.project.notes[0].height = Some(240.0);
+    validate_project_file(&file).expect("resized note must validate");
+    let loaded = file.to_domain().expect("resized note must convert");
+    assert_eq!(loaded.project.notes[0].width, 360.0);
+    assert_eq!(loaded.project.notes[0].height, Some(240.0));
+
+    let value = serde_json::to_value(&file).expect("DTO must serialize");
+    let saved_note = &value["project"]["notes"][0];
+    assert_eq!(saved_note["width"], json!(360.0));
+    assert_eq!(saved_note["height"], json!(240.0));
+    let restored: ProjectFile = serde_json::from_value(value).expect("JSON must roundtrip");
+    let restored_loaded = restored.to_domain().expect("restored DTO must convert");
+    assert_eq!(restored_loaded.project.notes[0].width, 360.0);
+    assert_eq!(restored_loaded.project.notes[0].height, Some(240.0));
+
+    // from_domain: дефолтная ширина и None не пишутся; не-дефолтная ширина пишется.
+    let roundtrip = ProjectFile::from_domain(&loaded.project, &loaded.assets, None)
+        .expect("from_domain must succeed");
+    let roundtrip_note = &roundtrip.project.notes[0];
+    assert_eq!(roundtrip_note.width, Some(360.0));
+    assert_eq!(roundtrip_note.height, Some(240.0));
+
+    let mut default_project = loaded.project.clone();
+    default_project.notes[0].width = NOTE_DEFAULT_WIDTH;
+    default_project.notes[0].height = None;
+    let default_dto = ProjectFile::from_domain(&default_project, &loaded.assets, None)
+        .expect("from_domain default note");
+    assert_eq!(default_dto.project.notes[0].width, None);
+    assert_eq!(default_dto.project.notes[0].height, None);
+    let default_value = serde_json::to_value(&default_dto).expect("default DTO must serialize");
+    let default_note_json = &default_value["project"]["notes"][0];
+    assert!(
+        default_note_json.get("width").is_none(),
+        "default width must be omitted from JSON: {default_note_json}"
+    );
+    assert!(
+        default_note_json.get("height").is_none(),
+        "auto height must be omitted from JSON: {default_note_json}"
+    );
+
+    // Явная высота без изменения ширины: width опущен, height записан.
+    let mut tall_project = default_project.clone();
+    tall_project.notes[0].height = Some(320.0);
+    let tall_dto = ProjectFile::from_domain(&tall_project, &loaded.assets, None)
+        .expect("from_domain tall note");
+    assert_eq!(tall_dto.project.notes[0].width, None);
+    assert_eq!(tall_dto.project.notes[0].height, Some(320.0));
+    let tall_value = serde_json::to_value(&tall_dto).expect("tall DTO must serialize");
+    let tall_note_json = &tall_value["project"]["notes"][0];
+    assert!(tall_note_json.get("width").is_none());
+    assert_eq!(tall_note_json["height"], json!(320.0));
+
+    // Границы включительно допустимы.
+    for (width, height) in [
+        (Some(MIN_NOTE_WIDTH), Some(MIN_NOTE_HEIGHT)),
+        (Some(MAX_NOTE_WIDTH), Some(MAX_NOTE_HEIGHT)),
+        (Some(NOTE_DEFAULT_WIDTH), Some(MIN_NOTE_HEIGHT)),
+        (None, Some(MAX_NOTE_HEIGHT)),
+    ] {
+        let mut file = valid_file();
+        file.project.notes[0].width = width;
+        file.project.notes[0].height = height;
+        validate_project_file(&file)
+            .unwrap_or_else(|error| panic!("width={width:?}, height={height:?}: {error:?}"));
+    }
+
+    // Выход за диапазон отклоняется с именем поля.
+    for (width, height, field) in [
+        (Some(MIN_NOTE_WIDTH - 0.01), None, "notes.width"),
+        (Some(MAX_NOTE_WIDTH + 0.01), None, "notes.width"),
+        (Some(0.0), None, "notes.width"),
+        (None, Some(MIN_NOTE_HEIGHT - 0.01), "notes.height"),
+        (None, Some(MAX_NOTE_HEIGHT + 0.01), "notes.height"),
+        (None, Some(0.0), "notes.height"),
+    ] {
+        let mut file = valid_file();
+        file.project.notes[0].width = width;
+        file.project.notes[0].height = height;
+        let error = expect_error(&file);
+        assert!(
+            matches!(&error, LoadError::OutOfRange { field: f, .. } if f.as_str() == field),
+            "width={width:?}, height={height:?}: {error:?}"
+        );
+    }
+
+    // NaN/бесконечности отклоняются как InvalidNumber.
+    for (width, height, field) in [
+        (Some(f32::NAN), None, "notes.width"),
+        (Some(f32::INFINITY), None, "notes.width"),
+        (Some(f32::NEG_INFINITY), None, "notes.width"),
+        (None, Some(f32::NAN), "notes.height"),
+        (None, Some(f32::INFINITY), "notes.height"),
+        (None, Some(f32::NEG_INFINITY), "notes.height"),
+    ] {
+        let mut file = valid_file();
+        file.project.notes[0].width = width;
+        file.project.notes[0].height = height;
+        let error = expect_error(&file);
+        assert!(
+            matches!(&error, LoadError::InvalidNumber { field: f, .. } if f.as_str() == field),
+            "width={width:?}, height={height:?}: {error:?}"
+        );
+    }
 }
 
 #[test]

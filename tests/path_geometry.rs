@@ -317,6 +317,8 @@ fn notes_are_not_obstacles_and_blocked_anchor_falls_back_to_over() {
         id: NoteId::from("note-chord"),
         x: 300.0,
         y: -20.0,
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
         tone: NoteTone::Parchment,
         title: "Заметка на пути".to_owned(),
         text: "Не препятствие для обхода.".to_owned(),

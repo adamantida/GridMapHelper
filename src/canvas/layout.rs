@@ -9,14 +9,15 @@
 use egui::{Context, Pos2, Rect, pos2, vec2};
 
 use crate::geometry::base::{
-    NOTE_MIN_TEXT_HEIGHT, NOTE_WIDTH, Rect as WorldRect, location_image_rect, note_rect,
+    NOTE_MIN_TEXT_HEIGHT, Rect as WorldRect, location_image_rect, note_rect, note_width,
 };
 use crate::geometry::labels::{
     LABEL_CHAR_WIDTH, LABEL_DURATION_MAX_WIDTH, LABEL_DURATION_MIN_WIDTH,
     LABEL_DURATION_PLACEHOLDER, LABEL_NAME_MAX_WIDTH, LABEL_NAME_MIN_WIDTH, LABEL_NAME_PLACEHOLDER,
     LABEL_PADDING,
 };
-use crate::model::{Location, Note, Path, PathId};
+pub(crate) use crate::model::NOTE_PAD_X;
+use crate::model::{Location, MAX_NOTE_HEIGHT, MIN_NOTE_HEIGHT, Note, Path, PathId};
 
 use super::text::{self, TextRole, TextWrap};
 
@@ -38,7 +39,6 @@ pub(crate) const NOTE_BODY_PLACEHOLDER: &str = "Добавьте описани�
 // Заметка: метрики (базовые точки при zoom = 1)
 // ----------------------------------------------------------------------
 
-pub(crate) const NOTE_PAD_X: f32 = 14.0;
 pub(crate) const NOTE_PAD_TOP: f32 = 12.0;
 pub(crate) const NOTE_PAD_BOTTOM: f32 = 10.0;
 pub(crate) const NOTE_TITLE_PAD_Y: f32 = 1.0;
@@ -47,7 +47,11 @@ pub(crate) const NOTE_BODY_PAD_Y: f32 = 3.0;
 pub(crate) const NOTE_FOOTER_MARGIN_TOP: f32 = 8.0;
 pub(crate) const NOTE_FOOTER_PAD_TOP: f32 = 7.0;
 pub(crate) const NOTE_FOOTER_BORDER: f32 = 1.0;
-pub(crate) const NOTE_TEXT_WIDTH: f32 = NOTE_WIDTH - NOTE_PAD_X * 2.0;
+
+/// Ширина текстовой области заметки в мировых px с учётом `note_width(note)`.
+pub(crate) fn note_text_width(note: &Note) -> f32 {
+    (note_width(note) - 2.0 * NOTE_PAD_X).max(1.0)
+}
 
 /// Смещение поля заголовка заметки от верха карточки (базовые точки).
 pub(crate) fn note_title_top_offset() -> f32 {
@@ -65,24 +69,143 @@ pub(crate) fn note_body_top_offset() -> f32 {
     note_title_top_offset() + note_title_box_height() + NOTE_TITLE_MARGIN_BOTTOM
 }
 
-/// Высота текстовой части заметки при данном масштабе (минимум 44 базовых px).
-pub(crate) fn note_body_box_height(ctx: &Context, note: &Note, zoom: f32) -> f32 {
+/// Разбитый на строки текст тела заметки в мировом масштабе (zoom = 1.0).
+///
+/// Переносы вычисляются один раз по ширине карточки в мировых единицах, поэтому
+/// число строк и высота карточки не зависят от текущего zoom.
+pub(crate) struct NoteBodyText {
+    /// Строки тела без символов перевода строки (для построчной отрисовки).
+    pub lines: Vec<String>,
+    /// Число строк тела (0 для пустого текста).
+    pub line_count: usize,
+    /// Высота поля текста в мировых px (с учётом `NOTE_MIN_TEXT_HEIGHT`).
+    pub body_box_world: f32,
+}
+
+/// Высота одной строки тела заметки в мировых px (12.0 × 1.52 = 18.24).
+pub(crate) fn note_body_line_height_world() -> f32 {
+    let style = TextRole::NoteBody.style();
+    style.base_size * style.line_height
+}
+
+/// Высота поля текста в мировых px по числу строк (с минимумом).
+fn note_body_box_world_for_lines(line_count: usize) -> f32 {
+    (line_count as f32 * note_body_line_height_world() + 2.0 * NOTE_BODY_PAD_Y)
+        .max(NOTE_MIN_TEXT_HEIGHT)
+}
+
+/// Текстовая ширина для полной ширины карточки `width`.
+fn note_body_text_width_for_width(width: f32) -> f32 {
+    (width - 2.0 * NOTE_PAD_X).max(1.0)
+}
+
+/// Число строк тела по galley в мировом масштабе, без сборки строк.
+fn note_body_line_count_for_text(ctx: &Context, text: &str, text_width: f32) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let galley = text::layout_text(
+        ctx,
+        text,
+        TextRole::NoteBody.style(),
+        1.0,
+        egui::Color32::WHITE,
+        TextWrap {
+            max_width: text_width,
+            max_lines: None,
+            break_anywhere: true,
+        },
+    );
+    galley.rows.len().max(1)
+}
+
+/// Требуемая высота ТЕЛА заметки в мировых px для текста `text` и полной
+/// ширины карточки `width` (без сборки строк: только число строк galley).
+pub(crate) fn note_body_required_height_world_for_text(
+    ctx: &Context,
+    text: &str,
+    width: f32,
+) -> f32 {
+    let line_count =
+        note_body_line_count_for_text(ctx, text, note_body_text_width_for_width(width));
+    note_body_box_world_for_lines(line_count)
+}
+
+/// Полная требуемая высота карточки (хром + тело) в мировых px для текста и
+/// ширины `width`; оптимизированный height-only путь без сборки строк.
+pub(crate) fn note_required_height_world_for_text(ctx: &Context, text: &str, width: f32) -> f32 {
+    note_chrome_height() + note_body_required_height_world_for_text(ctx, text, width)
+}
+
+/// Строки тела заметки в мировом масштабе (zoom = 1.0) по её текущей ширине.
+pub(crate) fn note_body_lines(ctx: &Context, note: &Note) -> Vec<String> {
     if note.text.is_empty() {
-        return NOTE_MIN_TEXT_HEIGHT * zoom;
+        return Vec::new();
     }
     let galley = text::layout_text(
         ctx,
         &note.text,
         TextRole::NoteBody.style(),
-        zoom,
+        1.0,
         egui::Color32::WHITE,
         TextWrap {
-            max_width: NOTE_TEXT_WIDTH,
+            max_width: note_text_width(note),
             max_lines: None,
             break_anywhere: true,
         },
     );
-    (galley.size().y + 2.0 * NOTE_BODY_PAD_Y * zoom).max(NOTE_MIN_TEXT_HEIGHT * zoom)
+    let chars: Vec<char> = note.text.chars().collect();
+    let mut lines: Vec<String> = Vec::with_capacity(galley.rows.len().max(1));
+    let mut cursor = 0usize;
+    for row in &galley.rows {
+        let count = row.char_count_including_newline().0;
+        let end = (cursor + count).min(chars.len());
+        let mut line: String = chars[cursor..end].iter().collect();
+        if line.ends_with('\n') {
+            line.pop();
+        }
+        lines.push(line);
+        cursor = end;
+    }
+    if cursor < chars.len() {
+        let rest: String = chars[cursor..].iter().collect();
+        for (index, part) in rest.split('\n').enumerate() {
+            if index == 0
+                && let Some(last) = lines.last_mut()
+            {
+                last.push_str(part);
+            } else {
+                lines.push(part.to_owned());
+            }
+        }
+    }
+    if lines.is_empty() {
+        lines.push(note.text.clone());
+    }
+    lines
+}
+
+/// Раскладывает тело заметки в мировом масштабе (zoom = 1.0) и возвращает
+/// строки, их число и высоту поля текста в мировых px.
+pub(crate) fn note_body_text(ctx: &Context, note: &Note) -> NoteBodyText {
+    let lines = note_body_lines(ctx, note);
+    let line_count = lines.len();
+    let body_box_world = note_body_box_world_for_lines(line_count);
+    NoteBodyText {
+        lines,
+        line_count,
+        body_box_world,
+    }
+}
+
+/// Высота поля текста заметки в мировых px (линейно не зависит от zoom).
+pub(crate) fn note_body_box_world(ctx: &Context, note: &Note) -> f32 {
+    note_body_required_height_world_for_text(ctx, &note.text, note_width(note))
+}
+
+/// Высота текстовой части заметки в экранных px при данном масштабе.
+pub(crate) fn note_body_box_height(ctx: &Context, note: &Note, zoom: f32) -> f32 {
+    note_body_box_world(ctx, note) * zoom
 }
 
 /// Высота «хрома» заметки (заголовок, подвал и отступы) без текста (базовые точки).
@@ -103,7 +226,40 @@ pub(crate) fn note_chrome_height() -> f32 {
 
 /// Полная высота карточки заметки в экранных точках при данном масштабе.
 pub(crate) fn note_total_height(ctx: &Context, note: &Note, zoom: f32) -> f32 {
-    note_chrome_height() * zoom + note_body_box_height(ctx, note, zoom)
+    note_effective_height_world(ctx, note) * zoom
+}
+
+/// Явная высота заметки (`note.height`) в мировых px или 0 для авто-высоты.
+fn note_explicit_height(note: &Note) -> f32 {
+    note.height
+        .filter(|height| height.is_finite())
+        .map(|height| height.clamp(MIN_NOTE_HEIGHT, MAX_NOTE_HEIGHT))
+        .unwrap_or(0.0)
+}
+
+/// Эффективная высота карточки в мировых px по высоте поля текста:
+/// `max(required, explicit_height, MIN_NOTE_HEIGHT)`.
+pub(crate) fn note_effective_height_world_with_body(note: &Note, body_box_world: f32) -> f32 {
+    (note_chrome_height() + body_box_world)
+        .max(note_explicit_height(note))
+        .max(MIN_NOTE_HEIGHT)
+}
+
+/// Эффективная высота карточки заметки в мировых px: требуется текстом либо
+/// задана явно (`note.height`), но не меньше `MIN_NOTE_HEIGHT`.
+pub(crate) fn note_effective_height_world(ctx: &Context, note: &Note) -> f32 {
+    note_effective_height_world_with_body(note, note_body_box_world(ctx, note))
+}
+
+/// Высота строки служебной строки заметки в мировых px.
+pub(crate) fn note_footer_line_height_world() -> f32 {
+    let footer = TextRole::NoteFooter.style();
+    footer.base_size * footer.line_height
+}
+
+/// Расстояние от линии-разделителя подвала до нижнего края карточки (мир. px).
+pub(crate) fn note_footer_bottom_inset_world() -> f32 {
+    NOTE_FOOTER_BORDER + NOTE_FOOTER_PAD_TOP + note_footer_line_height_world() + NOTE_PAD_BOTTOM
 }
 
 /// Мировой прямоугольник поля заголовка заметки.
@@ -111,16 +267,29 @@ pub(crate) fn note_title_world_rect(note: &Note) -> WorldRect {
     WorldRect::new(
         note.x + NOTE_PAD_X,
         note.y + note_title_top_offset(),
-        NOTE_TEXT_WIDTH,
+        note_text_width(note),
         note_title_box_height(),
     )
 }
 
-/// Мировой прямоугольник поля текста заметки (низ — по оценке `note_rect`).
-pub(crate) fn note_body_world_rect(note: &Note) -> WorldRect {
+/// Мировой прямоугольник поля текста заметки: низ — по измеренной высоте
+/// `height_world` (если передана) либо по оценке `note_rect`.
+pub(crate) fn note_body_world_rect_with_height(
+    note: &Note,
+    height_world: Option<f32>,
+) -> WorldRect {
     let top = note.y + note_body_top_offset();
-    let bottom = note_rect(note).bottom().max(top + 1.0);
-    WorldRect::new(note.x + NOTE_PAD_X, top, NOTE_TEXT_WIDTH, bottom - top)
+    let bottom = height_world
+        .filter(|height| height.is_finite())
+        .map(|height| note.y + height)
+        .unwrap_or_else(|| note_rect(note).bottom())
+        .max(top + 1.0);
+    WorldRect::new(
+        note.x + NOTE_PAD_X,
+        top,
+        note_text_width(note),
+        bottom - top,
+    )
 }
 
 /// Экранная позиция начала заголовка заметки (совпадает с `title_pos` в `render.rs`).

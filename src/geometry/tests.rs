@@ -78,6 +78,8 @@ fn note(id: &str, x: f32, y: f32, text: &str, z_index: i32) -> Note {
         id: NoteId::from(id),
         x,
         y,
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
         tone: NoteTone::Parchment,
         title: id.to_owned(),
         text: text.to_owned(),
@@ -2809,4 +2811,246 @@ fn reverse_arrow_sits_arrow_gap_from_start_and_points_to_start_for_all_shapes() 
     );
     let (tip, _) = short.reverse_arrow().expect("short reverse arrow");
     assert!(dist(tip, [0.0, 0.0]) <= short.length() * 0.5 + 1e-3);
+}
+
+// ---------------------------------------------------------------------------
+// QA: размеры заметки, ручка ресайза и hit-test
+// ---------------------------------------------------------------------------
+
+#[test]
+fn qa_note_width_height_rect_handle_and_hit_test() {
+    // Ширина: clamp [MIN_NOTE_WIDTH, MAX_NOTE_WIDTH], неконечная — дефолт.
+    let mut sized = note("note-sized", 40.0, 60.0, "коротко", 0);
+    assert_eq!(note_width(&sized), NOTE_DEFAULT_WIDTH);
+    assert_eq!(NOTE_WIDTH, NOTE_DEFAULT_WIDTH);
+    for (raw, expected) in [
+        (50.0_f32, MIN_NOTE_WIDTH),
+        (MIN_NOTE_WIDTH, MIN_NOTE_WIDTH),
+        (320.0, 320.0),
+        (MAX_NOTE_WIDTH, MAX_NOTE_WIDTH),
+        (9_999.0, MAX_NOTE_WIDTH),
+        (f32::NAN, NOTE_DEFAULT_WIDTH),
+        (f32::INFINITY, NOTE_DEFAULT_WIDTH),
+        (f32::NEG_INFINITY, NOTE_DEFAULT_WIDTH),
+    ] {
+        sized.width = raw;
+        assert_eq!(note_width(&sized), expected, "width={raw}");
+    }
+
+    // Явная высота: max(required, explicit, MIN), неконечная игнорируется.
+    let short = note("note-short", 10.0, 20.0, "коротко", 0);
+    let required = NOTE_BASE_HEIGHT + NOTE_MIN_TEXT_HEIGHT;
+    assert_close(
+        note_height(&short),
+        required,
+        1.0e-4,
+        "short required height",
+    );
+    sized = short.clone();
+    sized.height = Some(300.0);
+    assert_close(
+        note_height(&sized),
+        300.0,
+        1.0e-4,
+        "explicit height above required",
+    );
+    sized.height = Some(40.0);
+    assert_close(
+        note_height(&sized),
+        required,
+        1.0e-4,
+        "explicit below required is ignored by max",
+    );
+    sized.height = Some(5_000.0);
+    assert_close(
+        note_height(&sized),
+        MAX_NOTE_HEIGHT,
+        1.0e-4,
+        "explicit height clamps max",
+    );
+    sized.height = Some(f32::NAN);
+    assert_close(
+        note_height(&sized),
+        required,
+        1.0e-4,
+        "non-finite explicit ignored",
+    );
+    sized.height = Some(f32::INFINITY);
+    assert_close(
+        note_height(&sized),
+        required,
+        1.0e-4,
+        "infinite explicit ignored",
+    );
+    assert!(
+        MIN_NOTE_HEIGHT <= required,
+        "minimum card height fits required chrome+text"
+    );
+
+    // Сужение увеличивает требуемую высоту (больше переносов), расширение уменьшает.
+    let long_text = "а".repeat(NOTE_TEXT_CHARS_PER_LINE * 3);
+    let mut long = note("note-long", 0.0, 0.0, &long_text, 0);
+    assert_eq!(note_width(&long), NOTE_DEFAULT_WIDTH);
+    let default_height = note_height(&long);
+    long.width = MIN_NOTE_WIDTH;
+    let narrow_height = note_height(&long);
+    long.width = MAX_NOTE_WIDTH;
+    let wide_height = note_height(&long);
+    assert!(
+        narrow_height > default_height && default_height > wide_height,
+        "narrow={narrow_height}, default={default_height}, wide={wide_height}"
+    );
+
+    // Прямоугольник заметки учитывает width и height (правый нижний угол = max).
+    long.width = 320.0;
+    long.height = Some(260.0);
+    let rect = note_rect(&long);
+    assert_eq!(rect, Rect::new(0.0, 0.0, 320.0, note_height(&long)));
+    assert_close(rect.width, 320.0, 1.0e-4, "width in note_rect");
+    assert_close(rect.height, 260.0, 1.0e-4, "explicit height in note_rect");
+    assert_point_close(rect.max(), [320.0, 260.0], 1.0e-4, "rect max");
+
+    // Канонический горизонтальный отступ текста заметки живёт в model.
+    assert_eq!(NOTE_PAD_X, 14.0);
+    assert_eq!(crate::canvas::layout::NOTE_PAD_X, NOTE_PAD_X);
+}
+
+#[test]
+fn qa_hit_test_with_labels_and_note_heights_uses_measured_note_height() {
+    let mut base = note("note-measured", 100.0, 100.0, "коротко", 0);
+    let note_id = base.id.clone();
+    let atlas = project(Vec::new(), Vec::new(), vec![base.clone()]);
+    let labels = layout_path_labels(&atlas);
+    let estimated_bottom = note_rect(&base).bottom();
+    let measured_height = 320.0_f32;
+    let mut measured = std::collections::HashMap::new();
+    measured.insert(note_id.clone(), measured_height);
+    let below_estimated_inside_measured = [150.0, estimated_bottom + 20.0];
+    assert!(below_estimated_inside_measured[1] < 100.0 + measured_height);
+
+    // Точка ниже оценки, но внутри измеренной карточки: нужна измеренная высота.
+    assert_eq!(
+        hit_test_with_labels(&atlas, below_estimated_inside_measured, None, None, &labels),
+        None,
+        "estimate must miss the lower measured-only part"
+    );
+    assert_eq!(
+        hit_test_with_labels_and_note_heights(
+            &atlas,
+            below_estimated_inside_measured,
+            None,
+            None,
+            &labels,
+            None
+        ),
+        None
+    );
+    assert_eq!(
+        hit_test_with_labels_and_note_heights(
+            &atlas,
+            below_estimated_inside_measured,
+            None,
+            None,
+            &labels,
+            Some(&measured)
+        ),
+        Some(HitTarget::Note {
+            note_id: note_id.clone()
+        }),
+        "measured height must make the lower part hittable"
+    );
+
+    // Внутри оценки попадают оба варианта.
+    for hit in [
+        hit_test_with_labels(&atlas, [150.0, 120.0], None, None, &labels),
+        hit_test_with_labels_and_note_heights(
+            &atlas,
+            [150.0, 120.0],
+            None,
+            None,
+            &labels,
+            Some(&measured),
+        ),
+    ] {
+        assert_eq!(
+            hit,
+            Some(HitTarget::Note {
+                note_id: note_id.clone()
+            })
+        );
+    }
+
+    // За измеренной высотой и за шириной заметки попаданий нет.
+    assert_eq!(
+        hit_test_with_labels_and_note_heights(
+            &atlas,
+            [150.0, 100.0 + measured_height + 1.0],
+            None,
+            None,
+            &labels,
+            Some(&measured)
+        ),
+        None
+    );
+    assert_eq!(
+        hit_test_with_labels_and_note_heights(
+            &atlas,
+            [100.0 + note_width(&base) + 1.0, 120.0],
+            None,
+            None,
+            &labels,
+            Some(&measured)
+        ),
+        None
+    );
+
+    // Неконечная/отсутствующая запись в карте откатывается к оценке note_rect.
+    let mut invalid = std::collections::HashMap::new();
+    invalid.insert(note_id.clone(), f32::NAN);
+    assert_eq!(
+        hit_test_with_labels_and_note_heights(
+            &atlas,
+            below_estimated_inside_measured,
+            None,
+            None,
+            &labels,
+            Some(&invalid)
+        ),
+        None,
+        "NaN measured height must be ignored"
+    );
+    let empty: std::collections::HashMap<NoteId, f32> = std::collections::HashMap::new();
+    assert_eq!(
+        hit_test_with_labels_and_note_heights(
+            &atlas,
+            below_estimated_inside_measured,
+            None,
+            None,
+            &labels,
+            Some(&empty)
+        ),
+        None
+    );
+
+    // Измеренная карта важнее явной (короткой) высоты заметки.
+    base.height = Some(180.0);
+    let explicit_atlas = project(Vec::new(), Vec::new(), vec![base]);
+    let point_between = [150.0, 100.0 + 220.0];
+    assert_eq!(
+        hit_test_with_labels(&explicit_atlas, point_between, None, None, &labels),
+        None,
+        "explicit height 180 (bottom 280) must miss y=320"
+    );
+    assert_eq!(
+        hit_test_with_labels_and_note_heights(
+            &explicit_atlas,
+            point_between,
+            None,
+            None,
+            &labels,
+            Some(&measured)
+        ),
+        Some(HitTarget::Note { note_id }),
+        "measured height 320 must override the stored explicit height"
+    );
 }

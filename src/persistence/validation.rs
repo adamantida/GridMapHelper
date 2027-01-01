@@ -9,6 +9,7 @@ use crate::model::limits::LOCATION_WIDTH_MIN;
 use crate::model::limits::{LOCATION_ASPECT_MAX, LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX};
 use crate::model::limits::{MAX_ANCHORS_PER_LOCATION, MAX_GROUP_NAME_CHARS, MAX_GROUPS};
 use crate::model::limits::{MAX_ATTACH, MAX_ID_CHARS, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS};
+use crate::model::limits::{MAX_NOTE_HEIGHT, MAX_NOTE_WIDTH, MIN_NOTE_HEIGHT, MIN_NOTE_WIDTH};
 use crate::model::limits::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS};
 use crate::model::limits::{MAX_WAYPOINT_ACROSS, MAX_WAYPOINT_ALONG, MIN_ATTACH};
 use crate::model::limits::{MIN_WAYPOINT_ACROSS, MIN_WAYPOINT_ALONG};
@@ -120,6 +121,12 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
         check_text_len("notes.text", &note.text, MAX_TEXT_CHARS)?;
         check_finite("notes.x", note.x)?;
         check_finite("notes.y", note.y)?;
+        if let Some(width) = note.width {
+            check_range("notes.width", width, MIN_NOTE_WIDTH, MAX_NOTE_WIDTH)?;
+        }
+        if let Some(height) = note.height {
+            check_range("notes.height", height, MIN_NOTE_HEIGHT, MAX_NOTE_HEIGHT)?;
+        }
         if let Some(group_id) = &note.group_id
             && !group_ids.contains(group_id.as_str())
         {

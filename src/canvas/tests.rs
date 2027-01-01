@@ -221,6 +221,8 @@ fn demo_project() -> Project {
                 id: NoteId::from("note-1"),
                 x: 30.0,
                 y: 20.0,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Parchment,
                 title: "Слух из таверны".to_owned(),
                 text: "На перевале снова видели огни.".to_owned(),
@@ -236,6 +238,8 @@ fn demo_project() -> Project {
                 id: NoteId::from("note-2"),
                 x: 420.0,
                 y: 330.0,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Ink,
                 title: "Тайна обсерватории".to_owned(),
                 text: "Астроном не отвечает на письма.".to_owned(),
@@ -7130,6 +7134,8 @@ fn qa12_shifted_label_project() -> Project {
             id: NoteId::from("note-block"),
             x: 480.0,
             y: 60.0,
+            width: NOTE_DEFAULT_WIDTH,
+            height: None,
             tone: NoteTone::Parchment,
             title: "Заметка на пути".to_owned(),
             text: "Закрывает середину пути.".to_owned(),
@@ -7384,6 +7390,8 @@ fn qa04_many_locations_project() -> Project {
             id: NoteId::from("note-1"),
             x: 50.0,
             y: 50.0,
+            width: NOTE_DEFAULT_WIDTH,
+            height: None,
             tone: NoteTone::Parchment,
             title: "Заметка".to_owned(),
             text: "Текст заметки.".to_owned(),
@@ -7683,4 +7691,1276 @@ fn note_chrome_height_matches_geometry_estimate_and_redesign_metrics() {
             ),
         1e-3,
     );
+}
+
+// ======================================================================
+// QA: ресайз заметок — геометрия текста/карточки, ручка, ввод, inline
+// ======================================================================
+
+mod note_resize_qa_tests {
+    use super::*;
+    use crate::app::state::DragKind;
+    use crate::canvas::layout;
+    use crate::geometry::note_width;
+    use crate::theme::palette;
+    use egui::Vec2;
+
+    fn qa_note(text: &str) -> Note {
+        Note {
+            id: NoteId::from("note-qa"),
+            x: 40.0,
+            y: 60.0,
+            width: NOTE_DEFAULT_WIDTH,
+            height: None,
+            tone: NoteTone::Parchment,
+            title: "Заголовок заметки".to_owned(),
+            text: text.to_owned(),
+            z_index: 0,
+            group_id: None,
+            attachment: None,
+        }
+    }
+
+    fn qa_single_note_project(note: Note) -> Project {
+        Project {
+            title: "QA заметка".to_owned(),
+            locations: Vec::new(),
+            paths: Vec::new(),
+            notes: vec![note],
+            groups: Vec::new(),
+        }
+    }
+
+    fn qa_visit_shape(shape: &egui::Shape, visit: &mut impl FnMut(&egui::Shape)) {
+        visit(shape);
+        if let egui::Shape::Vec(children) = shape {
+            for child in children {
+                qa_visit_shape(child, visit);
+            }
+        }
+    }
+
+    fn qa_render_shapes(
+        ctx: &Context,
+        viewport: Rect,
+        state: &CanvasRenderState<'_>,
+        textures: &mut TextureCache,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut output = ctx.run_ui(input(), |ui| {
+            render_canvas(ui.painter(), viewport, state, textures);
+        });
+        output.textures_delta.clear();
+        output.shapes
+    }
+
+    /// (text, pos, size, row_count)
+    fn qa_text_infos(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Pos2, Vec2, usize)> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            qa_visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    out.push((
+                        text.galley.text().to_owned(),
+                        text.pos,
+                        text.galley.size(),
+                        text.galley.rows.len(),
+                    ));
+                }
+            });
+        }
+        out
+    }
+
+    fn qa_filled_rects(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> Vec<Rect> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            qa_visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Rect(rect) = shape
+                    && rect.fill == fill
+                {
+                    out.push(rect.rect);
+                }
+            });
+        }
+        out
+    }
+
+    fn qa_lines_of_color(shapes: &[egui::epaint::ClippedShape], color: Color32) -> Vec<[Pos2; 2]> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            qa_visit_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::LineSegment { points, stroke } = shape
+                    && stroke.color == color
+                {
+                    out.push(*points);
+                }
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn qa_note_body_text_wraps_once_in_world_scale_and_height_is_linear_in_zoom() {
+        let ctx = headless_ctx();
+        let text = "Длинный текст заметки, который не помещается в одну строку при ширине по умолчанию и переносится по словам. ".repeat(4)
+            + "\nЖёсткий перенос после новой строки.";
+        let note = qa_note(&text);
+        let body = layout::note_body_text(&ctx, &note);
+        assert!(
+            body.line_count >= 5,
+            "long text must wrap into many lines: {}",
+            body.line_count
+        );
+        assert_eq!(
+            body.lines.len(),
+            body.line_count,
+            "NoteBodyText::lines must contain exactly line_count lines"
+        );
+        assert!(
+            body.lines
+                .iter()
+                .any(|line| line.contains("Жёсткий перенос")),
+            "newlines must survive wrapping: {:?}",
+            body.lines
+        );
+        let line_height = layout::note_body_line_height_world();
+        assert_close(
+            line_height,
+            TextRole::NoteBody.style().line_height_px(1.0),
+            1.0e-6,
+        );
+        let expected_body_box = (body.line_count as f32 * line_height
+            + 2.0 * layout::NOTE_BODY_PAD_Y)
+            .max(crate::geometry::NOTE_MIN_TEXT_HEIGHT);
+        assert_close(body.body_box_world, expected_body_box, 1.0e-3);
+        assert_close(
+            layout::note_body_box_world(&ctx, &note),
+            body.body_box_world,
+            1.0e-6,
+        );
+
+        let chrome = layout::note_chrome_height();
+        let required_world = chrome + body.body_box_world;
+        let effective = layout::note_effective_height_world(&ctx, &note);
+        assert_close(
+            effective,
+            required_world.max(crate::model::MIN_NOTE_HEIGHT),
+            1.0e-3,
+        );
+
+        // Высота линейна по zoom на всём диапазоне 0.35..=2.2 — без скачков.
+        let zooms = [0.35_f32, 0.5, 0.7, 0.85, 1.0, 1.2, 1.5, 1.8, 2.0, 2.2];
+        for zoom in zooms {
+            let total = layout::note_total_height(&ctx, &note, zoom);
+            assert_close(total, effective * zoom, 1.0e-3);
+            assert_close(
+                layout::note_body_box_height(&ctx, &note, zoom),
+                body.body_box_world * zoom,
+                1.0e-3,
+            );
+            // Каждая строка остаётся однострочной галереей без переносов на любом zoom.
+            for line in &body.lines {
+                if line.is_empty() {
+                    continue;
+                }
+                let galley = layout_text(
+                    &ctx,
+                    line,
+                    TextRole::NoteBody.style(),
+                    zoom,
+                    Color32::WHITE,
+                    TextWrap::none(),
+                );
+                assert_eq!(
+                    galley.rows.len(),
+                    1,
+                    "zoom {zoom}: line {line:?} must stay a single row"
+                );
+                assert_eq!(galley.text(), line.as_str());
+            }
+            // Повторный вызов раскладки в мировом масштабе даёт тот же результат.
+            let again = layout::note_body_text(&ctx, &note);
+            assert_eq!(again.lines, body.lines, "zoom {zoom}: wraps must be stable");
+            assert_eq!(again.line_count, body.line_count);
+        }
+        for pair in zooms.windows(2) {
+            let delta = layout::note_total_height(&ctx, &note, pair[1])
+                - layout::note_total_height(&ctx, &note, pair[0]);
+            assert_close(delta, effective * (pair[1] - pair[0]), 1.0e-3);
+        }
+
+        // В отрисованной карточке каждая строка тела рисуется отдельной
+        // однострочной галереей на точной мировой сетке; позиции и число строк
+        // одинаковы на 0.35, 1.0 и 2.2.
+        let project = qa_single_note_project(note.clone());
+        let assets = AssetStore::default();
+        let overlay = CanvasOverlay::new();
+        let viewport = input_viewport();
+        for zoom in [0.35_f32, 1.0, 2.2] {
+            let mut textures = TextureCache::with_budget(1_000_000);
+            let camera = Camera::new(0.0, 0.0, zoom);
+            let state = CanvasRenderState::new(&project, &assets, camera, TabId::new(1), &overlay);
+            let shapes = qa_render_shapes(&ctx, viewport, &state, &mut textures);
+            let infos = qa_text_infos(&shapes);
+            let card = Rect::from_min_size(
+                pos2(note.x * zoom, note.y * zoom),
+                vec2(
+                    note_width(&note) * zoom,
+                    layout::note_total_height(&ctx, &note, zoom),
+                ),
+            );
+            let expected_pos = layout::note_body_screen_pos(card, zoom);
+            let line_height = layout::note_body_line_height_world() * zoom;
+            let non_empty: Vec<(usize, &String)> = body
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| !line.is_empty())
+                .collect();
+            for (index, line) in &non_empty {
+                let expected_y = expected_pos.y + *index as f32 * line_height;
+                let found = infos.iter().any(|(text, pos, _, rows)| {
+                    text == *line
+                        && (pos.x - expected_pos.x).abs() <= 0.6
+                        && (pos.y - expected_y).abs() <= 0.6
+                        && *rows == 1
+                });
+                assert!(
+                    found,
+                    "zoom {zoom}: body line {index} {line:?} must be painted at ({}, {expected_y}); painted: {:?}",
+                    expected_pos.x,
+                    infos
+                        .iter()
+                        .map(|(text, pos, _, rows)| (text.clone(), *pos, *rows))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let mut body_shapes = 0usize;
+            for (text, pos, _, rows) in &infos {
+                if body.lines.iter().any(|line| line == text)
+                    && (pos.x - expected_pos.x).abs() <= 0.6
+                {
+                    assert_eq!(
+                        *rows, 1,
+                        "zoom {zoom}: each body line must be a single-row galley"
+                    );
+                    body_shapes += 1;
+                }
+            }
+            assert_eq!(
+                body_shapes,
+                non_empty.len(),
+                "zoom {zoom}: every non-empty body line must be painted once"
+            );
+
+            // Подвал прижат к нижнему краю и на автовысоте.
+            let colors = palette::note_colors(note.tone);
+            let lines = qa_lines_of_color(&shapes, colors.foot_line);
+            let expected_footer_y = card.bottom() - layout::note_footer_bottom_inset_world() * zoom;
+            assert!(
+                lines.iter().any(|[a, b]| {
+                    (a.y - b.y).abs() <= 0.01
+                        && (a.y - expected_footer_y).abs() <= 0.6
+                        && (a.x - b.x).abs() >= 100.0 * zoom
+                }),
+                "zoom {zoom}: footer divider at {expected_footer_y} not painted: {lines:?}"
+            );
+            // Фон карточки имеет эффективную высоту (не высоту только текста).
+            let cards = qa_filled_rects(&shapes, colors.bg);
+            assert!(
+                cards.iter().any(|rect| {
+                    (rect.left() - card.left()).abs() <= 0.6
+                        && (rect.top() - card.top()).abs() <= 0.6
+                        && (rect.width() - card.width()).abs() <= 0.6
+                        && (rect.height() - card.height()).abs() <= 0.6
+                }),
+                "zoom {zoom}: card background {card:?} not painted, got {cards:?}"
+            );
+        }
+
+        // Явная высота больше требуемой: карточка выше, низ остаётся у подвала.
+        let explicit = effective + 120.0;
+        assert!(explicit <= crate::model::MAX_NOTE_HEIGHT);
+        let mut tall = note.clone();
+        tall.height = Some(explicit);
+        assert_close(
+            layout::note_effective_height_world(&ctx, &tall),
+            explicit,
+            1.0e-3,
+        );
+        for zoom in [0.35_f32, 1.0, 1.37, 2.2] {
+            assert_close(
+                layout::note_total_height(&ctx, &tall, zoom),
+                explicit * zoom,
+                1.0e-3,
+            );
+        }
+        assert_close(
+            layout::note_effective_height_world_with_body(&tall, 200.0),
+            (chrome + 200.0)
+                .max(explicit)
+                .max(crate::model::MIN_NOTE_HEIGHT),
+            1.0e-3,
+        );
+        // Явная высота ниже требуемой не сжимает карточку.
+        let mut short_explicit = note.clone();
+        short_explicit.height = Some(crate::model::MIN_NOTE_HEIGHT);
+        assert_close(
+            layout::note_effective_height_world(&ctx, &short_explicit),
+            required_world.max(crate::model::MIN_NOTE_HEIGHT),
+            1.0e-3,
+        );
+        // layout::note_explicit_height клампится в [MIN_NOTE_HEIGHT, MAX_NOTE_HEIGHT]:
+        // огромная явная высота не раздувает карточку выше 900, крошечная — не сжимает.
+        let mut huge_explicit = note.clone();
+        huge_explicit.height = Some(100_000.0);
+        assert_close(
+            layout::note_effective_height_world(&ctx, &huge_explicit),
+            crate::model::MAX_NOTE_HEIGHT,
+            1.0e-3,
+        );
+        assert_close(
+            layout::note_total_height(&ctx, &huge_explicit, 1.0),
+            crate::model::MAX_NOTE_HEIGHT,
+            1.0e-3,
+        );
+        let mut tiny_explicit = note.clone();
+        tiny_explicit.height = Some(1.0);
+        assert_close(
+            layout::note_effective_height_world(&ctx, &tiny_explicit),
+            required_world.max(crate::model::MIN_NOTE_HEIGHT),
+            1.0e-3,
+        );
+    }
+
+    #[test]
+    fn qa_narrowing_note_width_changes_wraps_and_required_height() {
+        let ctx = headless_ctx();
+        let text = "Переносы строк зависят от ширины карточки заметки и не должны ломаться при изменении ширины. ".repeat(4);
+        let mut narrow = qa_note(&text);
+        narrow.width = crate::model::MIN_NOTE_WIDTH;
+        let mut standard = qa_note(&text);
+        standard.width = NOTE_DEFAULT_WIDTH;
+        let mut wide = qa_note(&text);
+        wide.width = crate::model::MAX_NOTE_WIDTH;
+
+        assert_close(
+            layout::note_text_width(&narrow),
+            MIN_NOTE_WIDTH - 2.0 * layout::NOTE_PAD_X,
+            1.0e-4,
+        );
+        assert_close(
+            layout::note_text_width(&standard),
+            NOTE_DEFAULT_WIDTH - 2.0 * layout::NOTE_PAD_X,
+            1.0e-4,
+        );
+        assert_close(
+            layout::note_text_width(&wide),
+            MAX_NOTE_WIDTH - 2.0 * layout::NOTE_PAD_X,
+            1.0e-4,
+        );
+
+        let narrow_body = layout::note_body_text(&ctx, &narrow);
+        let standard_body = layout::note_body_text(&ctx, &standard);
+        let wide_body = layout::note_body_text(&ctx, &wide);
+        assert!(
+            narrow_body.line_count > standard_body.line_count
+                && standard_body.line_count > wide_body.line_count,
+            "narrow={} standard={} wide={}",
+            narrow_body.line_count,
+            standard_body.line_count,
+            wide_body.line_count
+        );
+        assert_ne!(narrow_body.lines, standard_body.lines);
+        assert_ne!(standard_body.lines, wide_body.lines);
+        assert_eq!(narrow_body.lines.len(), narrow_body.line_count);
+        assert_eq!(standard_body.lines.len(), standard_body.line_count);
+        assert_eq!(wide_body.lines.len(), wide_body.line_count);
+        assert!(narrow_body.body_box_world > standard_body.body_box_world);
+        assert!(standard_body.body_box_world > wide_body.body_box_world);
+        let narrow_len = layout::note_effective_height_world(&ctx, &narrow);
+        let standard_len = layout::note_effective_height_world(&ctx, &standard);
+        let wide_len = layout::note_effective_height_world(&ctx, &wide);
+        assert!(
+            narrow_len > standard_len && standard_len > wide_len,
+            "effective heights: narrow={narrow_len} standard={standard_len} wide={wide_len}"
+        );
+        // Оценка geometry для того же текста тоже растёт при сужении.
+        assert!(crate::geometry::note_height(&narrow) > crate::geometry::note_height(&standard));
+        assert!(crate::geometry::note_height(&standard) > crate::geometry::note_height(&wide));
+    }
+
+    #[test]
+    fn qa_explicit_height_pins_footer_to_bottom_and_keeps_text_at_top() {
+        let ctx = headless_ctx();
+        let mut note = qa_note("Коротко");
+        note.height = Some(320.0);
+        let effective = layout::note_effective_height_world(&ctx, &note);
+        assert_close(effective, 320.0, 1.0e-3);
+        let project = qa_single_note_project(note.clone());
+        let assets = AssetStore::default();
+        let overlay = CanvasOverlay::new();
+        let viewport = input_viewport();
+        let zoom = 1.0_f32;
+        let camera = Camera::new(0.0, 0.0, zoom);
+        let state = CanvasRenderState::new(&project, &assets, camera, TabId::new(1), &overlay);
+        let mut textures = TextureCache::with_budget(1_000_000);
+        let shapes = qa_render_shapes(&ctx, viewport, &state, &mut textures);
+
+        let card = Rect::from_min_size(
+            pos2(note.x * zoom, note.y * zoom),
+            vec2(note_width(&note) * zoom, 320.0 * zoom),
+        );
+        let info = qa_text_infos(&shapes);
+        let (_, text_pos, text_size, _) = info
+            .iter()
+            .find(|(text, ..)| text == "Коротко")
+            .expect("note body must be painted");
+        let expected_body_pos = layout::note_body_screen_pos(card, zoom);
+        assert_close(text_pos.x, expected_body_pos.x, 1.0e-3);
+        assert_close(text_pos.y, expected_body_pos.y, 1.0e-3);
+        assert!(
+            text_pos.y < card.top() + 80.0,
+            "body text must stay anchored to the top, y={}",
+            text_pos.y
+        );
+
+        let colors = palette::note_colors(note.tone);
+        let lines = qa_lines_of_color(&shapes, colors.foot_line);
+        let expected_footer_y = card.bottom() - layout::note_footer_bottom_inset_world() * zoom;
+        let footer = lines
+            .iter()
+            .find(|[a, b]| {
+                (a.y - b.y).abs() <= 0.01
+                    && (a.y - expected_footer_y).abs() <= 0.6
+                    && (a.x - b.x).abs() >= 150.0
+            })
+            .unwrap_or_else(|| {
+                panic!("footer divider must be pinned to the card bottom at {expected_footer_y}: {lines:?}")
+            });
+        let text_bottom = text_pos.y + text_size.y;
+        assert!(
+            footer[0].y - text_bottom > 80.0,
+            "explicit extra height must sit between body and footer: footer={} text_bottom={text_bottom}",
+            footer[0].y
+        );
+
+        // Сравнение с автовысотой: текст сверху там и там, но карточка ниже.
+        let mut auto = note.clone();
+        auto.height = None;
+        let auto_effective = layout::note_effective_height_world(&ctx, &auto);
+        assert!(auto_effective < effective);
+        assert_close(
+            layout::note_total_height(&ctx, &auto, zoom),
+            auto_effective * zoom,
+            1.0e-3,
+        );
+        // Фон карточки нарисован с явной высотой 320.
+        let cards = qa_filled_rects(&shapes, colors.bg);
+        assert!(cards.iter().any(
+            |rect| (rect.height() - 320.0).abs() <= 0.6 && (rect.width() - 236.0).abs() <= 0.6
+        ));
+    }
+
+    #[test]
+    fn qa_note_resize_handle_visible_only_for_selected_note_and_hover_color() {
+        let ctx = headless_ctx();
+        let project = demo_project();
+        let note_2 = project.notes[1].clone();
+        let note_1 = project.notes[0].clone();
+        let assets = AssetStore::default();
+        let viewport = input_viewport();
+        let zoom = 1.0_f32;
+        let camera = Camera::new(0.0, 0.0, zoom);
+
+        let expected_center = pos2(
+            note_2.x + note_width(&note_2),
+            note_2.y + layout::note_effective_height_world(&ctx, &note_2),
+        );
+
+        let mut overlay = CanvasOverlay::new();
+        assert!(
+            !overlay.show_note_resize_handles,
+            "default overlay hides note handles"
+        );
+        overlay.apply_selection(&Selection::Note(note_2.id.clone()), &project);
+        assert!(overlay.show_note_resize_handles);
+        let mut textures = TextureCache::with_budget(1_000_000);
+        let state = CanvasRenderState::new(&project, &assets, camera, TabId::new(1), &overlay);
+        let shapes = qa_render_shapes(&ctx, viewport, &state, &mut textures);
+        let handle_fill = palette().resize_bg;
+        let handles: Vec<Rect> = qa_filled_rects(&shapes, handle_fill)
+            .into_iter()
+            .filter(|rect| {
+                (rect.width() - 10.0).abs() <= 0.5 && (rect.height() - 10.0).abs() <= 0.5
+            })
+            .collect();
+        assert_eq!(
+            handles.len(),
+            1,
+            "only the selected note must show a handle: {handles:?}"
+        );
+        assert_close(handles[0].center().x, expected_center.x, 0.6);
+        assert_close(handles[0].center().y, expected_center.y, 0.6);
+        let note_1_center = pos2(
+            note_1.x + note_width(&note_1),
+            note_1.y + layout::note_effective_height_world(&ctx, &note_1),
+        );
+        assert!(
+            (handles[0].center().x - note_1_center.x).abs() > 1.0
+                || (handles[0].center().y - note_1_center.y).abs() > 1.0,
+            "unselected note must not show a handle"
+        );
+
+        // Hover-цвет ручки.
+        overlay.hover_note_resize_handle = Some(note_2.id.clone());
+        let state = CanvasRenderState::new(&project, &assets, camera, TabId::new(1), &overlay);
+        let shapes = qa_render_shapes(&ctx, viewport, &state, &mut textures);
+        let hover_handles: Vec<Rect> = qa_filled_rects(&shapes, palette().resize_bg_hover)
+            .into_iter()
+            .filter(|rect| {
+                (rect.width() - 10.0).abs() <= 0.5 && (rect.height() - 10.0).abs() <= 0.5
+            })
+            .collect();
+        assert_eq!(
+            hover_handles.len(),
+            1,
+            "hovered note handle must use hover fill: {hover_handles:?}"
+        );
+        assert_close(hover_handles[0].center().x, expected_center.x, 0.6);
+        assert_close(hover_handles[0].center().y, expected_center.y, 0.6);
+        assert!(
+            qa_filled_rects(&shapes, handle_fill)
+                .into_iter()
+                .all(|rect| (rect.width() - 10.0).abs() > 0.5 || (rect.height() - 10.0).abs() > 0.5),
+            "non-hover fill must not remain when hovered"
+        );
+
+        // Другое выделение (локация/группа/multi) скрывает ручку заметки.
+        overlay.hover_note_resize_handle = None;
+        overlay.apply_selection(
+            &Selection::Location(project.locations[0].id.clone()),
+            &project,
+        );
+        assert!(!overlay.show_note_resize_handles);
+        let state = CanvasRenderState::new(&project, &assets, camera, TabId::new(1), &overlay);
+        let shapes = qa_render_shapes(&ctx, viewport, &state, &mut textures);
+        assert!(
+            qa_filled_rects(&shapes, handle_fill)
+                .into_iter()
+                .all(|rect| (rect.width() - 10.0).abs() > 0.5 || (rect.height() - 10.0).abs() > 0.5),
+            "location selection must not show a note handle"
+        );
+        let blocks = HashSet::from([
+            crate::app::state::BlockRef::Note(note_2.id.clone()),
+            crate::app::state::BlockRef::Location(project.locations[0].id.clone()),
+        ]);
+        overlay.apply_selection(&Selection::Multi(blocks), &project);
+        assert!(
+            !overlay.show_note_resize_handles,
+            "multi-selection hides note handle"
+        );
+
+        // CanvasState::apply_to_overlay переносит hover и переопределяет флаг.
+        let mut state = CanvasState::new();
+        state.show_note_resize_handles = Some(false);
+        state.hover.note_resize_handle = Some(note_2.id.clone());
+        let mut overlay = CanvasOverlay::new();
+        overlay.apply_selection(&Selection::Note(note_2.id.clone()), &project);
+        assert!(overlay.show_note_resize_handles);
+        state.apply_to_overlay(&mut overlay);
+        assert!(
+            !overlay.show_note_resize_handles,
+            "Some(false) must override"
+        );
+        assert_eq!(overlay.hover_note_resize_handle, Some(note_2.id.clone()));
+        state.show_note_resize_handles = Some(true);
+        state.apply_to_overlay(&mut overlay);
+        assert!(overlay.show_note_resize_handles);
+        state.show_note_resize_handles = None;
+        overlay.apply_selection(&Selection::Note(note_2.id.clone()), &project);
+        state.apply_to_overlay(&mut overlay);
+        assert!(
+            overlay.show_note_resize_handles,
+            "None must keep overlay selection flag"
+        );
+    }
+
+    #[test]
+    fn qa_note_resize_handle_input_gates_hover_click_drag_clamps_and_esc() {
+        let note_2 = NoteId::from("note-2");
+        let loc_a = LocationId::from("loc-a");
+        let mut tab = input_tab();
+        let note = tab
+            .project
+            .notes
+            .iter()
+            .find(|note| note.id == note_2)
+            .expect("note-2")
+            .clone();
+        assert_eq!(note.x, 420.0);
+        assert_eq!(note.y, 330.0);
+        let handle = [
+            note.x + note_width(&note),
+            note.y + crate::geometry::note_height(&note),
+        ];
+        assert_eq!(
+            handle,
+            [
+                420.0 + NOTE_DEFAULT_WIDTH,
+                330.0 + crate::geometry::note_height(&note)
+            ]
+        );
+        let mut state = CanvasState::new();
+        tab.history.clear();
+
+        // Без выделения ручки нет: hover — обычная заметка.
+        hover_world(&mut tab, &mut state, handle);
+        assert_eq!(state.hover.note_resize_handle, None);
+        assert_eq!(state.hover.note, Some(note_2.clone()));
+        assert_eq!(state.show_note_resize_handles, Some(false));
+
+        // Выбор заметки кликом по телу.
+        click_world(&mut tab, &mut state, [500.0, 360.0], SelectModifiers::NONE);
+        assert_eq!(tab.selection, Selection::Note(note_2.clone()));
+        assert!(tab.inline_edit.is_none());
+        tab.history.clear();
+
+        // Ручка под курсором перехватывает hover и показывает флаг.
+        hover_world(&mut tab, &mut state, handle);
+        assert_eq!(state.hover.note_resize_handle, Some(note_2.clone()));
+        assert_eq!(state.hover.note, None);
+        assert_eq!(state.hover.location, None);
+        assert_eq!(state.show_note_resize_handles, Some(true));
+
+        // Не-Select инструмент: ручки нет, press не начинает ResizeNote.
+        tab.tool = Tool::Hand;
+        hover_world(&mut tab, &mut state, handle);
+        assert_eq!(state.hover.note_resize_handle, None);
+        assert_eq!(state.show_note_resize_handles, Some(false));
+        press_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        assert!(tab.drag.is_none());
+        assert!(matches!(state.capture, Some(PointerCapture::Pan { .. })));
+        release_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        assert!(state.capture.is_none());
+        tab.tool = Tool::Select;
+
+        // Другое выделение: ручка не активна.
+        tab.selection = Selection::Location(loc_a.clone());
+        hover_world(&mut tab, &mut state, handle);
+        assert_eq!(state.hover.note_resize_handle, None);
+        assert_eq!(state.show_note_resize_handles, Some(false));
+        tab.selection = Selection::Note(note_2.clone());
+
+        // Клик по ручке не двигает заметку, не открывает inline и не пишет историю.
+        press_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        assert_eq!(
+            tab.drag.as_ref().expect("resize drag").kind,
+            DragKind::ResizeNote(note_2.clone())
+        );
+        assert!(matches!(
+            state.capture,
+            Some(PointerCapture::Drag { started: false, .. })
+        ));
+        assert!(tab.history.in_transaction());
+        release_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        assert!(tab.drag.is_none());
+        assert!(state.capture.is_none());
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(tab.inline_edit.is_none());
+        assert_eq!(
+            tab.project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2"),
+            &note
+        );
+
+        // Двойной клик по ручке не открывает inline-редактор.
+        let double = CanvasInput::double_click(screen_at(&tab, handle), SelectModifiers::NONE);
+        handle_canvas_input(&mut tab, &mut state, input_viewport(), &double);
+        assert!(
+            tab.inline_edit.is_none(),
+            "double click on handle must not open inline"
+        );
+        assert!(tab.drag.is_none());
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(
+            tab.project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2"),
+            &note
+        );
+
+        // Перетаскивание ручки: суммарная дельта, без дрейфа, одна запись истории.
+        let start_height = crate::geometry::note_height(&note);
+        press_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        assert_close(
+            tab.drag.as_ref().expect("drag").start_height,
+            start_height,
+            1.0e-4,
+        );
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + 100.0, handle[1] + 60.0],
+            SelectModifiers::NONE,
+        );
+        {
+            let resized = tab
+                .project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2");
+            assert_eq!(resized.width, NOTE_DEFAULT_WIDTH + 100.0);
+            assert_close(
+                resized.height.expect("explicit height"),
+                start_height + 60.0,
+                1.0e-2,
+            );
+            assert_eq!((resized.x, resized.y), (note.x, note.y));
+            assert!(
+                resized.height.expect("height") >= crate::geometry::note_height(resized) - 1.0e-2
+            );
+            assert_eq!(tab.selection, Selection::Note(note_2.clone()));
+            assert_eq!(tab.history.undo_len(), 0);
+        }
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + 40.0, handle[1] + 20.0],
+            SelectModifiers::NONE,
+        );
+        {
+            let resized = tab
+                .project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2");
+            assert_eq!(
+                resized.width,
+                NOTE_DEFAULT_WIDTH + 40.0,
+                "total delta, no drift"
+            );
+            assert_close(resized.height.expect("height"), start_height + 20.0, 1.0e-2);
+        }
+        release_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + 40.0, handle[1] + 20.0],
+            SelectModifiers::NONE,
+        );
+        assert!(tab.drag.is_none());
+        assert_eq!(tab.history.undo_len(), 1);
+        let resized_final = tab
+            .project
+            .notes
+            .iter()
+            .find(|n| n.id == note_2)
+            .expect("note-2")
+            .clone();
+        assert!(tab.undo());
+        assert_eq!(
+            tab.project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2"),
+            &note
+        );
+        assert!(tab.redo());
+        assert_eq!(
+            tab.project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2"),
+            &resized_final
+        );
+
+        // Клампы min/max при перетаскивании.
+        let mut tab = input_tab();
+        let mut state = CanvasState::new();
+        tab.selection = Selection::Note(note_2.clone());
+        tab.history.clear();
+        press_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] - 1000.0, handle[1] - 1000.0],
+            SelectModifiers::NONE,
+        );
+        {
+            let resized = tab
+                .project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2");
+            assert_eq!(resized.width, crate::model::MIN_NOTE_WIDTH);
+            let required = crate::geometry::note_height(&Note {
+                width: resized.width,
+                height: None,
+                ..resized.clone()
+            });
+            assert!(crate::geometry::note_height(resized) >= required - 1.0e-2);
+            assert!(resized.height.expect("height") >= required - 1.0e-2);
+        }
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + 5000.0, handle[1] + 5000.0],
+            SelectModifiers::NONE,
+        );
+        {
+            let resized = tab
+                .project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .expect("note-2");
+            assert_eq!(resized.width, crate::model::MAX_NOTE_WIDTH);
+            assert_eq!(resized.height, Some(crate::model::MAX_NOTE_HEIGHT));
+        }
+        release_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + 5000.0, handle[1] + 5000.0],
+            SelectModifiers::NONE,
+        );
+        assert_eq!(tab.history.undo_len(), 1);
+
+        // Esc во время перетаскивания ручки отменяет drag и восстанавливает проект.
+        let mut tab = input_tab();
+        let mut state = CanvasState::new();
+        tab.selection = Selection::Note(note_2.clone());
+        let original = tab.project.clone();
+        tab.history.clear();
+        press_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + 50.0, handle[1] + 30.0],
+            SelectModifiers::NONE,
+        );
+        assert_ne!(tab.project, original);
+        key_input(&mut tab, &mut state, Key::Escape);
+        assert_eq!(tab.project, original);
+        assert!(tab.drag.is_none());
+        assert!(state.capture.is_none());
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(!tab.history.in_transaction());
+    }
+
+    #[test]
+    fn qa_measured_note_heights_drive_handle_hit_test_and_drag_start() {
+        let ctx = headless_ctx();
+        let mut project = demo_project();
+        let note_id = NoteId::from("note-2");
+        let text = "Ш".repeat(300);
+        let index = project
+            .notes
+            .iter()
+            .position(|note| note.id == note_id)
+            .expect("note-2");
+        project.notes[index].text = text.clone();
+        project.notes[index].x = 120.0;
+        project.notes[index].y = 80.0;
+        let note = project.notes[index].clone();
+        let estimated = crate::geometry::note_height(&note);
+        let measured = layout::note_effective_height_world(&ctx, &note);
+        assert!(
+            (measured - estimated).abs() > 2.0 * crate::geometry::RESIZE_HANDLE_RADIUS,
+            "test needs measured != estimated: measured={measured}, estimated={estimated}"
+        );
+
+        let mut tab = menu_tab(project);
+        tab.selection = Selection::Note(note_id.clone());
+        tab.history.clear();
+        let mut state = CanvasState::new();
+        let viewport = input_viewport();
+        let measured_handle = [note.x + note_width(&note), note.y + measured];
+        let estimated_handle = [note.x + note_width(&note), note.y + estimated];
+
+        // Чистый путь использует оценку geometry::note_height.
+        let pointer_est = screen_at(&tab, estimated_handle);
+        handle_canvas_input(
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::hover(pointer_est),
+        );
+        assert_eq!(
+            state.hover.note_resize_handle,
+            Some(note_id.clone()),
+            "pure input must hit the estimated handle"
+        );
+        let pointer_measured = screen_at(&tab, measured_handle);
+        handle_canvas_input(
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::hover(pointer_measured),
+        );
+        assert_eq!(
+            state.hover.note_resize_handle, None,
+            "pure input must not hit the measured-only handle"
+        );
+
+        // Измеренный путь использует measured height для hover и drag.
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::hover(pointer_measured),
+        );
+        assert_eq!(state.hover.note_resize_handle, Some(note_id.clone()));
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::press(pointer_measured, SelectModifiers::NONE),
+        );
+        let session = tab.drag.as_ref().expect("measured resize drag must start");
+        assert_eq!(session.kind, DragKind::ResizeNote(note_id.clone()));
+        assert_close(session.start_height, measured, 1.0e-3);
+        assert!(tab.history.in_transaction());
+
+        let moved_pointer = screen_at(&tab, [measured_handle[0] + 60.0, measured_handle[1] + 40.0]);
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::drag(moved_pointer, SelectModifiers::NONE),
+        );
+        {
+            let resized = tab
+                .project
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .expect("note-2");
+            assert_eq!(resized.width, NOTE_DEFAULT_WIDTH + 60.0);
+            assert_close(resized.height.expect("height"), measured + 40.0, 1.0e-2);
+            assert_eq!((resized.x, resized.y), (note.x, note.y));
+        }
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::release(moved_pointer, SelectModifiers::NONE),
+        );
+        assert!(tab.drag.is_none());
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(
+            tab.project
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .expect("note-2"),
+            &note
+        );
+
+        // RN-01: при сужении и отрицательной dy высота берётся из ИЗМЕРЕННОЙ
+        // требуемой высоты (update_drag_with_note_metrics), а не из оценки.
+        let narrow_width = crate::model::MIN_NOTE_WIDTH;
+        let narrow_required_measured =
+            layout::note_required_height_world_for_text(&ctx, &text, narrow_width);
+        let narrow_required_estimate = crate::geometry::note_height(&Note {
+            width: narrow_width,
+            height: None,
+            ..note.clone()
+        });
+        assert!(
+            narrow_required_measured > narrow_required_estimate + 24.0,
+            "test needs measured required > estimate: measured={narrow_required_measured}, estimate={narrow_required_estimate}"
+        );
+        tab.selection = Selection::Note(note_id.clone());
+        tab.history.clear();
+        let mut state = CanvasState::new();
+        let pointer_measured = screen_at(&tab, measured_handle);
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::press(pointer_measured, SelectModifiers::NONE),
+        );
+        assert_eq!(
+            tab.drag.as_ref().expect("drag").kind,
+            DragKind::ResizeNote(note_id.clone())
+        );
+        let narrow_target = screen_at(
+            &tab,
+            [
+                measured_handle[0] - (NOTE_DEFAULT_WIDTH - narrow_width),
+                measured_handle[1] - 1000.0,
+            ],
+        );
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::drag(narrow_target, SelectModifiers::NONE),
+        );
+        {
+            let resized = tab
+                .project
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .expect("note-2");
+            assert_eq!(resized.width, narrow_width);
+            let height = resized.height.expect("explicit height");
+            assert_close(height, narrow_required_measured, 0.05);
+            assert!(
+                height > narrow_required_estimate + 24.0,
+                "height {height} must follow the measured required height {narrow_required_measured}, not the estimate {narrow_required_estimate}"
+            );
+        }
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::release(narrow_target, SelectModifiers::NONE),
+        );
+        assert!(tab.drag.is_none());
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(
+            tab.project
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .expect("note-2"),
+            &note
+        );
+    }
+
+    #[test]
+    fn qa_inline_geometry_uses_resized_note_width_and_explicit_height() {
+        let ctx = headless_ctx();
+        let mut project = demo_project();
+        let note_id = NoteId::from("note-2");
+        let index = project
+            .notes
+            .iter()
+            .position(|note| note.id == note_id)
+            .expect("note-2");
+        project.notes[index].width = 360.0;
+        project.notes[index].height = Some(320.0);
+        let note = project.notes[index].clone();
+        let effective = layout::note_effective_height_world(&ctx, &note);
+        assert_close(effective, 320.0, 1.0e-3);
+        let viewport = input_viewport();
+        let default_note = Note {
+            width: NOTE_DEFAULT_WIDTH,
+            ..note.clone()
+        };
+
+        for zoom in [0.35_f32, 1.0, 2.2] {
+            let camera = Camera::new(0.0, 0.0, zoom);
+            let inset = inline_editor_inset(zoom);
+            let card = Rect::from_min_size(
+                pos2(note.x * zoom, note.y * zoom),
+                vec2(
+                    note_width(&note) * zoom,
+                    layout::note_total_height(&ctx, &note, zoom),
+                ),
+            );
+            let expected_text_width = (360.0 - 2.0 * layout::NOTE_PAD_X) * zoom + 2.0 * inset;
+
+            // NoteTitle: ширина поля следует новой ширине карточки.
+            let title_target = InlineTarget::NoteTitle(note_id.clone());
+            let title_origin = inline_text_origin(&ctx, &project, camera, viewport, &title_target)
+                .expect("note title origin");
+            let title_rect = inline_text_rect(&ctx, &project, camera, viewport, &title_target)
+                .expect("note title rect");
+            let expected_title_origin = layout::note_title_screen_pos(card, zoom);
+            assert_close(title_origin.x, expected_title_origin.x, 1.0e-3);
+            assert_close(title_origin.y, expected_title_origin.y, 1.0e-3);
+            assert_close(title_rect.min.x + inset, title_origin.x, 1.0e-3);
+            assert_close(title_rect.min.y + inset, title_origin.y, 1.0e-3);
+            assert_close(title_rect.width(), expected_text_width, 1.0e-3);
+            assert_close(
+                title_rect.height(),
+                layout::note_title_box_height() * zoom + 2.0 * inset,
+                1.0e-3,
+            );
+            let default_title_rect = {
+                let mut p = project.clone();
+                p.notes[index] = default_note.clone();
+                inline_text_rect(&ctx, &p, camera, viewport, &title_target).expect("default rect")
+            };
+            assert!(
+                (title_rect.width() - default_title_rect.width()).abs() > 1.0,
+                "resized note inline width must differ from default at zoom {zoom}"
+            );
+
+            // NoteText: позиция сверху (явная высота не сдвигает текст), ширина новая.
+            let text_target = InlineTarget::NoteText(note_id.clone());
+            let body_origin = inline_text_origin(&ctx, &project, camera, viewport, &text_target)
+                .expect("note text origin");
+            let body_rect = inline_text_rect(&ctx, &project, camera, viewport, &text_target)
+                .expect("note text rect");
+            let expected_body_origin = layout::note_body_screen_pos(card, zoom);
+            assert_close(body_origin.x, expected_body_origin.x, 1.0e-3);
+            assert_close(body_origin.y, expected_body_origin.y, 1.0e-3);
+            assert_close(
+                body_origin.y,
+                (note.y + layout::note_body_top_offset() + layout::NOTE_BODY_PAD_Y) * zoom,
+                1.0e-3,
+            );
+            assert_close(body_rect.min.x + inset, body_origin.x, 1.0e-3);
+            assert_close(body_rect.min.y + inset, body_origin.y, 1.0e-3);
+            assert_close(body_rect.width(), expected_text_width, 1.0e-3);
+            let expected_body_height = layout::note_body_box_height(&ctx, &note, zoom)
+                - 2.0 * layout::NOTE_BODY_PAD_Y * zoom
+                + 2.0 * inset;
+            assert_close(body_rect.height(), expected_body_height, 1.0e-3);
+            assert!(
+                body_rect.bottom() <= card.bottom() + inset + 1.0e-3,
+                "inline editor must fit the explicit card height at zoom {zoom}"
+            );
+        }
+
+        // Отрисованный заголовок ресайзнутой заметки совпадает с origin inline.
+        let assets = AssetStore::default();
+        let overlay = CanvasOverlay::new();
+        for zoom in [0.35_f32, 2.2] {
+            let mut textures = TextureCache::with_budget(1_000_000);
+            let camera = Camera::new(0.0, 0.0, zoom);
+            let state = CanvasRenderState::new(&project, &assets, camera, TabId::new(1), &overlay);
+            let shapes = qa_render_shapes(&ctx, viewport, &state, &mut textures);
+            let infos = qa_text_infos(&shapes);
+            let (_, pos, _, _) = infos
+                .iter()
+                .find(|(text, ..)| text == &note.title)
+                .expect("note title must be painted");
+            let title_origin = inline_text_origin(
+                &ctx,
+                &project,
+                camera,
+                viewport,
+                &InlineTarget::NoteTitle(note_id.clone()),
+            )
+            .expect("title origin");
+            assert_close(pos.x, title_origin.x, 1.0e-3);
+            assert_close(pos.y, title_origin.y, 1.0e-3);
+        }
+    }
+
+    #[test]
+    fn qa_measured_note_height_drives_selection_inline_target_and_double_click() {
+        let ctx = headless_ctx();
+        let text = "Ш".repeat(300);
+        let mut note = qa_note(&text);
+        note.id = NoteId::from("note-measured");
+        note.x = 120.0;
+        note.y = 80.0;
+        let note_id = note.id.clone();
+        let project = qa_single_note_project(note.clone());
+        let labels = layout_canvas_labels(&ctx, &project);
+        let estimated = crate::geometry::note_height(&note);
+        let measured = layout::note_effective_height_world(&ctx, &note);
+        assert!(
+            measured > estimated + 24.0,
+            "wide glyphs must need more lines than the estimate: measured={measured}, estimated={estimated}"
+        );
+        // Точка внутри измеренной карточки ниже оценки, в поле тела.
+        let world = [note.x + 40.0, note.y + estimated + 20.0];
+        assert!(world[1] < note.y + measured - 2.0);
+        let expected_target = InlineTarget::NoteText(note.id.clone());
+        let mut heights = std::collections::HashMap::new();
+        heights.insert(note.id.clone(), measured);
+        assert_eq!(
+            inline_target_at_world_with_note_heights(&project, world, &labels, Some(&heights)),
+            Some(expected_target.clone())
+        );
+        assert_eq!(
+            inline_target_at_world_with_note_heights(&project, world, &labels, None),
+            None,
+            "estimate must not reach below the estimated note rect"
+        );
+        assert_eq!(inline_target_at_world(&project, world, &labels), None);
+
+        let viewport = input_viewport();
+        // Чистый путь (оценка) не выбирает заметку в этой точке.
+        let mut tab = menu_tab(project.clone());
+        let mut state = CanvasState::new();
+        tab.history.clear();
+        let pointer = screen_at(&tab, world);
+        handle_canvas_input(
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::click(pointer, SelectModifiers::NONE),
+        );
+        assert!(
+            !matches!(tab.selection, Selection::Note(_)),
+            "pure path must not select the measured-only region: {:?}",
+            tab.selection
+        );
+        // Чистый double-click не открывает inline в этой точке.
+        tab.selection = Selection::Note(note_id.clone());
+        let mut state = CanvasState::new();
+        handle_canvas_input(
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::double_click(pointer, SelectModifiers::NONE),
+        );
+        assert!(
+            tab.inline_edit.is_none(),
+            "pure path must not open inline below the estimated rect"
+        );
+        let _ = crate::app::actions::cancel_inline_edit(&mut tab);
+        tab.selection = Selection::None;
+        tab.history.clear();
+
+        // Измеренный путь выбирает заметку и открывает NoteText по двойному клику.
+        let mut state = CanvasState::new();
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::click(pointer, SelectModifiers::NONE),
+        );
+        assert_eq!(
+            tab.selection,
+            Selection::Note(note_id.clone()),
+            "measured path must select the note in its lower measured region"
+        );
+        assert!(tab.inline_edit.is_none());
+        assert_eq!(tab.history.undo_len(), 0);
+        handle_canvas_input_with_measured_labels(
+            &ctx,
+            &mut tab,
+            &mut state,
+            viewport,
+            &CanvasInput::double_click(pointer, SelectModifiers::NONE),
+        );
+        assert_eq!(
+            tab.inline_edit.as_ref().map(|edit| edit.target.clone()),
+            Some(expected_target),
+            "double click in measured body must open NoteText inline"
+        );
+        let _ = crate::app::actions::cancel_inline_edit(&mut tab);
+        assert!(tab.inline_edit.is_none());
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.project, project);
+    }
 }

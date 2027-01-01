@@ -21,9 +21,8 @@ use crate::assets::AssetStore;
 use crate::canvas::text::{self, TextRole, TextWrap};
 use crate::canvas::texture_cache::{TextureCache, VISIBILITY_MARGIN_WORLD};
 use crate::geometry::base::{
-    DEFAULT_BEND, NOTE_WIDTH, Rect as WorldRect, anchor_world_pos, anchor_world_pos_by_id,
-    cubic_curve, location_card_rect, location_frame_rect, location_image_rect,
-    resize_handle_center,
+    DEFAULT_BEND, Rect as WorldRect, anchor_world_pos, anchor_world_pos_by_id, cubic_curve,
+    location_card_rect, location_frame_rect, location_image_rect, note_width, resize_handle_center,
 };
 use crate::geometry::camera::Camera;
 use crate::geometry::labels::{
@@ -42,8 +41,7 @@ use crate::theme::palette::{
 
 use super::layout::{
     self, LOCATION_TITLE_PLACEHOLDER, NOTE_BODY_PLACEHOLDER, NOTE_FOOTER_BORDER,
-    NOTE_FOOTER_MARGIN_TOP, NOTE_FOOTER_PAD_TOP, NOTE_PAD_X, NOTE_TEXT_WIDTH,
-    NOTE_TITLE_PLACEHOLDER, label_part_widths, note_body_box_height, note_total_height,
+    NOTE_FOOTER_PAD_TOP, NOTE_PAD_X, NOTE_TITLE_PLACEHOLDER, label_part_widths, note_total_height,
 };
 
 // ----------------------------------------------------------------------
@@ -146,6 +144,8 @@ pub struct CanvasOverlay {
     pub hover_anchor: Option<AnchorId>,
     /// Ручка ресайза под курсором.
     pub hover_resize_handle: Option<LocationId>,
+    /// Ручка ресайза заметки под курсором.
+    pub hover_note_resize_handle: Option<NoteId>,
     /// Waypoint-маркер под курсором: `(путь, индекс точки)`.
     pub hover_waypoint: Option<(PathId, usize)>,
     /// Черновик пути.
@@ -154,6 +154,8 @@ pub struct CanvasOverlay {
     pub marquee: Option<WorldRect>,
     /// Показывать ручки ресайза у выбранных локаций (инструмент выбора).
     pub show_resize_handles: bool,
+    /// Показывать ручку ресайза у выбранной заметки (одиночное выделение).
+    pub show_note_resize_handles: bool,
 }
 
 impl CanvasOverlay {
@@ -175,6 +177,7 @@ impl CanvasOverlay {
         self.selected_anchor = None;
         self.selected_group = None;
         self.multi_select = false;
+        self.show_note_resize_handles = false;
         match selection {
             Selection::None => {}
             Selection::Location(id) => {
@@ -195,6 +198,7 @@ impl CanvasOverlay {
             }
             Selection::Note(id) => {
                 self.selected_notes.insert(id.clone());
+                self.show_note_resize_handles = true;
             }
             Selection::Group(id) => {
                 self.selected_group = Some(id.clone());
@@ -439,7 +443,7 @@ pub fn render_canvas(
     }
     draw_waypoints(&painter, view, state.project, state.overlay, &mut info);
     draw_anchors(&painter, view, state.project, state.overlay, &mut info);
-    draw_resize_handles(&painter, view, state.project, state.overlay);
+    draw_resize_handles(&painter, ctx, view, state.project, state.overlay);
 
     info
 }
@@ -561,7 +565,7 @@ fn label_obstacles_measured(ctx: &Context, project: &Project) -> Vec<WorldRect> 
         obstacles.push(WorldRect::new(
             note.x,
             note.y,
-            NOTE_WIDTH,
+            note_width(note),
             note_total_height(ctx, note, 1.0),
         ));
     }
@@ -926,10 +930,10 @@ fn draw_plaque(painter: &Painter, layout: &PlaqueLayout, zoom: f32) {
 // ----------------------------------------------------------------------
 
 fn note_card_screen_rect(ctx: &Context, view: ViewTransform, note: &Note) -> Rect {
-    let height = note_total_height(ctx, note, view.zoom());
+    let zoom = view.zoom();
     Rect::from_min_size(
         view.pos([note.x, note.y]),
-        vec2(NOTE_WIDTH * view.zoom(), height),
+        vec2(note_width(note) * zoom, note_total_height(ctx, note, zoom)),
     )
 }
 
@@ -945,11 +949,18 @@ fn draw_note(
     let meta = palette::note_meta(note.tone);
     let zoom = view.zoom();
     let ctx = painter.ctx();
-    let rect = note_card_screen_rect(ctx, view, note);
+    let body_layout = layout::note_body_text(ctx, note);
+    let height_world =
+        layout::note_effective_height_world_with_body(note, body_layout.body_box_world);
+    let rect = Rect::from_min_size(
+        view.pos([note.x, note.y]),
+        vec2(note_width(note) * zoom, height_world * zoom),
+    );
     let radius = NOTE_RADIUS * zoom;
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
+    let text_width = layout::note_text_width(note);
 
     painter.rect_filled(rect, radius, colors.bg);
     draw_note_stripe(painter, rect, radius, zoom, colors.stripe);
@@ -969,6 +980,9 @@ fn draw_note(
 
     let content_left = rect.left() + NOTE_PAD_X * zoom;
     let content_right = rect.right() - NOTE_PAD_X * zoom;
+    // Подвал прижат к нижнему краю карточки (при явной высоте лишнее
+    // пространство остаётся между текстом и подвалом).
+    let footer_top = rect.bottom() - layout::note_footer_bottom_inset_world() * zoom;
 
     // Заголовок (одна строка с многоточием).
     let title_style = TextRole::NoteTitle.style();
@@ -990,50 +1004,52 @@ fn draw_note(
         title_style,
         zoom,
         title_color,
-        TextWrap {
-            max_width: NOTE_TEXT_WIDTH,
-            max_lines: Some(1),
-            break_anywhere: true,
-        },
+        TextWrap::clamped(text_width, 1),
     );
     painter.galley(title_pos, title, title_color);
 
-    // Текст заметки (автовысота, минимум 44 px в базовых точках).
-    let body_top = rect.top() + layout::note_body_top_offset() * zoom;
-    let body_box_height = note_body_box_height(ctx, note, zoom);
+    // Текст заметки: строки посчитаны в мировом масштабе, каждая строка
+    // рисуется отдельной однострочной galley с шагом line_height_world * zoom,
+    // чтобы округление высоты строк не накапливалось и текст не заходил на
+    // подвал (область тела дополнительно обрезается по body_box/footer).
     let body_pos = layout::note_body_screen_pos(rect, zoom);
-    if note.text.is_empty() {
+    if body_layout.line_count == 0 {
         let placeholder = text::layout_text(
             ctx,
             NOTE_BODY_PLACEHOLDER,
             TextRole::NoteBody.style(),
             zoom,
             colors.muted,
-            TextWrap {
-                max_width: NOTE_TEXT_WIDTH,
-                max_lines: Some(1),
-                break_anywhere: true,
-            },
+            TextWrap::clamped(text_width, 1),
         );
         painter.galley(body_pos, placeholder, colors.muted);
     } else {
-        let body = text::layout_text(
-            ctx,
-            &note.text,
-            TextRole::NoteBody.style(),
-            zoom,
-            colors.ink,
-            TextWrap {
-                max_width: NOTE_TEXT_WIDTH,
-                max_lines: None,
-                break_anywhere: true,
-            },
+        let line_height = layout::note_body_line_height_world() * zoom;
+        let body_clip = Rect::from_min_max(
+            pos2(
+                rect.left() + NOTE_PAD_X * zoom,
+                rect.top() + layout::note_body_top_offset() * zoom,
+            ),
+            pos2(rect.right() - NOTE_PAD_X * zoom, footer_top),
         );
-        painter.galley(body_pos, body, colors.ink);
+        let body_painter = painter.with_clip_rect(painter.clip_rect().intersect(body_clip));
+        for (index, line) in body_layout.lines.iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let line_pos = pos2(body_pos.x, body_pos.y + index as f32 * line_height);
+            let galley = text::layout_text(
+                ctx,
+                line,
+                TextRole::NoteBody.style(),
+                zoom,
+                colors.ink,
+                TextWrap::none(),
+            );
+            body_painter.galley(line_pos, galley, colors.ink);
+        }
     }
 
-    // Подвал: разделитель, индикатор привязки/подсказка слева и тон справа.
-    let footer_top = body_top + body_box_height + NOTE_FOOTER_MARGIN_TOP * zoom;
     painter.line_segment(
         [
             pos2(content_left, footer_top),
@@ -1042,7 +1058,7 @@ fn draw_note(
         Stroke::new(1.0 * zoom, colors.foot_line),
     );
     let footer_style = TextRole::NoteFooter.style();
-    let footer_height = footer_style.base_size * footer_style.line_height * zoom;
+    let footer_height = layout::note_footer_line_height_world() * zoom;
     let footer_text_top = footer_top + (NOTE_FOOTER_BORDER + NOTE_FOOTER_PAD_TOP) * zoom;
     let footer_center_y = footer_text_top + footer_height * 0.5;
 
@@ -1546,19 +1562,28 @@ fn draw_anchor(painter: &Painter, center: Pos2, zoom: f32, visual: AnchorVisual)
 
 fn draw_resize_handles(
     painter: &Painter,
+    ctx: &Context,
     view: ViewTransform,
     project: &Project,
     overlay: &CanvasOverlay,
 ) {
-    if !overlay.show_resize_handles {
-        return;
-    }
     let zoom = view.zoom();
-    for location in &project.locations {
-        if overlay.selected_locations.contains(&location.id) {
-            let hovered = overlay.hover_resize_handle.as_ref() == Some(&location.id);
-            let center = view.pos(resize_handle_center(location));
-            draw_resize_handle(painter, center, zoom, hovered);
+    if overlay.show_resize_handles {
+        for location in &project.locations {
+            if overlay.selected_locations.contains(&location.id) {
+                let hovered = overlay.hover_resize_handle.as_ref() == Some(&location.id);
+                let center = view.pos(resize_handle_center(location));
+                draw_resize_handle(painter, center, zoom, hovered);
+            }
+        }
+    }
+    if overlay.show_note_resize_handles {
+        for note in &project.notes {
+            if overlay.selected_notes.contains(&note.id) {
+                let rect = note_card_screen_rect(ctx, view, note);
+                let hovered = overlay.hover_note_resize_handle.as_ref() == Some(&note.id);
+                draw_resize_handle(painter, rect.right_bottom(), zoom, hovered);
+            }
         }
     }
 }

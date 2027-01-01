@@ -36,8 +36,7 @@ pub use save_dialog::{
 };
 pub use top_bar::{TOP_BAR_HEIGHT, save_state_label, show_top_bar, status_kind, status_text};
 pub use window_chrome::{
-    CHROME_HEIGHT, ChromeAction, GITHUB_URL, github_available, projects_dir, show_resize_borders,
-    window_chrome, window_title,
+    CHROME_HEIGHT, ChromeAction, projects_dir, show_resize_borders, window_chrome, window_title,
 };
 
 /// Русская форма множественного числа для числа `n`.

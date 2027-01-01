@@ -13,8 +13,8 @@ use crate::assets::{AssetStore, asset_id_for_bytes, encode_data_url, insert_imag
 use crate::geometry::Camera;
 use crate::model::{
     Anchor, AnchorId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, Group, GroupColor, GroupId, Location,
-    LocationId, Note, NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind, PathRouting,
-    PathShape, Project, Viewport,
+    LocationId, NOTE_DEFAULT_WIDTH, Note, NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind,
+    PathRouting, PathShape, Project, Viewport,
 };
 
 /// Заголовок демо-атласа.
@@ -193,6 +193,8 @@ pub fn demo_project() -> Project {
                 id: NoteId::from(DEMO_RUMOR_NOTE_ID),
                 x: rumor_x,
                 y: rumor_y,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Parchment,
                 title: "Слух из таверны".to_owned(),
                 text: "На перевале снова видели огни. Старый тракт перекрыт до рассвета — караван задержится на два дня.".to_owned(),
@@ -208,6 +210,8 @@ pub fn demo_project() -> Project {
                 id: NoteId::from(DEMO_SECRET_NOTE_ID),
                 x: 224.0,
                 y: 188.0,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Ink,
                 title: "Тайна обсерватории".to_owned(),
                 text: "Астроном не отвечает на письма. В гавани его ждут к полнолунию — и платят золотом.".to_owned(),

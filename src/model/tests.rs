@@ -187,6 +187,8 @@ fn sample_note() -> Note {
         id: NoteId::from("note-rumor"),
         x: -604.0,
         y: 96.0,
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
         tone: NoteTone::Ink,
         title: "Слух из таверны".to_owned(),
         text: "В порту видели корабль без флага.".to_owned(),

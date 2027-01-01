@@ -103,6 +103,8 @@ fn sample_project() -> Project {
                 id: note_id("note-1"),
                 x: 30.0,
                 y: 20.0,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Parchment,
                 title: "Слух из таверны".to_owned(),
                 text: "Текст заметки.".to_owned(),
@@ -114,6 +116,8 @@ fn sample_project() -> Project {
                 id: note_id("note-2"),
                 x: 400.0,
                 y: 300.0,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Ink,
                 title: "Свободная заметка".to_owned(),
                 text: "Текст.".to_owned(),
@@ -246,6 +250,8 @@ fn max_notes_project() -> Project {
             id: NoteId::from(format!("note-max-{index}")),
             x: 0.0,
             y: 0.0,
+            width: NOTE_DEFAULT_WIDTH,
+            height: None,
             tone: NoteTone::Parchment,
             title: "Заметка".to_owned(),
             text: String::new(),
@@ -539,6 +545,7 @@ fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
         dx: 1.0,
         dy: 2.0,
         moved: true,
+        start_height: 0.0,
     });
     tab.inline_edit = Some(InlineEdit {
         target: InlineTarget::PathName(path_id("way-1")),
@@ -565,6 +572,7 @@ fn tab_undo_and_redo_reset_transient_state_and_prune_references() {
         dx: 0.0,
         dy: 0.0,
         moved: false,
+        start_height: 0.0,
     });
     tab.inline_edit = Some(InlineEdit {
         target: InlineTarget::NoteTitle(note_id("note-1")),
@@ -3232,6 +3240,7 @@ fn begin_drag_waypoint_requires_over_and_non_curved_shape() {
         dx: 0.0,
         dy: 0.0,
         moved: false,
+        start_height: 0.0,
     });
     let before = tab.project.clone();
     assert!(!update_drag(&mut tab, 10.0, 5.0));
@@ -4251,7 +4260,7 @@ mod task11_app_tests {
     use crate::persistence::{read_project_file, write_project_file};
     use crate::routes::{RouteGraph, alternative_routes};
     use crate::ui::{
-        ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest, RouteTab,
+        ChromeAction, ConfirmChoice, ErrorDialog, InspectorDeleteRequest, RouteTab,
         SaveDialogAction, SaveDialogError, SaveDialogState, SaveMode, SaveTarget,
         check_target_not_open_elsewhere, plan_save, plan_save_for_tabs, show_save_dialog,
         status_text, window_chrome, window_title,
@@ -4783,18 +4792,6 @@ mod task11_app_tests {
             Some(&dir.path().join("missing.gridmap"))
         );
 
-        app.toasts.clear();
-        app.apply_chrome_action(&ctx, ChromeAction::OpenGithub);
-        if GITHUB_URL.is_some_and(|url| !url.trim().is_empty()) {
-            assert!(app.toasts.is_empty());
-        } else {
-            assert_eq!(
-                app.toasts
-                    .last()
-                    .map(|toast| (toast.kind, toast.message.as_str())),
-                Some((ToastKind::Info, "Репозиторий GitHub пока не настроен"))
-            );
-        }
         assert!(app.error.is_none());
     }
 
@@ -6554,7 +6551,8 @@ mod task11_app_tests {
     fn task11_click_plus(ctx: &Context, tabs: &TabSet, state: &AppUiState) -> ChromeAction {
         let _ = task11_chrome_frame(ctx, tabs, state, task11_screen_input(Vec::new()));
         let _ = task11_chrome_frame(ctx, tabs, state, task11_screen_input(Vec::new()));
-        let target = Pos2::new(1440.0 - 181.0 - 13.0, 19.0);
+        // Только три кнопки окна справа (138 px), «+» центрирована в w-155.
+        let target = Pos2::new(1440.0 - 155.0, 19.0);
         let now = ctx.input(|input| input.time);
         let mut press = task11_screen_input(vec![
             Event::PointerMoved(target),
@@ -9958,5 +9956,389 @@ mod task11_app_tests {
             Rect::from_min_max(pos2(48.0, 80.0), pos2(1080.0, 872.0)),
             "reopened inspector must reserve its width again"
         );
+    }
+}
+
+// ======================================================================
+// QA (ресурсный ресайз заметок): действия, история и отмена
+// ======================================================================
+
+mod note_resize_qa_tests {
+    use super::*;
+
+    fn long_text() -> String {
+        "Длинный текст заметки для проверки переносов и требуемой высоты. ".repeat(10)
+    }
+
+    #[test]
+    fn qa_resize_note_clamps_validates_noop_and_single_history() {
+        let mut tab = self::tab();
+        let id = note_id("note-1");
+        let original = find_note(&tab, "note-1").clone();
+        let original_required = note_height(&original);
+        tab.selection = Selection::Note(id.clone());
+        tab.history.clear();
+
+        // Явный ресайз: ширина и высота меняются, позиция и текст — нет.
+        assert!(resize_note(&mut tab, &id, 360.0, Some(260.0)));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, 360.0);
+            assert_eq!(note.height, Some(260.0));
+            assert_eq!((note.x, note.y), (original.x, original.y));
+            assert_eq!(note.title, original.title);
+            assert_eq!(note.text, original.text);
+            assert_close(note_height(note), 260.0);
+        }
+        assert_eq!(tab.history.undo_len(), 1);
+        assert_eq!(tab.history.redo_len(), 0);
+
+        // Повтор тех же размеров — no-op без записи истории.
+        assert!(!resize_note(&mut tab, &id, 360.0, Some(260.0)));
+        assert_eq!(tab.history.undo_len(), 1);
+
+        // Клампы min/max для ширины и явной высоты.
+        assert!(resize_note(&mut tab, &id, 10.0, Some(10.0)));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, MIN_NOTE_WIDTH);
+            assert_eq!(note.height, Some(MIN_NOTE_HEIGHT));
+            assert!(
+                note_height(note) >= original_required - 1.0e-3,
+                "эффективная высота не ниже требуемой"
+            );
+            assert_close(note_height(note), original_required.max(MIN_NOTE_HEIGHT));
+        }
+        assert_eq!(tab.history.undo_len(), 2);
+
+        assert!(resize_note(&mut tab, &id, 10_000.0, Some(10_000.0)));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, MAX_NOTE_WIDTH);
+            assert_eq!(note.height, Some(MAX_NOTE_HEIGHT));
+            assert_close(note_height(note), MAX_NOTE_HEIGHT);
+        }
+        assert_eq!(tab.history.undo_len(), 3);
+
+        // Явная высота меньше требуемой: карточка всё равно не ниже требуемой.
+        assert!(resize_note(
+            &mut tab,
+            &id,
+            NOTE_DEFAULT_WIDTH,
+            Some(MIN_NOTE_HEIGHT)
+        ));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.height, Some(MIN_NOTE_HEIGHT));
+            assert_close(note_height(note), original_required.max(MIN_NOTE_HEIGHT));
+        }
+        assert_eq!(tab.history.undo_len(), 4);
+
+        // None возвращает автоматическую высоту.
+        assert!(resize_note(&mut tab, &id, NOTE_DEFAULT_WIDTH, None));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, NOTE_DEFAULT_WIDTH);
+            assert_eq!(note.height, None);
+            assert_eq!(*note, original);
+        }
+        assert_eq!(tab.history.undo_len(), 5);
+
+        // Неконечные значения и отсутствующая заметка отклоняются без истории.
+        for (width, height) in [
+            (f32::NAN, None),
+            (f32::INFINITY, None),
+            (f32::NEG_INFINITY, None),
+            (300.0, Some(f32::NAN)),
+            (300.0, Some(f32::INFINITY)),
+            (300.0, Some(f32::NEG_INFINITY)),
+        ] {
+            assert!(
+                !resize_note(&mut tab, &id, width, height),
+                "width={width}, height={height:?} must be rejected"
+            );
+        }
+        assert!(!resize_note(&mut tab, &note_id("missing"), 300.0, None));
+        assert_eq!(tab.history.undo_len(), 5);
+        assert_eq!(*find_note(&tab, "note-1"), original);
+
+        // Undo/Redo — по одной записи на ресайз.
+        assert!(tab.undo());
+        assert_eq!(find_note(&tab, "note-1").height, Some(MIN_NOTE_HEIGHT));
+        assert_eq!(find_note(&tab, "note-1").width, NOTE_DEFAULT_WIDTH);
+        assert_eq!(tab.history.undo_len(), 4);
+        assert_eq!(tab.history.redo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(find_note(&tab, "note-1").width, MAX_NOTE_WIDTH);
+        assert_eq!(find_note(&tab, "note-1").height, Some(MAX_NOTE_HEIGHT));
+        assert!(tab.redo());
+        assert_eq!(find_note(&tab, "note-1").height, Some(MIN_NOTE_HEIGHT));
+        assert!(tab.redo());
+        assert_eq!(*find_note(&tab, "note-1"), original);
+        assert_eq!(tab.history.redo_len(), 0);
+    }
+
+    #[test]
+    fn qa_begin_note_resize_drag_clamps_required_height_and_is_one_history_entry() {
+        let mut tab = self::tab();
+        let id = note_id("note-1");
+        tab.project.notes[0].text = long_text();
+        let original = find_note(&tab, "note-1").clone();
+        let start_height = note_height(&original);
+        let initial_required = note_height(&original);
+        assert_eq!(original.height, None);
+        tab.selection = Selection::Note(id.clone());
+        tab.history.clear();
+
+        assert!(begin_note_resize(&mut tab, &id, start_height));
+        {
+            let session = tab.drag.as_ref().expect("drag session");
+            assert_eq!(session.kind, DragKind::ResizeNote(id.clone()));
+            assert_close(session.start_height, start_height);
+            assert!(!session.moved);
+        }
+        assert!(tab.history.in_transaction());
+
+        // Второй begin во время активного drag отклоняется.
+        assert!(!begin_note_resize(&mut tab, &id, start_height));
+        assert!(!begin_drag(&mut tab, DragKind::ResizeNote(id.clone())));
+
+        // Суммарная дельта: ширина от исходной, высота — от start_height, не ниже требуемой.
+        assert!(update_drag(&mut tab, 100.0, 50.0));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, NOTE_DEFAULT_WIDTH + 100.0);
+            assert_eq!(note.height, Some(start_height + 50.0));
+            assert_eq!((note.x, note.y), (original.x, original.y));
+            let auto = Note {
+                width: note.width,
+                height: None,
+                ..note.clone()
+            };
+            assert!(note_height(note) >= note_height(&auto) - 1.0e-3);
+        }
+        // Повтор с той же суммарной дельтой не накапливает дрейф.
+        assert!(update_drag(&mut tab, 100.0, 50.0));
+        assert_eq!(find_note(&tab, "note-1").width, NOTE_DEFAULT_WIDTH + 100.0);
+        assert_eq!(find_note(&tab, "note-1").height, Some(start_height + 50.0));
+
+        // Сильное сужение: ширина clamp MIN, высота вырастает до требуемой.
+        assert!(update_drag(&mut tab, -10_000.0, -10_000.0));
+        let narrow_required = {
+            let mut auto = original.clone();
+            auto.width = MIN_NOTE_WIDTH;
+            auto.height = None;
+            note_height(&auto)
+        };
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, MIN_NOTE_WIDTH);
+            assert!(
+                note.height.expect("explicit height") >= narrow_required - 1.0e-3,
+                "height {} must be at least required {}",
+                note.height.unwrap(),
+                narrow_required
+            );
+            assert!(
+                narrow_required > initial_required,
+                "narrow note needs more lines"
+            );
+            assert_close(note_height(note), narrow_required);
+        }
+
+        // Сильное расширение/растяжение: клампы MAX_NOTE_WIDTH/MAX_NOTE_HEIGHT.
+        assert!(update_drag(&mut tab, 10_000.0, 10_000.0));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, MAX_NOTE_WIDTH);
+            assert_eq!(note.height, Some(MAX_NOTE_HEIGHT));
+        }
+
+        // Возврат к минимуму: высота снова не ниже требуемой для узкой ширины.
+        assert!(update_drag(&mut tab, -10_000.0, -10_000.0));
+        let final_width = find_note(&tab, "note-1").width;
+        let final_height = find_note(&tab, "note-1").height;
+        assert_eq!(final_width, MIN_NOTE_WIDTH);
+        assert_close(final_height.expect("explicit height"), narrow_required);
+
+        // Конец drag: ровно одна запись истории на всю сессию.
+        assert!(end_drag(&mut tab));
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+        assert_eq!(tab.history.undo_len(), 1);
+        assert_eq!(tab.history.redo_len(), 0);
+
+        assert!(tab.undo());
+        assert_eq!(*find_note(&tab, "note-1"), original);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(tab.redo());
+        assert_eq!(find_note(&tab, "note-1").width, final_width);
+        assert_eq!(find_note(&tab, "note-1").height, final_height);
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(!end_drag(&mut tab), "no active drag after end");
+    }
+
+    #[test]
+    fn qa_begin_note_resize_rejects_invalid_state_and_cancel_restores() {
+        let mut tab = self::tab();
+        let id = note_id("note-1");
+        let original = tab.project.clone();
+        tab.selection = Selection::Note(id.clone());
+        tab.history.clear();
+
+        // Неконечная стартовая высота / отсутствующая заметка / чужой drag.
+        assert!(!begin_note_resize(&mut tab, &id, f32::NAN));
+        assert!(!begin_note_resize(&mut tab, &id, f32::INFINITY));
+        assert!(!begin_note_resize(&mut tab, &note_id("missing"), 120.0));
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Активное inline-редактирование блокирует начало ресайза заметки.
+        assert!(begin_inline_edit(
+            &mut tab,
+            InlineTarget::NoteTitle(id.clone())
+        ));
+        assert!(!begin_note_resize(&mut tab, &id, 120.0));
+        assert!(tab.drag.is_none());
+        assert!(tab.inline_edit.is_some());
+        let _ = cancel_inline_edit(&mut tab);
+        assert!(tab.inline_edit.is_none());
+        assert!(!tab.history.in_transaction());
+
+        // Drag без движения завершается no-op и не пишет историю.
+        let estimated_height = note_height(find_note(&tab, "note-1"));
+        assert!(begin_note_resize(&mut tab, &id, estimated_height));
+        assert!(!end_drag(&mut tab));
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.project, original);
+
+        // Esc/cancel_drag после изменения восстанавливает проект и не пишет историю.
+        assert!(begin_note_resize(&mut tab, &id, estimated_height));
+        assert!(update_drag(&mut tab, 80.0, 40.0));
+        assert_ne!(tab.project, original);
+        assert!(cancel_drag(&mut tab));
+        assert_eq!(tab.project, original);
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.history.redo_len(), 0);
+        assert!(!cancel_drag(&mut tab), "double cancel is a no-op");
+
+        // begin_drag(ResizeNote) тоже работает и берёт стартовую высоту из геометрии.
+        let estimated = note_height(find_note(&tab, "note-1"));
+        assert!(begin_drag(&mut tab, DragKind::ResizeNote(id.clone())));
+        assert_close(tab.drag.as_ref().expect("drag").start_height, estimated);
+        assert!(update_drag(&mut tab, 20.0, 10.0));
+        assert_eq!(find_note(&tab, "note-1").width, NOTE_DEFAULT_WIDTH + 20.0);
+        assert!(cancel_drag(&mut tab));
+        assert_eq!(tab.project, original);
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Отсутствующая заметка в begin_drag отклоняется.
+        assert!(!begin_drag(
+            &mut tab,
+            DragKind::ResizeNote(note_id("missing"))
+        ));
+        assert!(!tab.history.in_transaction());
+    }
+
+    #[test]
+    fn qa_update_drag_with_note_metrics_uses_measured_required_height() {
+        let mut tab = self::tab();
+        let id = note_id("note-1");
+        let project_before = tab.project.clone();
+        let original = find_note(&tab, "note-1").clone();
+        tab.selection = Selection::Note(id.clone());
+        tab.history.clear();
+
+        // Нулевая дельта при измеренной требуемой высоте ниже start_height — no-op:
+        // автоматическая высота Note не превращается в Some.
+        assert!(begin_note_resize(&mut tab, &id, 130.0));
+        let low = |_: &str, _: f32| 100.0_f32;
+        assert!(!update_drag_with_note_metrics(
+            &mut tab,
+            0.0,
+            0.0,
+            Some(&low)
+        ));
+        let note = find_note(&tab, "note-1");
+        assert_eq!(note.height, None, "no-op drag must keep auto height");
+        assert_eq!(note.width, NOTE_DEFAULT_WIDTH);
+        let _ = cancel_drag(&mut tab);
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+
+        // Измеренная метрика: высота = max(start_height + dy, measured_required).
+        assert!(begin_note_resize(&mut tab, &id, 130.0));
+        let calls = std::cell::RefCell::new(Vec::<(String, f32)>::new());
+        let measured = |text: &str, width: f32| -> f32 {
+            calls.borrow_mut().push((text.to_owned(), width));
+            300.0
+        };
+        assert!(update_drag_with_note_metrics(
+            &mut tab,
+            40.0,
+            0.0,
+            Some(&measured)
+        ));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, NOTE_DEFAULT_WIDTH + 40.0);
+            assert_eq!(
+                note.height,
+                Some(300.0),
+                "measured required height 300 must win over start_height 130"
+            );
+        }
+        assert_eq!(
+            calls.borrow().clone(),
+            vec![(original.text.clone(), NOTE_DEFAULT_WIDTH + 40.0)],
+            "metric closure receives the note text and the new width"
+        );
+
+        // start_height + dy = 180 < 300: высота остаётся измеренной требуемой.
+        assert!(update_drag_with_note_metrics(
+            &mut tab,
+            40.0,
+            50.0,
+            Some(&measured)
+        ));
+        assert_eq!(find_note(&tab, "note-1").height, Some(300.0));
+
+        // Суммарная дельта (40, 250): start + 250 = 380 > 300 -> 380.
+        assert!(update_drag_with_note_metrics(
+            &mut tab,
+            40.0,
+            250.0,
+            Some(&measured)
+        ));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, NOTE_DEFAULT_WIDTH + 40.0);
+            assert_eq!(note.height, Some(380.0));
+            assert_eq!((note.x, note.y), (original.x, original.y));
+        }
+        assert!(end_drag(&mut tab));
+        assert_eq!(tab.history.undo_len(), 1);
+        assert!(tab.undo());
+        assert_eq!(*find_note(&tab, "note-1"), original);
+
+        // None делегирует к оценке geometry::note_height (как старый update_drag).
+        assert!(begin_note_resize(&mut tab, &id, 130.0));
+        assert!(update_drag_with_note_metrics(&mut tab, 20.0, 0.0, None));
+        {
+            let note = find_note(&tab, "note-1");
+            assert_eq!(note.width, NOTE_DEFAULT_WIDTH + 20.0);
+            let auto = Note {
+                width: note.width,
+                height: None,
+                ..note.clone()
+            };
+            assert_eq!(note.height, Some(130.0_f32.max(note_height(&auto))));
+        }
+        assert!(cancel_drag(&mut tab));
+        assert_eq!(tab.project, project_before);
+        assert_eq!(tab.history.undo_len(), 0);
     }
 }

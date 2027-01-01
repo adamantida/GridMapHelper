@@ -1266,6 +1266,8 @@ fn large_project(location_count: usize) -> Project {
             id: NoteId::from(format!("note-many-{index:02}")),
             x: 40.0 + index as f32 * 12.0,
             y: 60.0 + index as f32 * 8.0,
+            width: NOTE_DEFAULT_WIDTH,
+            height: None,
             tone,
             title: format!("Заметка {}", index + 1),
             text: format!("Текст заметки номер {}.", index + 1),
@@ -1652,14 +1654,23 @@ fn assert_same_public_route_state(actual: &RouteDialogState, expected: &RouteDia
 }
 
 fn matrix_body_rect(shapes: &[egui::epaint::ClippedShape]) -> Rect {
+    // Высота тела матрицы динамическая (min(rows * 28, доступная высота)),
+    // поэтому ищем залитый p.panel прямоугольник таблицы, а не фикс. 340 px.
+    let panel = palette().panel;
     let mut found = None;
     for clipped in shapes {
         visit_shape(&clipped.shape, &mut |shape| {
             if let egui::Shape::Rect(rect_shape) = shape
-                && (rect_shape.rect.height() - 340.0).abs() < 1.0
+                && rect_shape.fill == panel
+                && rect_shape.rect.height() >= 80.0
                 && rect_shape.rect.width() > 300.0
             {
-                found = Some(rect_shape.rect);
+                let rect = rect_shape.rect;
+                if found.is_none_or(|current: Rect| {
+                    rect.width() * rect.height() > current.width() * current.height()
+                }) {
+                    found = Some(rect);
+                }
             }
         });
     }
@@ -3947,11 +3958,6 @@ mod task11_ui_tests {
             dir.file_name().and_then(|name| name.to_str()),
             Some("GridMapHelper")
         );
-        assert_eq!(
-            github_available(),
-            GITHUB_URL.is_some_and(|url| !url.trim().is_empty())
-        );
-
         let default_action = ChromeAction::default();
         assert_eq!(default_action, ChromeAction::None);
         assert!(!default_action.is_some());
@@ -4626,7 +4632,7 @@ fn redesign_shortcuts_and_about_modals_close_via_esc_backdrop_and_close_button()
         (
             show_shortcuts_dialog as fn(&Context, &mut bool) -> bool,
             "Горячие клавиши",
-            520.0_f32,
+            512.0_f32,
         ),
         (show_about_dialog, "О программе", 400.0),
     ] {
@@ -4805,11 +4811,9 @@ fn redesign_chrome_geometry_close_hover_and_tabs_match_contract() {
         chrome_click(&ctx, pos2(width - 115.0, 16.0), &tabs, &state),
         ChromeAction::Minimize
     );
-    // GitHub button centre is w-157 and «+» centre is w-190 at y=16.
-    let github_hover = input_with_events(vec![Event::PointerMoved(pos2(width - 157.0, 16.0))]);
-    let (_, _) = run_ui_frame(&ctx, github_hover, |ui| window_chrome(ui, &tabs, &state));
+    // Кнопки GitHub в шапке больше нет: «+» центрирована в w-155 (26x26) при y=16.
     assert_eq!(
-        chrome_click(&ctx, pos2(width - 190.0, 16.0), &tabs, &state),
+        chrome_click(&ctx, pos2(width - 155.0, 16.0), &tabs, &state),
         ChromeAction::NewProject
     );
 
@@ -5176,4 +5180,1203 @@ fn regression_save_dialog_text_inputs_keep_inner_padding_values_placeholder_and_
         "disabled field must not use the enabled input background"
     );
     assert_singleline_field_inset(field, pos, size, "save dialog disabled file name");
+}
+
+// ======================================================================
+// QA: ресайз окон/модалок, компактные confirm/error, чистка GitHub
+// ======================================================================
+
+fn qa_modal_area_rect(ctx: &Context, id: &str) -> Rect {
+    ctx.memory(|memory| memory.area_rect(egui::Id::unique(id)))
+        .unwrap_or_else(|| panic!("window/modal {id} must have an area rect"))
+}
+
+fn qa_modal_stored_size(ctx: &Context, id: &str) -> Option<Vec2> {
+    ctx.data(|data| data.get_temp::<Vec2>(egui::Id::unique(id).with("size")))
+}
+
+/// Размер поверхности модалки без рамки/обводки: area_rect включает stroke 1 px
+/// с каждой стороны (+2 px к ширине и высоте).
+fn qa_modal_surface_size(ctx: &Context, id: &str) -> Vec2 {
+    let rect = qa_modal_area_rect(ctx, id);
+    vec2(rect.width() - 2.0, rect.height() - 2.0)
+}
+
+/// Центр ручки 22×22 в правом нижнем углу поверхности (area_rect на 1 px больше
+/// выделенного прямоугольника из-за обводки).
+fn qa_modal_handle_center(rect: Rect) -> Pos2 {
+    rect.max - vec2(12.0, 12.0)
+}
+
+fn qa_send_frame(ctx: &Context, events: Vec<Event>, show: &mut dyn FnMut(&Context)) {
+    let mut input = screen_input_size(1440.0, 900.0);
+    input.events = events;
+    run_ui_cleared(ctx, input, |ui| show(ui.ctx()));
+}
+
+fn qa_frames(ctx: &Context, count: usize, show: &mut dyn FnMut(&Context)) {
+    for _ in 0..count {
+        qa_send_frame(ctx, Vec::new(), show);
+    }
+}
+
+fn qa_click_at(ctx: &Context, pos: Pos2, show: &mut dyn FnMut(&Context)) {
+    qa_send_frame(ctx, vec![Event::PointerMoved(pos)], show);
+    qa_send_frame(
+        ctx,
+        vec![Event::PointerMoved(pos), pointer_button_event(pos, true)],
+        show,
+    );
+    qa_send_frame(
+        ctx,
+        vec![Event::PointerMoved(pos), pointer_button_event(pos, false)],
+        show,
+    );
+    qa_send_frame(ctx, Vec::new(), show);
+}
+
+fn qa_drag_pointer(ctx: &Context, start: Pos2, delta: Vec2, show: &mut dyn FnMut(&Context)) {
+    qa_send_frame(ctx, vec![Event::PointerMoved(start)], show);
+    qa_send_frame(
+        ctx,
+        vec![
+            Event::PointerMoved(start),
+            pointer_button_event(start, true),
+        ],
+        show,
+    );
+    let end = start + delta;
+    qa_send_frame(ctx, vec![Event::PointerMoved(end)], show);
+    qa_send_frame(
+        ctx,
+        vec![Event::PointerMoved(end), pointer_button_event(end, false)],
+        show,
+    );
+    qa_send_frame(ctx, Vec::new(), show);
+}
+
+fn qa_focus_ring_rects(shapes: &[egui::epaint::ClippedShape]) -> Vec<Rect> {
+    let focus = palette().focus_ring;
+    let mut out = Vec::new();
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Rect(rect) = shape
+                && rect.stroke.color == focus
+                && rect.stroke.width >= 1.5
+            {
+                out.push(rect.rect);
+            }
+        });
+    }
+    out
+}
+
+/// Прогоняет Tab, пока фокус-кольцо не окажется на элементе с центром `center`.
+fn qa_focus_by_tab(ctx: &Context, tabs: &TabSet, state: &AppUiState, center: Pos2) -> bool {
+    for _ in 0..80 {
+        let _ = run_ui_frame(
+            ctx,
+            input_with_events(vec![key_event(Key::Tab, Modifiers::NONE)]),
+            |ui| window_chrome(ui, tabs, state),
+        );
+        let (_, frame) = run_ui_frame(ctx, screen_input(), |ui| window_chrome(ui, tabs, state));
+        if qa_focus_ring_rects(&frame.shapes)
+            .iter()
+            .any(|rect| rect.contains(center))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn qa_click_save_dialog_label(
+    ctx: &Context,
+    state: &mut SaveDialogState,
+    tab: &mut AtlasTab,
+    label: &str,
+) -> SaveDialogAction {
+    let _ = run_ui_frame(ctx, screen_input(), |ui| {
+        show_save_dialog(ui.ctx(), state, tab)
+    });
+    let (_, output) = run_ui_frame(ctx, screen_input(), |ui| {
+        show_save_dialog(ui.ctx(), state, tab)
+    });
+    let target = text_shape_positions(&output.shapes)
+        .into_iter()
+        .find(|info| info.text == label)
+        .map(|info| info.pos + info.size * 0.5)
+        .unwrap_or_else(|| panic!("save dialog must paint a «{label}» button"));
+    let now = ctx.input(|input| input.time);
+    let mut press = screen_input();
+    press.time = Some(now + 1.0);
+    press.events = vec![
+        Event::PointerMoved(target),
+        pointer_button_event(target, true),
+    ];
+    let (press_action, _) = run_ui_frame(ctx, press, |ui| show_save_dialog(ui.ctx(), state, tab));
+    assert_eq!(press_action, SaveDialogAction::None);
+    let mut release = screen_input();
+    release.time = Some(now + 1.05);
+    release.events = vec![pointer_button_event(target, false)];
+    let (action, _) = run_ui_frame(ctx, release, |ui| show_save_dialog(ui.ctx(), state, tab));
+    action
+}
+
+#[test]
+fn qa_save_dialog_resize_handle_changes_size_clamps_persists_and_closes() {
+    let ctx = headless_ctx();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = SaveDialogState::default();
+    state.open_for(&tab, &[dir.path().to_path_buf()], None);
+    let id = "gridmap_save_dialog";
+    let default_w = super::save_dialog::SAVE_DIALOG_DEFAULT_WIDTH;
+    let default_h = super::save_dialog::SAVE_DIALOG_DEFAULT_HEIGHT;
+    let min_w = super::save_dialog::SAVE_DIALOG_MIN_WIDTH;
+    let min_h = super::save_dialog::SAVE_DIALOG_MIN_HEIGHT;
+    assert_eq!(default_w, 520.0);
+    assert_eq!(min_w, 420.0);
+    assert_eq!(min_h, 320.0);
+    assert_eq!(
+        default_h, 520.0,
+        "save dialog default height fits pinned notices"
+    );
+    assert!(default_h >= 470.0);
+
+    qa_frames(&ctx, 2, &mut |ctx| {
+        let _ = show_save_dialog(ctx, &mut state, &mut tab);
+    });
+    let rect0 = qa_modal_area_rect(&ctx, id);
+    let size0 = qa_modal_surface_size(&ctx, id);
+    assert!(
+        (size0.x - default_w).abs() <= 0.5,
+        "default save dialog width {} != {default_w}",
+        size0.x
+    );
+    assert!(
+        (size0.y - default_h).abs() <= 0.5,
+        "default save dialog height {} != {default_h}",
+        size0.y
+    );
+    assert_eq!(qa_modal_stored_size(&ctx, id), None);
+
+    // Перетаскивание ручки: размер растёт на 2×delta (модалка центрирована).
+    let start = qa_modal_handle_center(rect0);
+    qa_drag_pointer(&ctx, start, vec2(60.0, 40.0), &mut |ctx| {
+        let _ = show_save_dialog(ctx, &mut state, &mut tab);
+    });
+    let stored1 = qa_modal_stored_size(&ctx, id).expect("handle drag must store size");
+    let expected1 = vec2(default_w + 120.0, default_h + 80.0);
+    assert!(
+        (stored1.x - expected1.x).abs() <= 0.5 && (stored1.y - expected1.y).abs() <= 0.5,
+        "stored size {stored1:?} != {expected1:?} (+2×delta)"
+    );
+    let rect1 = qa_modal_area_rect(&ctx, id);
+    let size1 = qa_modal_surface_size(&ctx, id);
+    assert!(
+        (size1.x - expected1.x).abs() <= 0.5,
+        "surface width {} != {}",
+        size1.x,
+        expected1.x
+    );
+    assert!(
+        (size1.y - expected1.y).abs() <= 0.5,
+        "surface height {} != {}",
+        size1.y,
+        expected1.y
+    );
+    assert!((rect1.center().x - rect0.center().x).abs() <= 1.5);
+    assert!((rect1.center().y - rect0.center().y).abs() <= 1.5);
+
+    // Кламп min: сильное сжатие упирается в 420×320.
+    let start = qa_modal_handle_center(rect1);
+    qa_drag_pointer(&ctx, start, vec2(-2000.0, -2000.0), &mut |ctx| {
+        let _ = show_save_dialog(ctx, &mut state, &mut tab);
+    });
+    let stored_min = qa_modal_stored_size(&ctx, id).expect("min size stored");
+    assert!(
+        (stored_min.x - min_w).abs() <= 0.5 && (stored_min.y - min_h).abs() <= 0.5,
+        "min clamp: {stored_min:?} != ({min_w}, {min_h})"
+    );
+    let rect_min = qa_modal_area_rect(&ctx, id);
+    let size_min = qa_modal_surface_size(&ctx, id);
+    assert!((size_min.x - min_w).abs() <= 0.5);
+    assert!((size_min.y - min_h).abs() <= 0.5);
+    assert!((rect_min.center().x - rect0.center().x).abs() <= 1.5);
+
+    // Небольшой ресайз от минимума и сохранение размера при повторном открытии.
+    let start = qa_modal_handle_center(rect_min);
+    qa_drag_pointer(&ctx, start, vec2(30.0, 20.0), &mut |ctx| {
+        let _ = show_save_dialog(ctx, &mut state, &mut tab);
+    });
+    let persisted = qa_modal_stored_size(&ctx, id).expect("resized size stored");
+    let expected_persisted = vec2(min_w + 60.0, min_h + 40.0);
+    assert!((persisted.x - expected_persisted.x).abs() <= 0.5);
+    assert!((persisted.y - expected_persisted.y).abs() <= 0.5);
+
+    state.close();
+    assert!(!state.open);
+    let _ = run_ui_cleared(&ctx, screen_input(), |ui| {
+        show_save_dialog(ui.ctx(), &mut state, &mut tab)
+    });
+    state.open_for(&tab, &[dir.path().to_path_buf()], None);
+    qa_frames(&ctx, 2, &mut |ctx| {
+        let _ = show_save_dialog(ctx, &mut state, &mut tab);
+    });
+    let reopened = qa_modal_area_rect(&ctx, id);
+    let reopened_size = qa_modal_surface_size(&ctx, id);
+    assert!(
+        (reopened_size.x - persisted.x).abs() <= 0.5
+            && (reopened_size.y - persisted.y).abs() <= 0.5,
+        "reopened dialog must keep stored size {persisted:?}, got {reopened_size:?}"
+    );
+    assert_eq!(qa_modal_stored_size(&ctx, id), Some(persisted));
+
+    // Кламп max: не больше экрана минус 32 px с каждой стороны.
+    let start = qa_modal_handle_center(reopened);
+    qa_drag_pointer(&ctx, start, vec2(4000.0, 4000.0), &mut |ctx| {
+        let _ = show_save_dialog(ctx, &mut state, &mut tab);
+    });
+    let stored_max = qa_modal_stored_size(&ctx, id).expect("max size stored");
+    let expected_max = vec2(1440.0 - 32.0, 900.0 - 32.0);
+    assert!(
+        (stored_max.x - expected_max.x).abs() <= 0.5
+            && (stored_max.y - expected_max.y).abs() <= 0.5,
+        "max clamp: {stored_max:?} != {expected_max:?}"
+    );
+    let rect_max = qa_modal_area_rect(&ctx, id);
+    let size_max = qa_modal_surface_size(&ctx, id);
+    assert!((size_max.x - expected_max.x).abs() <= 0.5);
+    assert!((size_max.y - expected_max.y).abs() <= 0.5);
+    assert!((rect_max.center().x - rect0.center().x).abs() <= 1.5);
+
+    // Esc закрывает увеличенный диалог (возвращает Cancel).
+    let (action, _) = run_ui_frame(&ctx, input_with_events(vec![escape_event()]), |ui| {
+        show_save_dialog(ui.ctx(), &mut state, &mut tab)
+    });
+    assert_eq!(action, SaveDialogAction::Cancel);
+    state.close();
+
+    // Backdrop-клик тоже возвращает Cancel уже после ресайза.
+    state.open_for(&tab, &[dir.path().to_path_buf()], None);
+    qa_frames(&ctx, 2, &mut |ctx| {
+        let _ = show_save_dialog(ctx, &mut state, &mut tab);
+    });
+    let backdrop = pos2(6.0, 6.0);
+    let press = input_with_events(vec![
+        Event::PointerMoved(backdrop),
+        pointer_button_event(backdrop, true),
+    ]);
+    let _ = run_ui_frame(&ctx, press, |ui| {
+        show_save_dialog(ui.ctx(), &mut state, &mut tab)
+    });
+    let release = input_with_events(vec![pointer_button_event(backdrop, false)]);
+    let (action, _) = run_ui_frame(&ctx, release, |ui| {
+        show_save_dialog(ui.ctx(), &mut state, &mut tab)
+    });
+    assert_eq!(action, SaveDialogAction::Cancel);
+}
+
+type QaResizableDialogCase = (
+    fn(&Context, &mut bool) -> bool,
+    &'static str,
+    &'static str,
+    [f32; 2],
+    [f32; 2],
+);
+
+#[test]
+fn qa_shortcuts_and_about_dialogs_resize_clamp_persist_and_close() {
+    let cases: [QaResizableDialogCase; 2] = [
+        (
+            show_shortcuts_dialog,
+            "gridmap_shortcuts_dialog",
+            "Горячие клавиши",
+            super::modals::SHORTCUTS_DIALOG_DEFAULT_SIZE,
+            super::modals::SHORTCUTS_DIALOG_MIN_SIZE,
+        ),
+        (
+            show_about_dialog,
+            "gridmap_about_dialog",
+            "О программе",
+            super::modals::ABOUT_DIALOG_DEFAULT_SIZE,
+            super::modals::ABOUT_DIALOG_MIN_SIZE,
+        ),
+    ];
+    assert_eq!(cases[0].3, [560.0, 360.0]);
+    assert_eq!(cases[0].4, [380.0, 240.0]);
+    assert_eq!(cases[1].3, [448.0, 260.0]);
+    assert_eq!(cases[1].4, [320.0, 180.0]);
+
+    for (show, id, title, default_size, min_size) in cases {
+        let ctx = headless_ctx();
+        let mut open = true;
+        qa_frames(&ctx, 2, &mut |ctx| {
+            show(ctx, &mut open);
+        });
+        let rect0 = qa_modal_area_rect(&ctx, id);
+        let size0 = qa_modal_surface_size(&ctx, id);
+        assert!(
+            (size0.x - default_size[0]).abs() <= 0.5 && (size0.y - default_size[1]).abs() <= 0.5,
+            "{title}: default size {size0:?} != {default_size:?}"
+        );
+        assert_eq!(qa_modal_stored_size(&ctx, id), None);
+
+        // Ручка: +2×delta, центр сохранён.
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(rect0),
+            vec2(40.0, 30.0),
+            &mut |ctx| {
+                show(ctx, &mut open);
+            },
+        );
+        let stored = qa_modal_stored_size(&ctx, id).expect("size stored after drag");
+        let expected = vec2(default_size[0] + 80.0, default_size[1] + 60.0);
+        assert!(
+            (stored.x - expected.x).abs() <= 0.5 && (stored.y - expected.y).abs() <= 0.5,
+            "{title}: stored {stored:?} != {expected:?}"
+        );
+        let rect1 = qa_modal_area_rect(&ctx, id);
+        let size1 = qa_modal_surface_size(&ctx, id);
+        assert!(
+            (size1.x - expected.x).abs() <= 0.5,
+            "{title}: width {}",
+            size1.x
+        );
+        assert!(
+            (size1.y - expected.y).abs() <= 0.5,
+            "{title}: height {}",
+            size1.y
+        );
+        assert!((rect1.center().x - rect0.center().x).abs() <= 1.5);
+        assert!((rect1.center().y - rect0.center().y).abs() <= 1.5);
+
+        // Esc закрывает уже увеличенную модалку.
+        let mut esc = screen_input();
+        esc.events.push(escape_event());
+        let (still, _) = run_ui_frame(&ctx, esc, |ui| show(ui.ctx(), &mut open));
+        assert!(!still && !open, "{title}: Esc must close resized modal");
+
+        // Повторное открытие сохраняет размер из ctx.data.
+        open = true;
+        qa_frames(&ctx, 2, &mut |ctx| {
+            show(ctx, &mut open);
+        });
+        let reopened = qa_modal_area_rect(&ctx, id);
+        let reopened_size = qa_modal_surface_size(&ctx, id);
+        assert!(
+            (reopened_size.x - stored.x).abs() <= 0.5 && (reopened_size.y - stored.y).abs() <= 0.5,
+            "{title}: reopened size {reopened_size:?} != stored {stored:?}"
+        );
+
+        // Кламп min.
+        qa_drag_pointer(
+            &ctx,
+            qa_modal_handle_center(reopened),
+            vec2(-2000.0, -2000.0),
+            &mut |ctx| {
+                show(ctx, &mut open);
+            },
+        );
+        let stored_min = qa_modal_stored_size(&ctx, id).expect("min size stored");
+        assert!(
+            (stored_min.x - min_size[0]).abs() <= 0.5 && (stored_min.y - min_size[1]).abs() <= 0.5,
+            "{title}: min clamp {stored_min:?} != {min_size:?}"
+        );
+        let size_min = qa_modal_surface_size(&ctx, id);
+        assert!((size_min.x - min_size[0]).abs() <= 0.5);
+        assert!((size_min.y - min_size[1]).abs() <= 0.5);
+
+        // Backdrop закрывает модалку в минимальном размере.
+        let backdrop = pos2(6.0, 6.0);
+        qa_frames(&ctx, 1, &mut |ctx| {
+            show(ctx, &mut open);
+        });
+        qa_click_at(&ctx, backdrop, &mut |ctx| {
+            show(ctx, &mut open);
+        });
+        assert!(!open, "{title}: backdrop click must close resized modal");
+
+        // Крестик в заголовке закрывает модалку минимального размера.
+        open = true;
+        qa_frames(&ctx, 2, &mut |ctx| {
+            show(ctx, &mut open);
+        });
+        let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| show(ui.ctx(), &mut open));
+        let header = text_shape_positions(&frame.shapes)
+            .into_iter()
+            .find(|info| info.text == title)
+            .unwrap_or_else(|| panic!("{title}: title must be painted"));
+        let content_width = stored_min.x - 48.0;
+        let close = pos2(
+            header.pos.x + content_width - 14.0,
+            header.pos.y + header.size.y * 0.5,
+        );
+        qa_click_at(&ctx, close, &mut |ctx| {
+            show(ctx, &mut open);
+        });
+        assert!(!open, "{title}: close button must close resized modal");
+    }
+}
+
+#[test]
+fn qa_confirm_and_error_dialogs_remain_compact_and_fixed_width() {
+    let ctx = headless_ctx();
+    let confirm = sample_confirm(Some("Сохранить…"));
+    for _ in 0..2 {
+        let choice = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_confirm_dialog(ui.ctx(), &confirm)
+        });
+        assert_eq!(choice, None);
+    }
+    let rect = qa_modal_area_rect(&ctx, "gridmap_confirm_dialog");
+    assert!(
+        rect.width() >= 430.0 && rect.width() <= 445.0,
+        "confirm dialog must stay compact (fixed ~382 px content): width {}",
+        rect.width()
+    );
+    assert_eq!(qa_modal_stored_size(&ctx, "gridmap_confirm_dialog"), None);
+    qa_drag_pointer(
+        &ctx,
+        rect.max - vec2(6.0, 6.0),
+        vec2(-40.0, -30.0),
+        &mut |ctx| {
+            let _ = show_confirm_dialog(ctx, &confirm);
+        },
+    );
+    let after = qa_modal_area_rect(&ctx, "gridmap_confirm_dialog");
+    assert!(
+        (after.width() - rect.width()).abs() <= 0.5
+            && (after.height() - rect.height()).abs() <= 0.5,
+        "confirm dialog must not be resizable: before {rect:?}, after {after:?}"
+    );
+    assert_eq!(qa_modal_stored_size(&ctx, "gridmap_confirm_dialog"), None);
+
+    let ctx = headless_ctx();
+    let error = ErrorDialog::new(
+        "Не удалось открыть файл",
+        "Файл повреждён или имеет неверный формат.",
+    );
+    for _ in 0..2 {
+        let closed = run_ui_cleared(&ctx, screen_input(), |ui| {
+            show_error_dialog(ui.ctx(), &error)
+        });
+        assert!(!closed);
+    }
+    let rect = qa_modal_area_rect(&ctx, "gridmap_error_dialog");
+    assert!(
+        (rect.width() - 432.0).abs() <= 2.0,
+        "error dialog must stay compact: width {} != 430 (+2 stroke)",
+        rect.width()
+    );
+    assert_eq!(qa_modal_stored_size(&ctx, "gridmap_error_dialog"), None);
+    qa_drag_pointer(
+        &ctx,
+        rect.max - vec2(6.0, 6.0),
+        vec2(-40.0, -30.0),
+        &mut |ctx| {
+            let _ = show_error_dialog(ctx, &error);
+        },
+    );
+    let after = qa_modal_area_rect(&ctx, "gridmap_error_dialog");
+    assert!(
+        (after.width() - rect.width()).abs() <= 0.5
+            && (after.height() - rect.height()).abs() <= 0.5,
+        "error dialog must not be resizable: before {rect:?}, after {after:?}"
+    );
+    assert_eq!(qa_modal_stored_size(&ctx, "gridmap_error_dialog"), None);
+}
+
+#[test]
+fn qa_route_calculator_window_resizes_edges_corner_and_header_with_min_size() {
+    let ctx = headless_ctx();
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = default_route_state();
+    let id = "gridmap_route_calculator";
+    let default_w = super::route_calculator::ROUTE_CALCULATOR_DEFAULT_WIDTH;
+    let default_h = super::route_calculator::ROUTE_CALCULATOR_DEFAULT_HEIGHT;
+    let min_w = super::route_calculator::ROUTE_CALCULATOR_MIN_WIDTH;
+    let min_h = super::route_calculator::ROUTE_CALCULATOR_MIN_HEIGHT;
+    assert_eq!(default_w, 460.0);
+    assert_eq!(default_h, 420.0);
+    assert_eq!(min_w, 420.0);
+    assert_eq!(min_h, 340.0);
+
+    for time in [0.0_f64, 1.0, 2.0] {
+        let _ = route_frame_at(&ctx, time, screen_input(), &mut state, &mut tab);
+    }
+    let rect0 = qa_modal_area_rect(&ctx, id);
+    assert!(
+        (rect0.width() - default_w).abs() <= 4.0,
+        "default route width {} vs {default_w}",
+        rect0.width()
+    );
+    assert!(
+        (rect0.height() - default_h).abs() <= 4.0,
+        "default route height {} vs {default_h}",
+        rect0.height()
+    );
+
+    let mut time = 3.0_f64;
+    let mut send = |events: Vec<Event>, state: &mut RouteDialogState, tab: &mut AtlasTab| {
+        time += 0.1;
+        route_frame_at(&ctx, time, input_with_events(events), state, tab)
+    };
+    let drag =
+        |send: &mut dyn FnMut(Vec<Event>, &mut RouteDialogState, &mut AtlasTab) -> FrameOutput,
+         state: &mut RouteDialogState,
+         tab: &mut AtlasTab,
+         start: Pos2,
+         delta: Vec2| {
+            let _ = send(vec![Event::PointerMoved(start)], state, tab);
+            let _ = send(
+                vec![
+                    Event::PointerMoved(start),
+                    pointer_button_event(start, true),
+                ],
+                state,
+                tab,
+            );
+            let end = start + delta;
+            let _ = send(vec![Event::PointerMoved(end)], state, tab);
+            let _ = send(
+                vec![Event::PointerMoved(end), pointer_button_event(end, false)],
+                state,
+                tab,
+            );
+            let _ = send(Vec::new(), state, tab);
+        };
+
+    // Угол right-bottom: +delta к ширине и высоте, позиция не меняется.
+    drag(
+        &mut send,
+        &mut state,
+        &mut tab,
+        rect0.max - vec2(2.0, 2.0),
+        vec2(70.0, 50.0),
+    );
+    let rect1 = qa_modal_area_rect(&ctx, id);
+    assert!(
+        (rect1.width() - (rect0.width() + 70.0)).abs() <= 3.0,
+        "corner drag width {} vs {}",
+        rect1.width(),
+        rect0.width() + 70.0
+    );
+    assert!(
+        (rect1.height() - (rect0.height() + 50.0)).abs() <= 3.0,
+        "corner drag height {} vs {}",
+        rect1.height(),
+        rect0.height() + 50.0
+    );
+    assert!((rect1.left() - rect0.left()).abs() <= 1.5);
+    assert!((rect1.top() - rect0.top()).abs() <= 1.5);
+
+    // Правое ребро: только ширина.
+    let right_mid = pos2(rect1.right() - 2.0, rect1.center().y);
+    drag(&mut send, &mut state, &mut tab, right_mid, vec2(40.0, 0.0));
+    let rect2 = qa_modal_area_rect(&ctx, id);
+    assert!(
+        (rect2.width() - (rect1.width() + 40.0)).abs() <= 3.0,
+        "right edge drag width {} vs {}",
+        rect2.width(),
+        rect1.width() + 40.0
+    );
+    assert!(
+        (rect2.height() - rect1.height()).abs() <= 1.5,
+        "right edge drag must not change height: {} vs {}",
+        rect2.height(),
+        rect1.height()
+    );
+
+    // Нижнее ребро: только высота.
+    let bottom_mid = pos2(rect2.center().x, rect2.bottom() - 2.0);
+    drag(&mut send, &mut state, &mut tab, bottom_mid, vec2(0.0, 30.0));
+    let rect3 = qa_modal_area_rect(&ctx, id);
+    assert!(
+        (rect3.height() - (rect2.height() + 30.0)).abs() <= 3.0,
+        "bottom edge drag height {} vs {}",
+        rect3.height(),
+        rect2.height() + 30.0
+    );
+    assert!(
+        (rect3.width() - rect2.width()).abs() <= 1.5,
+        "bottom edge drag must not change width: {} vs {}",
+        rect3.width(),
+        rect2.width()
+    );
+
+    // Шапка двигает позицию и не меняет размер.
+    let header = pos2(rect3.left() + 120.0, rect3.top() + 18.0);
+    drag(&mut send, &mut state, &mut tab, header, vec2(50.0, 30.0));
+    let rect4 = qa_modal_area_rect(&ctx, id);
+    assert!(
+        (rect4.left() - (rect3.left() + 50.0)).abs() <= 5.0,
+        "header drag must move window: left {} vs {}",
+        rect4.left(),
+        rect3.left() + 50.0
+    );
+    assert!(
+        (rect4.top() - (rect3.top() + 30.0)).abs() <= 5.0,
+        "header drag must move window: top {} vs {}",
+        rect4.top(),
+        rect3.top() + 30.0
+    );
+    assert!(
+        (rect4.width() - rect3.width()).abs() <= 1.5
+            && (rect4.height() - rect3.height()).abs() <= 1.5,
+        "header drag must not resize: {}x{} vs {}x{}",
+        rect4.width(),
+        rect4.height(),
+        rect3.width(),
+        rect3.height()
+    );
+
+    // Кламп min размера.
+    drag(
+        &mut send,
+        &mut state,
+        &mut tab,
+        rect4.max - vec2(2.0, 2.0),
+        vec2(-2000.0, -2000.0),
+    );
+    let rect_min = qa_modal_area_rect(&ctx, id);
+    assert!(
+        (rect_min.width() - min_w).abs() <= 3.0,
+        "min width {} vs {min_w}",
+        rect_min.width()
+    );
+    assert!(
+        (rect_min.height() - min_h).abs() <= 3.0,
+        "min height {} vs {min_h}",
+        rect_min.height()
+    );
+    assert!(state.open, "resizing must not close the route calculator");
+
+    // После ресайза шапка всё ещё двигает окно минимального размера.
+    let header_min = pos2(rect_min.left() + 120.0, rect_min.top() + 18.0);
+    drag(
+        &mut send,
+        &mut state,
+        &mut tab,
+        header_min,
+        vec2(30.0, 20.0),
+    );
+    let rect_moved = qa_modal_area_rect(&ctx, id);
+    assert!(
+        (rect_moved.left() - (rect_min.left() + 30.0)).abs() <= 5.0
+            && (rect_moved.top() - (rect_min.top() + 20.0)).abs() <= 5.0,
+        "header drag at min size: {:?} -> {:?}",
+        rect_min,
+        rect_moved
+    );
+    assert!((rect_moved.width() - rect_min.width()).abs() <= 1.5);
+    assert!((rect_moved.height() - rect_min.height()).abs() <= 1.5);
+    assert_eq!(tab.project, demo_tab(TabId::new(1)).project);
+
+    // Закрытие крестиком после ресайза всё ещё работает (между press и release
+    // 0.1 c: при большем интервале egui перестаёт считать это кликом).
+    let close = pos2(rect_moved.right() - 19.0, rect_moved.top() + 19.0);
+    let _ = send(vec![Event::PointerMoved(close)], &mut state, &mut tab);
+    let _ = send(
+        vec![
+            Event::PointerMoved(close),
+            pointer_button_event(close, true),
+        ],
+        &mut state,
+        &mut tab,
+    );
+    let _ = send(
+        vec![
+            Event::PointerMoved(close),
+            pointer_button_event(close, false),
+        ],
+        &mut state,
+        &mut tab,
+    );
+    assert!(
+        !state.open,
+        "close button must still close the resized route calculator"
+    );
+}
+
+#[test]
+fn qa_route_calculator_matrix_body_is_dynamic_and_scrolls_after_resize() {
+    let ctx = headless_ctx();
+    let expected_project = large_project(24);
+    let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
+    let mut state = default_route_state();
+    state.tab = RouteTab::Matrix;
+    let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
+    let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
+    let warm = route_frame_at(&ctx, 2.0, screen_input(), &mut state, &mut tab);
+    let body0 = matrix_body_rect(&warm.shapes);
+    assert!(
+        body0.height() < 24.0 * 28.0,
+        "24-row matrix body must be viewport-limited, got {}",
+        body0.height()
+    );
+    assert!(
+        body0.height() >= 84.0 - 1.0,
+        "matrix body must keep at least 84 px: {}",
+        body0.height()
+    );
+    let _ = matrix_scrollbar_thumbs(&warm.shapes);
+    let (row_before, _) = matrix_header_positions(&warm.shapes);
+
+    // Колесо прокручивает матрицу вниз внутри тела.
+    let center0 = body0.center();
+    let _ = route_frame_at(
+        &ctx,
+        3.0,
+        input_with_events(vec![Event::PointerMoved(center0)]),
+        &mut state,
+        &mut tab,
+    );
+    let scrolled = route_frame_at(
+        &ctx,
+        4.0,
+        input_with_events(wheel_events(-6.0, Modifiers::NONE)),
+        &mut state,
+        &mut tab,
+    );
+    let (row_scrolled, _) = matrix_header_positions(&scrolled.shapes);
+    assert!(
+        row_scrolled.y < row_before.y - 1.0,
+        "wheel scroll must move row headers up: {} -> {}",
+        row_before.y,
+        row_scrolled.y
+    );
+    let _ = matrix_scrollbar_thumbs(&scrolled.shapes);
+
+    // Увеличение окна по высоте увеличивает тело матрицы (динамическая высота).
+    let rect = qa_modal_area_rect(&ctx, "gridmap_route_calculator");
+    let mut time = 5.0_f64;
+    let mut send = |events: Vec<Event>, state: &mut RouteDialogState, tab: &mut AtlasTab| {
+        time += 0.1;
+        route_frame_at(&ctx, time, input_with_events(events), state, tab)
+    };
+    let drag =
+        |send: &mut dyn FnMut(Vec<Event>, &mut RouteDialogState, &mut AtlasTab) -> FrameOutput,
+         state: &mut RouteDialogState,
+         tab: &mut AtlasTab,
+         start: Pos2,
+         delta: Vec2| {
+            let _ = send(vec![Event::PointerMoved(start)], state, tab);
+            let _ = send(
+                vec![
+                    Event::PointerMoved(start),
+                    pointer_button_event(start, true),
+                ],
+                state,
+                tab,
+            );
+            let end = start + delta;
+            let _ = send(vec![Event::PointerMoved(end)], state, tab);
+            let _ = send(
+                vec![Event::PointerMoved(end), pointer_button_event(end, false)],
+                state,
+                tab,
+            );
+            let _ = send(Vec::new(), state, tab);
+        };
+    drag(
+        &mut send,
+        &mut state,
+        &mut tab,
+        rect.max - vec2(2.0, 2.0),
+        vec2(20.0, 160.0),
+    );
+    let taller = send(Vec::new(), &mut state, &mut tab);
+    let body1 = matrix_body_rect(&taller.shapes);
+    assert!(
+        body1.height() > body0.height() + 80.0,
+        "taller window must grow matrix body: {} -> {}",
+        body0.height(),
+        body1.height()
+    );
+    assert!(
+        body1.height() <= 24.0 * 28.0 + 1.0,
+        "matrix body must not exceed content height: {}",
+        body1.height()
+    );
+    let _ = matrix_scrollbar_thumbs(&taller.shapes);
+
+    // Сжатие до минимума: тело не падает ниже 84 px, скролл продолжает работать.
+    let rect1 = qa_modal_area_rect(&ctx, "gridmap_route_calculator");
+    drag(
+        &mut send,
+        &mut state,
+        &mut tab,
+        rect1.max - vec2(2.0, 2.0),
+        vec2(-2000.0, -2000.0),
+    );
+    let small = send(Vec::new(), &mut state, &mut tab);
+    let body2 = matrix_body_rect(&small.shapes);
+    assert!(
+        body2.height() >= 84.0 - 1.0,
+        "minimum matrix body must remain >= 84 px, got {}",
+        body2.height()
+    );
+    assert!(
+        body2.height() < body1.height(),
+        "shrunk window must shrink matrix body: {} -> {}",
+        body1.height(),
+        body2.height()
+    );
+    let _ = matrix_scrollbar_thumbs(&small.shapes);
+    let (row_before_small, _) = matrix_header_positions(&small.shapes);
+    let center2 = body2.center();
+    let _ = send(vec![Event::PointerMoved(center2)], &mut state, &mut tab);
+    let scrolled_small = send(wheel_events(-6.0, Modifiers::NONE), &mut state, &mut tab);
+    let (row_after_small, _) = matrix_header_positions(&scrolled_small.shapes);
+    assert!(
+        row_after_small.y < row_before_small.y - 1.0,
+        "matrix must keep scrolling after shrinking: {} -> {}",
+        row_before_small.y,
+        row_after_small.y
+    );
+    assert!(state.open);
+    assert_eq!(
+        tab.project, expected_project,
+        "resize/scroll must not modify the project"
+    );
+
+    // Вкладка «Маршруты» в минимальном окне рисуется без паники.
+    state.tab = RouteTab::Routes;
+    let routes = send(Vec::new(), &mut state, &mut tab);
+    let texts: Vec<String> = text_shape_positions(&routes.shapes)
+        .into_iter()
+        .map(|info| info.text)
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "Калькулятор маршрутов"),
+        "routes tab must still paint its header at min size: {texts:?}"
+    );
+}
+
+#[test]
+fn qa_chrome_has_no_github_button_or_repository_menu_item() {
+    let ctx = headless_ctx();
+    let mut tabs = TabSet::new();
+    let id = tabs.new_tab();
+    *tabs.active_mut().expect("new tab must be active") = demo_tab(id);
+    let state = AppUiState::default();
+    let width = 1440.0_f32;
+    for _ in 0..2 {
+        let _ = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    }
+
+    // В шапке нет текста/подсказки GitHub и нет кнопки GitHub: правый кластер —
+    // ровно три кнопки окна 46×32 и «+» 26×26.
+    let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    let texts: Vec<String> = text_shape_positions(&frame.shapes)
+        .into_iter()
+        .map(|info| info.text)
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .all(|text| !text.to_lowercase().contains("github")),
+        "chrome must not paint GitHub text: {texts:?}"
+    );
+    for pos in [
+        pos2(width - 138.0, 16.0),
+        pos2(width - 140.0, 16.0),
+        pos2(width - 155.0, 16.0),
+        pos2(width - 200.0, 16.0),
+    ] {
+        let (_, hover) = run_ui_frame(
+            &ctx,
+            input_with_events(vec![Event::PointerMoved(pos)]),
+            |ui| window_chrome(ui, &tabs, &state),
+        );
+        let hover_texts: Vec<String> = text_shape_positions(&hover.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        assert!(
+            hover_texts
+                .iter()
+                .all(|text| !text.to_lowercase().contains("github")),
+            "hover at {pos:?} must not paint a GitHub tooltip: {hover_texts:?}"
+        );
+    }
+    assert_eq!(
+        chrome_click(&ctx, pos2(width - 138.0 + 2.0, 16.0), &tabs, &state),
+        ChromeAction::Minimize,
+        "the right cluster begins immediately with the minimize button"
+    );
+    // Hover трёх кнопок окна и «+» на новых координатах.
+    let close_hover = run_ui_frame(
+        &ctx,
+        input_with_events(vec![Event::PointerMoved(pos2(width - 23.0, 16.0))]),
+        |ui| window_chrome(ui, &tabs, &state),
+    )
+    .1;
+    let close_rects = painted_rects_with_fill(&close_hover.shapes, palette().window_close_hover);
+    assert!(
+        close_rects.iter().any(|rect| {
+            (rect.width() - 46.0).abs() <= 1.0
+                && (rect.height() - 32.0).abs() <= 1.0
+                && (rect.right() - width).abs() <= 1.0
+        }),
+        "close hover rect: {close_rects:?}"
+    );
+    for (offset, label) in [(69.0_f32, "maximize"), (115.0, "minimize")] {
+        let hover = run_ui_frame(
+            &ctx,
+            input_with_events(vec![Event::PointerMoved(pos2(width - offset, 16.0))]),
+            |ui| window_chrome(ui, &tabs, &state),
+        )
+        .1;
+        let rects = painted_rects_with_fill(&hover.shapes, palette().surface_hover);
+        let expected_left = width - offset - 23.0;
+        assert!(
+            rects.iter().any(|rect| {
+                (rect.width() - 46.0).abs() <= 1.0
+                    && (rect.height() - 32.0).abs() <= 1.0
+                    && (rect.left() - expected_left).abs() <= 1.0
+            }),
+            "{label} hover rect {}: {rects:?}",
+            expected_left
+        );
+    }
+    let plus_hover = run_ui_frame(
+        &ctx,
+        input_with_events(vec![Event::PointerMoved(pos2(width - 155.0, 16.0))]),
+        |ui| window_chrome(ui, &tabs, &state),
+    )
+    .1;
+    let plus_rects = painted_rects_with_fill(&plus_hover.shapes, palette().surface_hover);
+    assert!(
+        plus_rects.iter().any(|rect| {
+            (rect.width() - 26.0).abs() <= 1.0
+                && (rect.height() - 26.0).abs() <= 1.0
+                && (rect.center().x - (width - 155.0)).abs() <= 1.0
+        }),
+        "«+» hover rect must be 26×26 at w-155: {plus_rects:?}"
+    );
+
+    // Меню «Репозиторий»: три пункта про папку/файл/путь, без пункта GitHub.
+    let (_, frame) = run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    let repo = text_shape_positions(&frame.shapes)
+        .into_iter()
+        .find(|info| info.text == "Репозиторий")
+        .expect("«Репозиторий» menu label must be painted");
+    let repo_pos = repo.pos + repo.size * 0.5;
+    let _ = run_ui_frame(
+        &ctx,
+        input_with_events(vec![
+            Event::PointerMoved(repo_pos),
+            pointer_button_event(repo_pos, true),
+        ]),
+        |ui| window_chrome(ui, &tabs, &state),
+    );
+    let _ = run_ui_frame(
+        &ctx,
+        input_with_events(vec![
+            Event::PointerMoved(repo_pos),
+            pointer_button_event(repo_pos, false),
+        ]),
+        |ui| window_chrome(ui, &tabs, &state),
+    );
+    let mut menu_texts: Vec<String> = Vec::new();
+    for _ in 0..3 {
+        let (_, menu_frame) =
+            run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+        menu_texts = text_shape_positions(&menu_frame.shapes)
+            .into_iter()
+            .map(|info| info.text)
+            .collect();
+        if menu_texts
+            .iter()
+            .any(|text| text == "Открыть папку проектов")
+        {
+            break;
+        }
+    }
+    for expected in [
+        "Открыть папку проектов",
+        "Показать текущий файл в проводнике",
+        "Скопировать путь",
+    ] {
+        assert!(
+            menu_texts.iter().any(|text| text == expected),
+            "«Репозиторий» menu must paint «{expected}»: {menu_texts:?}"
+        );
+    }
+    assert!(
+        menu_texts
+            .iter()
+            .all(|text| !text.to_lowercase().contains("github")),
+        "«Репозиторий» menu must not contain a GitHub item: {menu_texts:?}"
+    );
+}
+
+#[test]
+fn qa_chrome_window_buttons_and_plus_focus_keyboard_activation() {
+    let ctx = headless_ctx();
+    let mut tabs = TabSet::new();
+    let id = tabs.new_tab();
+    *tabs.active_mut().expect("new tab must be active") = demo_tab(id);
+    let state = AppUiState::default();
+    let width = 1440.0_f32;
+    for _ in 0..2 {
+        let _ = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    }
+
+    // «+» (w-155): фокус по Tab, кольцо фокуса, Enter и Space активируют NewProject.
+    let plus_center = pos2(width - 155.0, 16.0);
+    assert!(
+        qa_focus_by_tab(&ctx, &tabs, &state, plus_center),
+        "Tab must focus the «+» button"
+    );
+    let (action, _) = run_ui_frame(
+        &ctx,
+        input_with_events(vec![key_event(Key::Enter, Modifiers::NONE)]),
+        |ui| window_chrome(ui, &tabs, &state),
+    );
+    assert_eq!(
+        action,
+        ChromeAction::NewProject,
+        "Enter must activate the focused «+» button"
+    );
+    let (action, _) = run_ui_frame(
+        &ctx,
+        input_with_events(vec![key_event(Key::Space, Modifiers::NONE)]),
+        |ui| window_chrome(ui, &tabs, &state),
+    );
+    assert_eq!(
+        action,
+        ChromeAction::NewProject,
+        "Space must activate the focused «+» button"
+    );
+
+    // Maximize (w-69) на свежем контексте: Tab-фокус, кольцо, Enter/Space.
+    let ctx = headless_ctx();
+    let mut tabs = TabSet::new();
+    let id = tabs.new_tab();
+    *tabs.active_mut().expect("new tab must be active") = demo_tab(id);
+    let state = AppUiState::default();
+    for _ in 0..2 {
+        let _ = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    }
+    let max_center = pos2(width - 69.0, 16.0);
+    assert!(
+        qa_focus_by_tab(&ctx, &tabs, &state, max_center),
+        "Tab must focus the maximize button"
+    );
+    let (_, focused_max) =
+        run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    let max_rings = qa_focus_ring_rects(&focused_max.shapes);
+    assert!(
+        max_rings.iter().any(|rect| {
+            rect.contains(max_center) && rect.width() <= 54.0 && rect.height() <= 36.0
+        }),
+        "focused maximize button must paint its focus ring: {max_rings:?}"
+    );
+    let (action, _) = run_ui_frame(
+        &ctx,
+        input_with_events(vec![key_event(Key::Enter, Modifiers::NONE)]),
+        |ui| window_chrome(ui, &tabs, &state),
+    );
+    assert_eq!(
+        action,
+        ChromeAction::ToggleMaximize,
+        "Enter must activate the focused maximize button"
+    );
+    let (action, _) = run_ui_frame(
+        &ctx,
+        input_with_events(vec![key_event(Key::Space, Modifiers::NONE)]),
+        |ui| window_chrome(ui, &tabs, &state),
+    );
+    assert_eq!(
+        action,
+        ChromeAction::ToggleMaximize,
+        "Space must activate the focused maximize button"
+    );
+
+    // Клики: maximize w-69, minimize w-115, close w-23, «+» w-155.
+    assert_eq!(
+        chrome_click(&ctx, max_center, &tabs, &state),
+        ChromeAction::ToggleMaximize
+    );
+    assert_eq!(
+        chrome_click(&ctx, pos2(width - 115.0, 16.0), &tabs, &state),
+        ChromeAction::Minimize
+    );
+    assert_eq!(
+        chrome_click(&ctx, pos2(width - 23.0, 16.0), &tabs, &state),
+        ChromeAction::Exit
+    );
+    let ctx = headless_ctx();
+    for _ in 0..2 {
+        let _ = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+    }
+    assert_eq!(
+        chrome_click(&ctx, plus_center, &tabs, &state),
+        ChromeAction::NewProject,
+        "«+» at w-155 must be clickable"
+    );
+}
+
+#[test]
+fn qa_save_dialog_primary_is_disabled_while_overwrite_pending() {
+    let ctx = headless_ctx();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let existing = dir.path().join("atlas.gridmap");
+    std::fs::write(&existing, "keep-me").expect("existing file must be written");
+    let mut tab = demo_tab(TabId::new(1));
+    let mut state = SaveDialogState::default();
+    state.open_for(&tab, &[dir.path().to_path_buf()], None);
+    state.file_name = "atlas".to_owned();
+
+    let action = qa_click_save_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+    assert_eq!(action, SaveDialogAction::None);
+    assert!(
+        state.overwrite_pending,
+        "first click must ask for overwrite confirmation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing).expect("existing file must be readable"),
+        "keep-me"
+    );
+
+    // Пока подтверждение перезаписи ожидается, основная кнопка disabled:
+    // повторный клик не сохраняет и не сбрасывает overwrite_pending.
+    let action = qa_click_save_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+    assert_eq!(
+        action,
+        SaveDialogAction::None,
+        "primary click must not save while overwrite confirmation is pending"
+    );
+    assert!(
+        state.overwrite_pending,
+        "overwrite confirmation must stay pending after a disabled primary click"
+    );
+    assert!(state.open);
+    assert_eq!(
+        std::fs::read_to_string(&existing).expect("existing file must be readable"),
+        "keep-me"
+    );
+
+    // «Отменить» снимает pending, после чего основная кнопка снова доступна.
+    let action = qa_click_save_dialog_label(&ctx, &mut state, &mut tab, "Отменить");
+    assert_eq!(action, SaveDialogAction::None);
+    assert!(!state.overwrite_pending);
+    let action = qa_click_save_dialog_label(&ctx, &mut state, &mut tab, "Создать и сохранить");
+    assert_eq!(action, SaveDialogAction::None);
+    assert!(state.overwrite_pending);
+    let action = qa_click_save_dialog_label(&ctx, &mut state, &mut tab, "Перезаписать");
+    assert!(
+        matches!(action, SaveDialogAction::Save { .. }),
+        "confirm overwrite must return Save, got {action:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&existing).expect("existing file must be readable"),
+        "keep-me",
+        "writing is App's job, not show_save_dialog's"
+    );
 }

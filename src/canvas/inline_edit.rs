@@ -25,6 +25,8 @@
 //! `show_inline_editor` требуют установленных шрифтов темы
 //! (`theme::install_fonts`), как и `render_canvas`.
 
+use std::collections::HashMap;
+
 use egui::{
     Color32, Context, CornerRadius, Event, FontId, Frame, Id, Key, Margin, Order, Pos2, Rect,
     Stroke, TextEdit, pos2, vec2,
@@ -33,13 +35,13 @@ use egui::{
 use crate::app::actions::{cancel_inline_edit, commit_inline_edit, update_inline_edit};
 use crate::app::state::InlineTarget;
 use crate::app::tab::AtlasTab;
-use crate::geometry::base::{NOTE_WIDTH, Rect as WorldRect, location_image_rect};
+use crate::geometry::base::{Rect as WorldRect, location_image_rect, note_width};
 use crate::geometry::camera::Camera;
-use crate::geometry::hit_test::{HitTarget, hit_test_with_labels};
+use crate::geometry::hit_test::{HitTarget, hit_test_with_labels_and_note_heights};
 use crate::geometry::labels::{
     LABEL_DURATION_PLACEHOLDER, LABEL_NAME_PLACEHOLDER, LABEL_PADDING, PathLabel,
 };
-use crate::model::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, PathId, Project};
+use crate::model::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, NoteId, PathId, Project};
 use crate::theme::palette::{self, ATLAS_MASTER, CONTROL_RADIUS};
 
 use super::layout;
@@ -211,7 +213,7 @@ fn note_card_screen_rect(ctx: &Context, view: ScreenView, note: &crate::model::N
     Rect::from_min_size(
         view.pos([note.x, note.y]),
         vec2(
-            NOTE_WIDTH * zoom,
+            note_width(note) * zoom,
             layout::note_total_height(ctx, note, zoom),
         ),
     )
@@ -338,9 +340,9 @@ pub fn inline_text_rect(
             )
         }
         InlineTarget::NoteTitle(note_id) => {
-            project.notes.iter().find(|note| &note.id == note_id)?;
+            let note = project.notes.iter().find(|note| &note.id == note_id)?;
             (
-                layout::NOTE_TEXT_WIDTH * zoom,
+                layout::note_text_width(note) * zoom,
                 layout::note_title_box_height() * zoom,
             )
         }
@@ -348,7 +350,7 @@ pub fn inline_text_rect(
             let note = project.notes.iter().find(|note| &note.id == note_id)?;
             let body_box = layout::note_body_box_height(ctx, note, zoom);
             let height = (body_box - 2.0 * layout::NOTE_BODY_PAD_Y * zoom).max(1.0);
-            (layout::NOTE_TEXT_WIDTH * zoom, height)
+            (layout::note_text_width(note) * zoom, height)
         }
         InlineTarget::PathName(path_id) | InlineTarget::PathDuration(path_id) => {
             let path = project.paths.iter().find(|path| &path.id == path_id)?;
@@ -437,8 +439,10 @@ fn inline_target_internal(
     world: [f32; 2],
     labels: &[PathLabel],
     part_widths: Option<&layout::LabelPartWidths>,
+    note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> Option<InlineTarget> {
-    let hit = hit_test_with_labels(project, world, None, None, labels);
+    let hit =
+        hit_test_with_labels_and_note_heights(project, world, None, None, labels, note_heights);
     match hit {
         Some(HitTarget::Location { location_id }) => {
             let location = project
@@ -462,7 +466,8 @@ fn inline_target_internal(
             {
                 return Some(InlineTarget::NoteTitle(note_id));
             }
-            if layout::note_body_world_rect(note)
+            let measured_height = note_heights.and_then(|heights| heights.get(&note_id).copied());
+            if layout::note_body_world_rect_with_height(note, measured_height)
                 .inflate(3.0)
                 .contains(world)
             {
@@ -496,7 +501,7 @@ pub fn inline_target_at_world(
     world: [f32; 2],
     labels: &[PathLabel],
 ) -> Option<InlineTarget> {
-    inline_target_internal(project, world, labels, None)
+    inline_target_internal(project, world, labels, None, None)
 }
 
 /// То же, что [`inline_target_at_world`], но с измеренными ширинами полей подписи
@@ -512,7 +517,33 @@ pub fn inline_target_at_world_with_widths(
     labels: &[PathLabel],
     part_widths: &layout::LabelPartWidths,
 ) -> Option<InlineTarget> {
-    inline_target_internal(project, world, labels, Some(part_widths))
+    inline_target_internal(project, world, labels, Some(part_widths), None)
+}
+
+/// То же, что [`inline_target_at_world_with_widths`], но с измеренными высотами
+/// заметок (`NoteId -> эффективная высота в мировых px`), чтобы двойной клик по
+/// нижней части нарисованной карточки попадал в `NoteText`.
+#[must_use]
+pub fn inline_target_at_world_with_widths_and_note_heights(
+    project: &Project,
+    world: [f32; 2],
+    labels: &[PathLabel],
+    part_widths: &layout::LabelPartWidths,
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> Option<InlineTarget> {
+    inline_target_internal(project, world, labels, Some(part_widths), note_heights)
+}
+
+/// То же, что [`inline_target_at_world`], с измеренными высотами заметок и
+/// оценочными ширинами полей подписи пути.
+#[must_use]
+pub fn inline_target_at_world_with_note_heights(
+    project: &Project,
+    world: [f32; 2],
+    labels: &[PathLabel],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> Option<InlineTarget> {
+    inline_target_internal(project, world, labels, None, note_heights)
 }
 
 /// То же, что [`inline_target_at_world`], с измерением ширин полей подписи через
@@ -529,7 +560,17 @@ pub fn inline_target_at_world_measured(
         .iter()
         .map(|path| (path.id.clone(), layout::label_part_widths(ctx, path)))
         .collect();
-    inline_target_internal(project, world, labels, Some(&widths))
+    let note_heights: HashMap<NoteId, f32> = project
+        .notes
+        .iter()
+        .map(|note| {
+            (
+                note.id.clone(),
+                layout::note_effective_height_world(ctx, note),
+            )
+        })
+        .collect();
+    inline_target_internal(project, world, labels, Some(&widths), Some(&note_heights))
 }
 
 // ----------------------------------------------------------------------

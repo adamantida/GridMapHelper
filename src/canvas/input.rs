@@ -15,6 +15,8 @@
 //! намерения (`Ctrl+S`, `Ctrl+O`, «Добавить изображение») возвращаются флагами
 //! [`InputOutcome`] — диалоги открывает `App`.
 
+use std::collections::HashMap;
+
 use egui::{Context, Event, Key, PointerButton, Pos2, Rect, Vec2};
 
 use crate::app::actions::{self, PathError};
@@ -23,17 +25,20 @@ use crate::app::state::{
 };
 use crate::app::tab::AtlasTab;
 use crate::geometry::base::Rect as WorldRect;
-use crate::geometry::hit_test::{HitTarget, hit_test_anchor, hit_test_with_labels};
+use crate::geometry::hit_test::{
+    HitTarget, RESIZE_HANDLE_RADIUS, hit_test_anchor, hit_test_with_labels,
+    hit_test_with_labels_and_note_heights,
+};
 use crate::geometry::labels::PathLabel;
 use crate::geometry::{
-    DEFAULT_ZOOM, layout_path_labels, location_card_rect, location_image_rect, note_rect,
-    wheel_zoom_factor,
+    DEFAULT_ZOOM, layout_path_labels, location_card_rect, location_image_rect, note_height,
+    note_rect, note_width, wheel_zoom_factor,
 };
 use crate::model::{AnchorId, LocationId, NoteId, PathId, Project};
 
 use super::context_menu::{
-    ContextMenuState, MenuKeyAction, apply_context_command, context_menu_for, menu_key_action,
-    selection_group_id,
+    ContextMenuState, MenuKeyAction, apply_context_command, context_menu_for,
+    context_target_for_click_with_note_heights, menu_key_action, selection_group_id,
 };
 use super::render::{CanvasOverlay, DraftPath};
 
@@ -429,6 +434,8 @@ pub struct CanvasHover {
     pub anchor: Option<AnchorId>,
     /// Ручка ресайза под курсором.
     pub resize_handle: Option<LocationId>,
+    /// Ручка ресайза заметки под курсором.
+    pub note_resize_handle: Option<NoteId>,
     /// Waypoint-маркер под курсором: `(путь, индекс)`.
     pub waypoint: Option<(PathId, usize)>,
 }
@@ -515,6 +522,9 @@ pub struct CanvasState {
     pub capture: Option<PointerCapture>,
     /// Удерживается ли `Space` для панорамы.
     pub space_down: bool,
+    /// Показывать ли ручку ресайза заметки (актуальное состояние инструмента из
+    /// ввода; `None` — не переопределять флаг `CanvasOverlay::apply_selection`).
+    pub show_note_resize_handles: Option<bool>,
 }
 
 impl CanvasState {
@@ -546,9 +556,13 @@ impl CanvasState {
         overlay.hover_path = self.hover.path.clone();
         overlay.hover_anchor = self.hover.anchor.clone();
         overlay.hover_resize_handle = self.hover.resize_handle.clone();
+        overlay.hover_note_resize_handle = self.hover.note_resize_handle.clone();
         overlay.hover_waypoint = self.hover.waypoint.clone();
         overlay.draft = self.draft.clone();
         overlay.marquee = self.marquee;
+        if let Some(show) = self.show_note_resize_handles {
+            overlay.show_note_resize_handles = show;
+        }
     }
 }
 
@@ -625,7 +639,15 @@ pub fn handle_canvas_input_with_labels(
     input: &CanvasInput,
     labels: &[PathLabel],
 ) -> InputOutcome {
-    handle_canvas_input_internal(tab, state, viewport, input, labels, None)
+    handle_canvas_input_internal(
+        tab,
+        state,
+        viewport,
+        input,
+        labels,
+        None,
+        NoteInputMetrics::default(),
+    )
 }
 
 fn measured_part_widths(ctx: &Context, project: &Project) -> super::layout::LabelPartWidths {
@@ -634,6 +656,31 @@ fn measured_part_widths(ctx: &Context, project: &Project) -> super::layout::Labe
         .iter()
         .map(|path| (path.id.clone(), super::layout::label_part_widths(ctx, path)))
         .collect()
+}
+
+fn measured_note_heights(ctx: &Context, project: &Project) -> HashMap<NoteId, f32> {
+    project
+        .notes
+        .iter()
+        .map(|note| {
+            (
+                note.id.clone(),
+                super::layout::note_effective_height_world(ctx, note),
+            )
+        })
+        .collect()
+}
+
+/// Измеренная требуемая высота карточки заметки (хром + тело) по тексту и
+/// ширине в мировых px; используется для `DragKind::ResizeNote`.
+type NoteRequiredHeightMetric<'a> = &'a dyn Fn(&str, f32) -> f32;
+
+/// Измеренные метрики заметок для кадра ввода (в pure-режиме без `Context` —
+/// `None`, тогда используются оценки `geometry`).
+#[derive(Clone, Copy, Default)]
+struct NoteInputMetrics<'a> {
+    heights: Option<&'a HashMap<NoteId, f32>>,
+    required_height: Option<NoteRequiredHeightMetric<'a>>,
 }
 
 /// То же, что [`handle_canvas_input`], с измеренными подписями
@@ -650,7 +697,22 @@ pub fn handle_canvas_input_with_measured_labels(
 ) -> InputOutcome {
     let labels = super::render::layout_canvas_labels(ctx, &tab.project);
     let part_widths = measured_part_widths(ctx, &tab.project);
-    handle_canvas_input_internal(tab, state, viewport, input, &labels, Some(&part_widths))
+    let note_heights = measured_note_heights(ctx, &tab.project);
+    let note_metrics = |text: &str, width: f32| {
+        super::layout::note_required_height_world_for_text(ctx, text, width)
+    };
+    handle_canvas_input_internal(
+        tab,
+        state,
+        viewport,
+        input,
+        &labels,
+        Some(&part_widths),
+        NoteInputMetrics {
+            heights: Some(&note_heights),
+            required_height: Some(&note_metrics),
+        },
+    )
 }
 
 fn handle_canvas_input_internal(
@@ -660,8 +722,12 @@ fn handle_canvas_input_internal(
     input: &CanvasInput,
     labels: &[PathLabel],
     part_widths: Option<&super::layout::LabelPartWidths>,
+    notes: NoteInputMetrics<'_>,
 ) -> InputOutcome {
     let mut outcome = InputOutcome::default();
+    let note_heights = notes.heights;
+    state.show_note_resize_handles =
+        Some(tab.tool == Tool::Select && matches!(tab.selection, Selection::Note(_)));
     if tab.inline_edit.is_some() || state.pending_delete.is_some() {
         state.space_down = input.space_down && !input.keyboard_captured;
         return outcome;
@@ -754,7 +820,7 @@ fn handle_canvas_input_internal(
     // Наведение, призрак точки и цель черновика пути — когда нет захвата.
     if state.capture.is_none() {
         if pointer_inside && let Some(world) = pointer_world {
-            update_hover(tab, state, world, labels);
+            update_hover(tab, state, world, labels, note_heights);
         } else {
             state.hover = CanvasHover::default();
             state.ghost = None;
@@ -767,7 +833,13 @@ fn handle_canvas_input_internal(
 
     // Продолжение активного захвата (панорама, drag, рамка).
     if state.capture.is_some() {
-        outcome.merge(advance_capture(tab, state, input, pointer_world));
+        outcome.merge(advance_capture(
+            tab,
+            state,
+            input,
+            pointer_world,
+            notes.required_height,
+        ));
     }
 
     // Новое нажатие левой кнопки внутри области полотна.
@@ -796,6 +868,7 @@ fn handle_canvas_input_internal(
                         double_clicked: input.primary_double_clicked,
                         labels,
                         part_widths,
+                        note_heights,
                     },
                 )),
                 Tool::Point => outcome.merge(point_press(tab, state)),
@@ -827,8 +900,13 @@ fn handle_canvas_input_internal(
         && state.capture.is_none()
         && let Some(world) = pointer_world
     {
-        let target =
-            super::context_menu::context_target_for_click(tab, world, input.modifiers, labels);
+        let target = context_target_for_click_with_note_heights(
+            tab,
+            world,
+            input.modifiers,
+            labels,
+            note_heights,
+        );
         let model = context_menu_for(&tab.project, &target, &tab.selection);
         state.context_menu = Some(ContextMenuState::open(model, position));
         state.hover = CanvasHover::default();
@@ -850,7 +928,13 @@ fn handle_canvas_input_internal(
             None => false,
         };
         if release {
-            outcome.merge(finish_capture(tab, state, input, pointer_world));
+            outcome.merge(finish_capture(
+                tab,
+                state,
+                input,
+                pointer_world,
+                note_heights,
+            ));
         }
     }
 
@@ -863,6 +947,11 @@ fn handle_canvas_input_internal(
         && tab.tool == Tool::Select
         && let (Some(position), Some(world)) = (input.pointer, pointer_world)
         && viewport.contains(position)
+        && !matches!(
+            &tab.selection,
+            Selection::Note(note_id)
+                if hit_note_resize_handle(&tab.project, note_id, world, note_heights).is_some()
+        )
     {
         outcome.merge(try_double_click_inline(
             tab,
@@ -870,6 +959,7 @@ fn handle_canvas_input_internal(
             world,
             labels,
             part_widths,
+            note_heights,
         ));
     }
 
@@ -891,6 +981,8 @@ pub fn handle_canvas_input_egui(
     tab: &mut AtlasTab,
     state: &mut CanvasState,
 ) -> InputOutcome {
+    state.show_note_resize_handles =
+        Some(tab.tool == Tool::Select && matches!(tab.selection, Selection::Note(_)));
     if tab.inline_edit.is_some() || state.pending_delete.is_some() {
         return InputOutcome::default();
     }
@@ -906,11 +998,37 @@ pub fn handle_canvas_input_egui(
     let had_pending = state.pending_delete.is_some();
     let had_inline = tab.inline_edit.is_some();
     let labels = super::render::layout_canvas_labels(ctx, &tab.project);
+    let note_heights = measured_note_heights(ctx, &tab.project);
+    let note_metrics = |text: &str, width: f32| {
+        super::layout::note_required_height_world_for_text(ctx, text, width)
+    };
     let outcome = if menu_was_open {
-        handle_canvas_input_internal(tab, state, viewport, &input, &labels, None)
+        handle_canvas_input_internal(
+            tab,
+            state,
+            viewport,
+            &input,
+            &labels,
+            None,
+            NoteInputMetrics {
+                heights: Some(&note_heights),
+                required_height: Some(&note_metrics),
+            },
+        )
     } else {
         let part_widths = measured_part_widths(ctx, &tab.project);
-        handle_canvas_input_internal(tab, state, viewport, &input, &labels, Some(&part_widths))
+        handle_canvas_input_internal(
+            tab,
+            state,
+            viewport,
+            &input,
+            &labels,
+            Some(&part_widths),
+            NoteInputMetrics {
+                heights: Some(&note_heights),
+                required_height: Some(&note_metrics),
+            },
+        )
     };
     if !had_pending && state.pending_delete.is_some() {
         state.pending_delete_fresh = true;
@@ -922,6 +1040,9 @@ pub fn handle_canvas_input_egui(
         ctx.data_mut(|data| {
             data.insert_temp(key, true);
         });
+    }
+    if state.hover.resize_handle.is_some() || state.hover.note_resize_handle.is_some() {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
     }
     outcome
 }
@@ -972,17 +1093,53 @@ pub fn ghost_at(project: &Project, world: [f32; 2], labels: &[PathLabel]) -> Opt
     })
 }
 
-fn update_hover(tab: &AtlasTab, state: &mut CanvasState, world: [f32; 2], labels: &[PathLabel]) {
+fn hit_note_resize_handle(
+    project: &Project,
+    selected_note: &NoteId,
+    world: [f32; 2],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> Option<NoteId> {
+    let note = project
+        .notes
+        .iter()
+        .find(|note| &note.id == selected_note)?;
+    let height = note_heights
+        .and_then(|heights| heights.get(selected_note).copied())
+        .unwrap_or_else(|| note_height(note));
+    let center = [note.x + note_width(note), note.y + height];
+    let distance = (world[0] - center[0]).hypot(world[1] - center[1]);
+    if distance <= RESIZE_HANDLE_RADIUS {
+        Some(note.id.clone())
+    } else {
+        None
+    }
+}
+
+fn update_hover(
+    tab: &AtlasTab,
+    state: &mut CanvasState,
+    world: [f32; 2],
+    labels: &[PathLabel],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) {
     state.hover = CanvasHover::default();
     match tab.tool {
         Tool::Select => {
+            if let Selection::Note(selected_note) = &tab.selection
+                && let Some(note_id) =
+                    hit_note_resize_handle(&tab.project, selected_note, world, note_heights)
+            {
+                state.hover.note_resize_handle = Some(note_id);
+                return;
+            }
             let (selected_location, selected_path) = selection_context(&tab.selection);
-            match hit_test_with_labels(
+            match hit_test_with_labels_and_note_heights(
                 &tab.project,
                 world,
                 selected_location.as_ref(),
                 selected_path.as_ref(),
                 labels,
+                note_heights,
             ) {
                 Some(HitTarget::ResizeHandle { location_id }) => {
                     state.hover.resize_handle = Some(location_id);
@@ -1043,16 +1200,23 @@ fn try_double_click_inline(
     world: [f32; 2],
     labels: &[PathLabel],
     part_widths: Option<&super::layout::LabelPartWidths>,
+    note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> InputOutcome {
     let mut outcome = InputOutcome::default();
     let target = match part_widths {
-        Some(widths) => super::inline_edit::inline_target_at_world_with_widths(
+        Some(widths) => super::inline_edit::inline_target_at_world_with_widths_and_note_heights(
             &tab.project,
             world,
             labels,
             widths,
+            note_heights,
         ),
-        None => super::inline_edit::inline_target_at_world(&tab.project, world, labels),
+        None => super::inline_edit::inline_target_at_world_with_note_heights(
+            &tab.project,
+            world,
+            labels,
+            note_heights,
+        ),
     };
     let Some(target) = target else {
         return outcome;
@@ -1073,6 +1237,7 @@ struct PressContext<'a> {
     double_clicked: bool,
     labels: &'a [PathLabel],
     part_widths: Option<&'a super::layout::LabelPartWidths>,
+    note_heights: Option<&'a HashMap<NoteId, f32>>,
 }
 
 fn select_press(
@@ -1087,21 +1252,51 @@ fn select_press(
         double_clicked,
         labels,
         part_widths,
+        note_heights,
     } = press;
     let mut outcome = InputOutcome::default();
+    let note_handle = match &tab.selection {
+        Selection::Note(selected_note) => {
+            hit_note_resize_handle(&tab.project, selected_note, world, note_heights)
+        }
+        _ => None,
+    };
+    if let Some(note_id) = note_handle {
+        let start_height = note_heights
+            .and_then(|heights| heights.get(&note_id).copied())
+            .or_else(|| {
+                tab.project
+                    .notes
+                    .iter()
+                    .find(|note| note.id == note_id)
+                    .map(note_height)
+            })
+            .unwrap_or(0.0);
+        if actions::begin_note_resize(tab, &note_id, start_height) {
+            state.capture = Some(PointerCapture::Drag {
+                origin_world: world,
+                origin_screen: screen,
+                started: false,
+            });
+            state.hover = CanvasHover::default();
+            outcome.repaint = true;
+        }
+        return outcome;
+    }
     if double_clicked && !modifiers.additive() && !modifiers.alt {
-        let inline = try_double_click_inline(tab, state, world, labels, part_widths);
+        let inline = try_double_click_inline(tab, state, world, labels, part_widths, note_heights);
         if inline.repaint {
             return inline;
         }
     }
     let (selected_location, selected_path) = selection_context(&tab.selection);
-    let hit = hit_test_with_labels(
+    let hit = hit_test_with_labels_and_note_heights(
         &tab.project,
         world,
         selected_location.as_ref(),
         selected_path.as_ref(),
         labels,
+        note_heights,
     );
     match hit {
         Some(HitTarget::ResizeHandle { location_id }) => {
@@ -1313,6 +1508,7 @@ fn advance_capture(
     state: &mut CanvasState,
     input: &CanvasInput,
     pointer_world: Option<[f32; 2]>,
+    note_metrics: Option<NoteRequiredHeightMetric<'_>>,
 ) -> InputOutcome {
     let mut outcome = InputOutcome::default();
     let Some(capture) = state.capture.clone() else {
@@ -1344,7 +1540,12 @@ fn advance_capture(
                 if passed {
                     let dx = world[0] - origin_world[0];
                     let dy = world[1] - origin_world[1];
-                    let _ = actions::update_drag(tab, dx, dy);
+                    let _ = match note_metrics {
+                        Some(metrics) => {
+                            actions::update_drag_with_note_metrics(tab, dx, dy, Some(metrics))
+                        }
+                        None => actions::update_drag(tab, dx, dy),
+                    };
                     if let Some(PointerCapture::Drag { started: flag, .. }) = &mut state.capture {
                         *flag = true;
                     }
@@ -1374,6 +1575,17 @@ fn advance_capture(
 /// Блоки (локации и заметки), чьи прямоугольники пересекают рамку `marquee`.
 #[must_use]
 pub fn blocks_in_marquee(project: &Project, marquee: WorldRect) -> Vec<BlockRef> {
+    blocks_in_marquee_with_note_heights(project, marquee, None)
+}
+
+/// То же, что [`blocks_in_marquee`], с измеренными высотами заметок
+/// (`NoteId -> эффективная высота в мировых px`).
+#[must_use]
+pub fn blocks_in_marquee_with_note_heights(
+    project: &Project,
+    marquee: WorldRect,
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> Vec<BlockRef> {
     let mut blocks = Vec::new();
     for location in &project.locations {
         if marquee.overlap_area(&location_card_rect(location), 0.0) > 0.0 {
@@ -1381,7 +1593,11 @@ pub fn blocks_in_marquee(project: &Project, marquee: WorldRect) -> Vec<BlockRef>
         }
     }
     for note in &project.notes {
-        if marquee.overlap_area(&note_rect(note), 0.0) > 0.0 {
+        let height = note_heights
+            .and_then(|heights| heights.get(&note.id).copied())
+            .unwrap_or_else(|| note_height(note));
+        let rect = WorldRect::new(note.x, note.y, note_width(note), height);
+        if marquee.overlap_area(&rect, 0.0) > 0.0 {
             blocks.push(BlockRef::Note(note.id.clone()));
         }
     }
@@ -1393,6 +1609,7 @@ fn finish_capture(
     state: &mut CanvasState,
     _input: &CanvasInput,
     _pointer_world: Option<[f32; 2]>,
+    note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> InputOutcome {
     let Some(capture) = state.capture.take() else {
         return InputOutcome::default();
@@ -1410,7 +1627,7 @@ fn finish_capture(
         }
         PointerCapture::Marquee { additive, .. } => {
             if let Some(rect) = state.marquee.take() {
-                let blocks = blocks_in_marquee(&tab.project, rect);
+                let blocks = blocks_in_marquee_with_note_heights(&tab.project, rect, note_heights);
                 tab.select_blocks(blocks, additive);
                 outcome.repaint = true;
             }

@@ -531,7 +531,6 @@ pub(crate) enum UiIcon {
     Restore,
     Close,
     Plus,
-    Github,
 }
 
 /// Рисует одну из линейных иконок [`UiIcon`] в точке `center` размером `size`.
@@ -648,27 +647,6 @@ pub(crate) fn paint_ui_icon(
         UiIcon::Plus => {
             line(&[(-0.34, 0.0), (0.34, 0.0)]);
             line(&[(0.0, -0.34), (0.0, 0.34)]);
-        }
-        UiIcon::Github => {
-            painter.circle_stroke(center, s * 0.44, stroke);
-            closed(&[
-                (-0.20, -0.02),
-                (-0.23, -0.26),
-                (-0.08, -0.20),
-                (0.08, -0.20),
-                (0.23, -0.26),
-                (0.20, -0.02),
-                (0.20, 0.10),
-                (0.12, 0.20),
-                (0.07, 0.24),
-                (0.07, 0.34),
-                (-0.07, 0.34),
-                (-0.07, 0.24),
-                (-0.12, 0.20),
-                (-0.20, 0.10),
-            ]);
-            painter.circle_filled(pt(-0.08, -0.04), stroke.width * 0.5, color);
-            painter.circle_filled(pt(0.08, -0.04), stroke.width * 0.5, color);
         }
     }
 }

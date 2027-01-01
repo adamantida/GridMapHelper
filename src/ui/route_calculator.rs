@@ -18,7 +18,7 @@ use crate::theme::{
     BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette,
 };
 
-use super::modals::{FlatButtonKind, activated, flat_button, floating_shadow};
+use super::modals::{FlatButtonKind, activated, flat_button, floating_shadow, paint_resize_grip};
 use super::plural_ru;
 use super::top_bar::{UiIcon, paint_ui_icon};
 use super::widgets::{
@@ -28,6 +28,14 @@ use super::widgets::{
 
 /// Высота шапки плавающего окна калькулятора (px).
 const HEADER_HEIGHT: f32 = 36.0;
+/// Ширина окна калькулятора по умолчанию (px).
+pub(crate) const ROUTE_CALCULATOR_DEFAULT_WIDTH: f32 = 460.0;
+/// Высота окна калькулятора по умолчанию (px).
+pub(crate) const ROUTE_CALCULATOR_DEFAULT_HEIGHT: f32 = 420.0;
+/// Минимальная ширина окна калькулятора (px).
+pub(crate) const ROUTE_CALCULATOR_MIN_WIDTH: f32 = 420.0;
+/// Минимальная высота окна калькулятора (px).
+pub(crate) const ROUTE_CALCULATOR_MIN_HEIGHT: f32 = 340.0;
 
 /// Активная вкладка калькулятора.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -262,11 +270,16 @@ pub fn show_route_calculator(
     let mut window = egui::Window::new("Калькулятор маршрутов")
         .id(window_id)
         .title_bar(false)
-        .movable(false)
+        .movable(true)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .min_size(vec2(
+            ROUTE_CALCULATOR_MIN_WIDTH,
+            ROUTE_CALCULATOR_MIN_HEIGHT,
+        ))
         .fade_in(false)
-        .default_width(460.0)
+        .default_width(ROUTE_CALCULATOR_DEFAULT_WIDTH)
+        .default_height(ROUTE_CALCULATOR_DEFAULT_HEIGHT)
         .default_pos(pos2(340.0, 104.0))
         .frame(
             Frame::new()
@@ -282,7 +295,13 @@ pub fn show_route_calculator(
     }
     let _ = window.show(ctx, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        ui.set_min_width(420.0);
+        // Пустой фон перехватывает drag, чтобы окно перемещалось только за шапку,
+        // а изменение размера шло через штатные края/угол `Window`.
+        let _background = ui.interact(
+            ui.max_rect(),
+            window_id.with("content_bg"),
+            Sense::click_and_drag(),
+        );
         let width = ui.available_width();
         let (closed, moved) = window_header(ui, ctx, window_id, width, origin);
         close_requested = closed;
@@ -303,6 +322,15 @@ pub fn show_route_calculator(
                     RouteTab::Matrix => matrix_tab(ui, state, tab),
                 }
             });
+        let full_rect = ui.max_rect();
+        let painter = ui.painter().with_clip_rect(full_rect);
+        paint_resize_grip(&painter, full_rect, p.muted);
+        // Заполняем оставшуюся высоту, чтобы `Window` сохранял размер после
+        // изменения размера даже при коротком содержимом.
+        let remaining = ui.available_size_before_wrap();
+        if remaining.y > 0.0 {
+            ui.allocate_space(vec2(remaining.x.max(0.0), remaining.y));
+        }
     });
     if let Some(next) = drag_to {
         ctx.data_mut(|data| data.insert_temp(drag_key, next));
@@ -488,10 +516,24 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
         .wrap(),
     );
     ui.add_space(6.0);
+    let hint_text =
+        "Нажмите на маршрут, чтобы подсветить его пути на полотне; остальные пути приглушаются.";
+    let hint_font = FontId::new(11.0, FontRole::Sans.family());
+    let hint_height = ui
+        .painter()
+        .layout(
+            hint_text.to_owned(),
+            hint_font.clone(),
+            p.field_note,
+            ui.available_width(),
+        )
+        .size()
+        .y;
+    let list_max_h = (ui.available_height() - hint_height - 8.0).max(56.0);
     let mut clicked_route = None;
     ScrollArea::vertical()
         .id_salt("gridmap_route_results")
-        .max_height(370.0)
+        .max_height(list_max_h)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -506,14 +548,7 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
         select_route(state, tab, index);
     }
     ui.add_space(8.0);
-    ui.add(
-        Label::new(
-            RichText::new("Нажмите на маршрут, чтобы подсветить его пути на полотне; остальные пути приглушаются.")
-                .font(FontId::new(11.0, FontRole::Sans.family()))
-                .color(p.field_note),
-        )
-        .wrap(),
-    );
+    ui.add(Label::new(RichText::new(hint_text).font(hint_font).color(p.field_note)).wrap());
 }
 
 fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
@@ -546,6 +581,20 @@ fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
         .wrap(),
     );
     ui.add_space(8.0);
+    let footnote_text = "Колесо мыши — прокрутка, Shift+колесо — по горизонтали.";
+    let footnote_font = FontId::new(11.0, FontRole::Sans.family());
+    let footnote_height = ui
+        .painter()
+        .layout(
+            footnote_text.to_owned(),
+            footnote_font.clone(),
+            p.field_note,
+            ui.available_width(),
+        )
+        .size()
+        .y;
+    let max_body_h =
+        (ui.available_height() - footnote_height - 6.0 - MATRIX_HEADER_H).max(MATRIX_MIN_BODY_H);
     if let Some((_, matrix)) = &state.matrix_cache {
         draw_matrix(
             ui,
@@ -553,13 +602,14 @@ fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab) {
             &titles,
             &mut state.matrix_scroll,
             &mut state.matrix_selected_row,
+            max_body_h,
         );
     }
     ui.add_space(6.0);
     ui.add(
         Label::new(
-            RichText::new("Колесо мыши — прокрутка, Shift+колесо — по горизонтали.")
-                .font(FontId::new(11.0, FontRole::Sans.family()))
+            RichText::new(footnote_text)
+                .font(footnote_font)
                 .color(p.field_note),
         )
         .wrap(),
@@ -1049,7 +1099,7 @@ const MATRIX_HEADER_H: f32 = 28.0;
 const MATRIX_ROW_H: f32 = 28.0;
 const MATRIX_ROW_HEADER_W: f32 = 132.0;
 const MATRIX_CELL_W: f32 = 94.0;
-const MATRIX_MAX_BODY_H: f32 = 340.0;
+const MATRIX_MIN_BODY_H: f32 = 84.0;
 
 #[allow(clippy::needless_range_loop)]
 fn draw_matrix(
@@ -1058,6 +1108,7 @@ fn draw_matrix(
     titles: &[String],
     scroll: &mut Vec2,
     selected_row: &mut Option<usize>,
+    max_body_h: f32,
 ) {
     let p = palette();
     let count = matrix.size();
@@ -1071,7 +1122,7 @@ fn draw_matrix(
     let table_w = MATRIX_ROW_HEADER_W + count as f32 * MATRIX_CELL_W;
     let max_x = (table_w - avail).max(0.0);
     let body_content_h = count as f32 * MATRIX_ROW_H;
-    let body_h = body_content_h.min(MATRIX_MAX_BODY_H);
+    let body_h = body_content_h.min(max_body_h.max(1.0));
     let max_y = (body_content_h - body_h).max(0.0);
     scroll.x = scroll.x.clamp(0.0, max_x);
     scroll.y = scroll.y.clamp(0.0, max_y);

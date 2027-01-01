@@ -1,5 +1,5 @@
 //! Тёмная шапка окна без системных украшений: меню «Файл» / «Вид» / «Репозиторий» /
-//! «Справка», полоса вкладок с крестиками и «+», кнопка GitHub и кнопки окна.
+//! «Справка», полоса вкладок с крестиками и «+» и кнопки окна.
 //!
 //! Шапка только рисует элементы и возвращает [`ChromeAction`]; бизнес-логика
 //! (вкладки, подтверждения, файловые операции, вид) живёт в `app`. Перетаскивание
@@ -26,15 +26,6 @@ pub const CHROME_HEIGHT: f32 = 32.0;
 
 /// Ширина кнопки окна (свернуть / развернуть / закрыть).
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
-/// Ширина кнопки GitHub в правом блоке шапки.
-const GITHUB_BUTTON_WIDTH: f32 = 32.0;
-/// Ширина разделителя с вертикальной линией.
-const CHROME_SEPARATOR_WIDTH: f32 = 3.0;
-
-/// URL репозитория GitHub. Пока не настроен (`None`), кнопка GitHub неактивна
-/// и показывает подсказку. Можно задать при сборке переменной окружения
-/// `GRIDMAP_GITHUB_URL`.
-pub const GITHUB_URL: Option<&str> = option_env!("GRIDMAP_GITHUB_URL");
 
 /// Команда, выбранная в шапке окна или тулбаре атласа.
 ///
@@ -87,8 +78,6 @@ pub enum ChromeAction {
     Shortcuts,
     /// «Справка → О программе».
     About,
-    /// Открыть настроенный URL репозитория GitHub.
-    OpenGithub,
 }
 
 impl ChromeAction {
@@ -97,12 +86,6 @@ impl ChromeAction {
     pub fn is_some(&self) -> bool {
         !matches!(self, Self::None)
     }
-}
-
-/// Настроен ли URL репозитория GitHub.
-#[must_use]
-pub fn github_available() -> bool {
-    GITHUB_URL.is_some_and(|url| !url.trim().is_empty())
 }
 
 /// Заголовок окна: активный проект, маркер несохранённых изменений и имя приложения.
@@ -155,14 +138,13 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
-    // Кнопки окна 46×32 и GitHub справа.
-    let right_width = WINDOW_BUTTON_WIDTH * 3.0 + CHROME_SEPARATOR_WIDTH + GITHUB_BUTTON_WIDTH;
+    // Кнопки окна 46×32 справа.
+    let right_width = WINDOW_BUTTON_WIDTH * 3.0;
     let right_rect = Rect::from_min_max(
         pos2(rect.right() - right_width, rect.top()),
         pos2(rect.right(), rect.bottom()),
     );
     let maximized = state.maximized;
-    let github_on = github_available();
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(right_rect)
@@ -192,15 +174,6 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
             }
             if window_button(ui, UiIcon::Minimize, true, "Свернуть окно", false) {
                 action = ChromeAction::Minimize;
-            }
-            chrome_separator(ui);
-            let github_tip = if github_on {
-                "Открыть репозиторий на GitHub"
-            } else {
-                "Репозиторий GitHub пока не настроен"
-            };
-            if github_button(ui, github_on, github_tip) {
-                action = ChromeAction::OpenGithub;
             }
         },
     );
@@ -367,19 +340,6 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                         .clicked()
                     {
                         action = ChromeAction::CopyPath;
-                        ui.close();
-                    }
-                    ui.separator();
-                    let label = if github_on {
-                        "Открыть репозиторий на GitHub"
-                    } else {
-                        "GitHub пока не настроен"
-                    };
-                    if ui
-                        .add_enabled(github_on, egui::Button::new(label))
-                        .clicked()
-                    {
-                        action = ChromeAction::OpenGithub;
                         ui.close();
                     }
                 });
@@ -672,50 +632,6 @@ fn window_button(ui: &mut Ui, icon: UiIcon, enabled: bool, tooltip: &str, danger
     paint_ui_icon(&painter, rect.center(), 16.0, icon, color);
     let _ = response.on_hover_text(tooltip);
     clicked
-}
-
-fn github_button(ui: &mut Ui, enabled: bool, tooltip: &str) -> bool {
-    let p = palette();
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(GITHUB_BUTTON_WIDTH, CHROME_HEIGHT), Sense::click());
-    let hovered = enabled && response.hovered();
-    let keyboard = enabled && keyboard_activated(ui, &response);
-    let clicked = enabled && (response.clicked() || keyboard);
-    let painter = ui.painter().clone();
-    let hover_rect = rect.shrink2(vec2(3.0, 4.0));
-    if hovered {
-        painter.rect_filled(
-            hover_rect,
-            CornerRadius::same(CONTROL_RADIUS as u8),
-            p.surface_hover,
-        );
-    }
-    if enabled && response.has_focus() {
-        paint_focus_ring(&painter, hover_rect, CONTROL_RADIUS);
-    }
-    let color = if !enabled {
-        with_alpha(p.text_2, 82)
-    } else if hovered {
-        p.text
-    } else {
-        p.text_2
-    };
-    paint_ui_icon(&painter, rect.center(), 16.0, UiIcon::Github, color);
-    let _ = response.on_hover_text(tooltip);
-    clicked
-}
-
-fn chrome_separator(ui: &mut Ui) {
-    let p = palette();
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(CHROME_SEPARATOR_WIDTH, CHROME_HEIGHT), Sense::hover());
-    ui.painter().line_segment(
-        [
-            pos2(rect.center().x, rect.center().y - 8.0),
-            pos2(rect.center().x, rect.center().y + 8.0),
-        ],
-        Stroke::new(1.0, p.line),
-    );
 }
 
 // ----------------------------------------------------------------------

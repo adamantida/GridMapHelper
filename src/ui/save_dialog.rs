@@ -11,7 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use egui::{
-    Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Label, Layout, Margin, Rect,
+    Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Label, Layout, Margin, Rect,
     RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
 
@@ -19,11 +19,9 @@ use crate::app::{AtlasTab, TabId, TabSet};
 use crate::assets::AssetStatus;
 use crate::model::limits::MAX_TITLE_CHARS;
 use crate::persistence::write_project_file;
-use crate::theme::{
-    BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette,
-};
+use crate::theme::{BUTTON_HEIGHT, CONTROL_RADIUS, FontRole, PANEL_RADIUS, palette};
 
-use super::modals::{FlatButtonKind, activated, flat_button, floating_shadow};
+use super::modals::{FlatButtonKind, activated, flat_button, resizable_modal_shell};
 use super::top_bar::{UiIcon, paint_ui_icon};
 use super::widgets::{keyboard_activated, paint_focus_ring};
 
@@ -39,6 +37,14 @@ pub const DEFAULT_FILE_SLUG: &str = "gridmap-atlas";
 pub const MAX_SAVE_NAME_CHARS: usize = 100;
 /// Сколько последних папок хранит текущая сессия.
 pub const MAX_RECENT_FOLDERS: usize = 6;
+/// Ширина поверхности диалога сохранения по умолчанию (px).
+pub(crate) const SAVE_DIALOG_DEFAULT_WIDTH: f32 = 520.0;
+/// Высота поверхности диалога сохранения по умолчанию (px).
+pub(crate) const SAVE_DIALOG_DEFAULT_HEIGHT: f32 = 520.0;
+/// Минимальная ширина поверхности диалога сохранения (px).
+pub(crate) const SAVE_DIALOG_MIN_WIDTH: f32 = 420.0;
+/// Минимальная высота поверхности диалога сохранения (px).
+pub(crate) const SAVE_DIALOG_MIN_HEIGHT: f32 = 320.0;
 
 // ----------------------------------------------------------------------
 // Чистые функции: slug, имя файла, папка, режим
@@ -734,286 +740,299 @@ pub fn show_save_dialog(
     }
     let p = palette();
     let has_current = mode_available(tab, SaveMode::Current);
-    let modal = egui::Modal::new(Id::unique("gridmap_save_dialog"))
-        .backdrop_color(p.scrim)
-        .frame(
-            Frame::new()
-                .fill(p.panel_2)
-                .stroke(Stroke::new(1.0, p.line))
-                .corner_radius(CornerRadius::same(FLOATING_RADIUS as u8))
-                .shadow(floating_shadow())
-                .inner_margin(Margin::same(24)),
-        );
     let mut action = SaveDialogAction::None;
     let mut pick_folder = false;
-    let response = modal.show(ctx, |ui| {
-        ui.set_width(520.0);
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-
-        // Заголовок.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            save_badge(ui);
-            ui.add(Label::new(
-                RichText::new("Сохранить атлас")
-                    .font(FontId::new(17.0, FontRole::SansBold.family()))
-                    .color(p.text),
-            ));
-        });
-        ui.add_space(18.0);
-
-        // 1. Название проекта.
-        super::widgets::field_label(ui, "Название проекта");
-        ui.add_space(6.0);
-        let width = ui.available_width();
-        if text_input(
-            ui,
-            "gridmap_save_title",
-            &mut state.title,
-            "Название атласа",
-            true,
-            MAX_TITLE_CHARS,
-            width,
-        ) {
-            state.error = None;
-            state.overwrite_pending = false;
-            if !state.name_edited {
-                state.file_name = file_slug(&state.title);
-            }
-        }
-        ui.add_space(14.0);
-
-        // 2. Действие.
-        section_label(ui, "ДЕЙСТВИЕ");
-        ui.add_space(8.0);
-        mode_switch(ui, state, has_current);
-        if state.mode == SaveMode::Current
-            && let Some(path) = &tab.current_path
-        {
-            ui.add_space(8.0);
-            info_box(ui, &format!("Текущий файл: {}", path.display()), BoxKind::Info);
-        }
-        ui.add_space(14.0);
-
-        // 3. Куда сохранить.
-        section_label(ui, "КУДА СОХРАНИТЬ");
-        ui.add_space(8.0);
-        let editable = state.mode == SaveMode::NewFile;
-        ui.add_enabled_ui(editable, |ui| {
+    let response = resizable_modal_shell(
+        ctx,
+        "gridmap_save_dialog",
+        [SAVE_DIALOG_DEFAULT_WIDTH, SAVE_DIALOG_DEFAULT_HEIGHT],
+        vec2(SAVE_DIALOG_MIN_WIDTH, SAVE_DIALOG_MIN_HEIGHT),
+        |ui| {
+            // Заголовок.
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if dialog_button(ui, "Выбрать папку…", FlatButtonKind::Secondary) {
-                    pick_folder = true;
-                }
-                let folder_text = state
-                    .folder
-                    .as_ref()
-                    .map(|folder| shorten_path(&folder.display().to_string(), 44))
-                    .unwrap_or_else(|| "Папка не выбрана".to_owned());
-                let color = if state.folder.is_some() {
-                    p.text_2
-                } else {
-                    p.muted
-                };
+                ui.spacing_mut().item_spacing.x = 12.0;
+                save_badge(ui);
                 ui.add(Label::new(
-                    RichText::new(folder_text)
-                        .font(FontId::new(11.0, FontRole::Mono.family()))
-                        .color(color),
+                    RichText::new("Сохранить атлас")
+                        .font(FontId::new(17.0, FontRole::SansBold.family()))
+                        .color(p.text),
                 ));
             });
-            if !state.recent_folders.is_empty() {
-                ui.add_space(7.0);
-                let recent = state.recent_folders.clone();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    ui.add(Label::new(
-                        RichText::new("Недавние:")
-                            .font(FontId::new(10.5, FontRole::Sans.family()))
-                            .color(p.muted),
-                    ));
-                    for folder in recent {
-                        let selected = state.folder.as_ref() == Some(&folder);
-                        if small_chip(ui, &folder_label(&folder), selected) && editable {
-                            state.folder = Some(folder);
-                            state.error = None;
-                            state.overwrite_pending = false;
+            ui.add_space(14.0);
+            let mut confirm_overwrite = false;
+            let mut dismiss_overwrite = false;
+            let content_width = ui.available_width();
+
+            // Закреплённые уведомления над футером: всегда видны и не прокручиваются.
+            let import_text = (state.pending_imports > 0).then(|| {
+                format!(
+                    "Идёт импорт изображений: осталось декодировать файлов — {}. Сохранение станет доступно после завершения; «Отмена» закроет окно, а импорт продолжится в фоне.",
+                    state.pending_imports
+                )
+            });
+            let encoding_text = encoding_in_progress(tab).then(|| {
+                if state.encoding_total > 0 {
+                    let done = state.encoding_completed.min(state.encoding_total);
+                    format!(
+                        "Кодирование AVIF: {done} из {}. Сохранение станет доступно после завершения; «Отмена» закроет окно, а кодирование продолжится в фоне.",
+                        state.encoding_total
+                    )
+                } else {
+                    "Идёт кодирование изображений в AVIF. Сохранение станет доступно после завершения; «Отмена» закроет окно, а кодирование продолжится в фоне.".to_owned()
+                }
+            });
+            let pinned_error = state.error.clone();
+            let overwrite_text =
+                state
+                    .overwrite_pending
+                    .then(|| match resolve_target(state, tab) {
+                        Ok(target) => format!(
+                            "Файл «{}» уже существует. Перезаписать его?",
+                            target.path.display()
+                        ),
+                        Err(_) => "Файл уже существует. Перезаписать его?".to_owned(),
+                    });
+            let mut pinned_height = 0.0;
+            for text in [&import_text, &encoding_text, &pinned_error]
+                .into_iter()
+                .flatten()
+            {
+                pinned_height += 10.0 + info_box_height(ui, text, content_width);
+            }
+            if let Some(text) = &overwrite_text {
+                pinned_height += 10.0 + overwrite_box_height(ui, text, content_width);
+            }
+            let footer_h = 16.0 + BUTTON_HEIGHT;
+            let body_max_h = (ui.available_height() - pinned_height - footer_h).max(96.0);
+            egui::ScrollArea::vertical()
+                .id_salt("gridmap_save_body")
+                .auto_shrink([false, false])
+                .max_height(body_max_h.max(1.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                    // 1. Название проекта.
+                    super::widgets::field_label(ui, "Название проекта");
+                    ui.add_space(6.0);
+                    let width = ui.available_width();
+                    if text_input(
+                        ui,
+                        "gridmap_save_title",
+                        &mut state.title,
+                        "Название атласа",
+                        true,
+                        MAX_TITLE_CHARS,
+                        width,
+                    ) {
+                        state.error = None;
+                        state.overwrite_pending = false;
+                        if !state.name_edited {
+                            state.file_name = file_slug(&state.title);
                         }
                     }
-                });
-            }
-            ui.add_space(10.0);
-            super::widgets::field_label(ui, "Имя файла");
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let suffix_width = 76.0;
-                let field_width = (ui.available_width() - suffix_width - 6.0).max(120.0);
-                if text_input(
-                    ui,
-                    "gridmap_save_name",
-                    &mut state.file_name,
-                    "имя-файла",
-                    editable,
-                    MAX_SAVE_NAME_CHARS,
-                    field_width,
-                ) {
-                    state.name_edited = true;
-                    state.error = None;
-                    state.overwrite_pending = false;
-                }
-                ui.add(Label::new(
-                    RichText::new(GRIDMAP_SUFFIX)
-                        .font(FontId::new(11.5, FontRole::Mono.family()))
-                        .color(p.accent),
-                ));
-            });
-        });
-        ui.add_space(10.0);
-        let preview = save_path_preview(state, tab);
-        let preview_color = if state.mode == SaveMode::NewFile && state.folder.is_none() {
-            p.muted
-        } else {
-            p.text_2
-        };
-        Frame::new()
-            .fill(p.input_bg)
-            .stroke(Stroke::new(1.0, p.line))
-            .corner_radius(CornerRadius::same(CONTROL_RADIUS as u8))
-            .inner_margin(Margin::symmetric(9, 7))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(
-                    Label::new(
-                        RichText::new(preview)
-                            .font(FontId::new(11.0, FontRole::Mono.family()))
-                            .color(preview_color),
-                    )
-                    .wrap(),
-                );
-            });
+                    ui.add_space(14.0);
 
-        // Прогресс импорта: пока изображения декодируются в фоне, запись недоступна.
-        if state.pending_imports > 0 {
-            ui.add_space(10.0);
-            let text = format!(
-                "Идёт импорт изображений: осталось декодировать файлов — {}. Сохранение станет доступно после завершения; «Отмена» закроет окно, а импорт продолжится в фоне.",
-                state.pending_imports
-            );
-            info_box(ui, &text, BoxKind::Info);
-        }
+                    // 2. Действие.
+                    section_label(ui, "ДЕЙСТВИЕ");
+                    ui.add_space(8.0);
+                    mode_switch(ui, state, has_current);
+                    if state.mode == SaveMode::Current
+                        && let Some(path) = &tab.current_path
+                    {
+                        ui.add_space(8.0);
+                        info_box(
+                            ui,
+                            &format!("Текущий файл: {}", path.display()),
+                            BoxKind::Info,
+                        );
+                    }
+                    ui.add_space(14.0);
 
-        // Прогресс AVIF: пока кодирование идёт, запись недоступна.
-        if encoding_in_progress(tab) {
-            ui.add_space(10.0);
-            let text = if state.encoding_total > 0 {
-                let done = state.encoding_completed.min(state.encoding_total);
-                format!(
-                    "Кодирование AVIF: {done} из {}. Сохранение станет доступно после завершения; «Отмена» закроет окно, а кодирование продолжится в фоне.",
-                    state.encoding_total
-                )
-            } else {
-                "Идёт кодирование изображений в AVIF. Сохранение станет доступно после завершения; «Отмена» закроет окно, а кодирование продолжится в фоне.".to_owned()
-            };
-            info_box(ui, &text, BoxKind::Info);
-        }
-
-        // Inline-ошибка.
-        if let Some(error) = state.error.clone() {
-            ui.add_space(10.0);
-            info_box(ui, &error, BoxKind::Error);
-        }
-
-        // 4. Подтверждение перезаписи.
-        let mut confirm_overwrite = false;
-        let mut dismiss_overwrite = false;
-        if state.overwrite_pending {
-            ui.add_space(10.0);
-            let text = match resolve_target(state, tab) {
-                Ok(target) => format!(
-                    "Файл «{}» уже существует. Перезаписать его?",
-                    target.path.display()
-                ),
-                Err(_) => "Файл уже существует. Перезаписать его?".to_owned(),
-            };
-            Frame::new()
-                .fill(p.danger_soft)
-                .stroke(Stroke::new(1.0, p.danger_border))
-                .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
-                .inner_margin(Margin::symmetric(11, 9))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-                    ui.add(
-                        Label::new(
-                            RichText::new(text)
-                                .font(FontId::new(12.0, FontRole::Sans.family()))
-                                .color(p.danger_text),
-                        )
-                        .wrap(),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if dialog_button(ui, "Перезаписать", FlatButtonKind::Danger) {
-                            confirm_overwrite = true;
+                    // 3. Куда сохранить.
+                    section_label(ui, "КУДА СОХРАНИТЬ");
+                    ui.add_space(8.0);
+                    let editable = state.mode == SaveMode::NewFile;
+                    ui.add_enabled_ui(editable, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if dialog_button(ui, "Выбрать папку…", FlatButtonKind::Secondary)
+                            {
+                                pick_folder = true;
+                            }
+                            let folder_text = state
+                                .folder
+                                .as_ref()
+                                .map(|folder| shorten_path(&folder.display().to_string(), 44))
+                                .unwrap_or_else(|| "Папка не выбрана".to_owned());
+                            let color = if state.folder.is_some() {
+                                p.text_2
+                            } else {
+                                p.muted
+                            };
+                            let folder_font = FontId::new(11.0, FontRole::Mono.family());
+                            let remaining = (ui.available_width() - 4.0).max(40.0);
+                            let folder_text = super::widgets::truncate_text(
+                                ui.painter(),
+                                &folder_text,
+                                folder_font.clone(),
+                                remaining,
+                            );
+                            ui.add(Label::new(
+                                RichText::new(folder_text).font(folder_font).color(color),
+                            ));
+                        });
+                        if !state.recent_folders.is_empty() {
+                            ui.add_space(7.0);
+                            let recent = state.recent_folders.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                ui.add(Label::new(
+                                    RichText::new("Недавние:")
+                                        .font(FontId::new(10.5, FontRole::Sans.family()))
+                                        .color(p.muted),
+                                ));
+                                for folder in recent {
+                                    let selected = state.folder.as_ref() == Some(&folder);
+                                    if small_chip(ui, &folder_label(&folder), selected) && editable
+                                    {
+                                        state.folder = Some(folder);
+                                        state.error = None;
+                                        state.overwrite_pending = false;
+                                    }
+                                }
+                            });
                         }
-                        if dialog_button(ui, "Отменить", FlatButtonKind::Secondary) {
-                            dismiss_overwrite = true;
-                        }
+                        ui.add_space(10.0);
+                        super::widgets::field_label(ui, "Имя файла");
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let suffix_width = 76.0;
+                            let field_width =
+                                (ui.available_width() - suffix_width - 6.0).max(120.0);
+                            if text_input(
+                                ui,
+                                "gridmap_save_name",
+                                &mut state.file_name,
+                                "имя-файла",
+                                editable,
+                                MAX_SAVE_NAME_CHARS,
+                                field_width,
+                            ) {
+                                state.name_edited = true;
+                                state.error = None;
+                                state.overwrite_pending = false;
+                            }
+                            ui.add(Label::new(
+                                RichText::new(GRIDMAP_SUFFIX)
+                                    .font(FontId::new(11.5, FontRole::Mono.family()))
+                                    .color(p.accent),
+                            ));
+                        });
                     });
-                });
-        }
-
-        // 6. Кнопки.
-        ui.add_space(18.0);
-        let mut primary_clicked = false;
-        let mut cancel_clicked = false;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let primary_label = match state.mode {
-                SaveMode::NewFile => "Создать и сохранить",
-                SaveMode::Current => "Сохранить",
-            };
-            if dialog_button(ui, primary_label, FlatButtonKind::Primary) {
-                primary_clicked = true;
-            }
-            if dialog_button(ui, "Отмена", FlatButtonKind::Secondary) {
-                cancel_clicked = true;
-            }
-        });
-
-        if cancel_clicked {
-            action = SaveDialogAction::Cancel;
-        }
-        if dismiss_overwrite {
-            state.overwrite_pending = false;
-        }
-        if confirm_overwrite {
-            match plan_dialog_save(state, tab) {
-                Ok(target) => {
-                    state.error = None;
-                    action = SaveDialogAction::Save {
-                        tab_id: state.tab_id.unwrap_or(tab.tab_id),
-                        target,
-                        title: state.title.clone(),
-                    };
-                }
-                Err(error) => {
-                    state.overwrite_pending = false;
-                    state.error = Some(error_text(&error, state));
-                }
-            }
-        }
-        if primary_clicked && action == SaveDialogAction::None {
-            match plan_dialog_save(state, tab) {
-                Err(error) => {
-                    state.overwrite_pending = false;
-                    state.error = Some(error_text(&error, state));
-                }
-                Ok(target) => {
-                    if needs_overwrite(&target) && !state.overwrite_pending {
-                        state.error = None;
-                        state.overwrite_pending = true;
+                    ui.add_space(10.0);
+                    let preview = save_path_preview(state, tab);
+                    let preview_color = if state.mode == SaveMode::NewFile && state.folder.is_none()
+                    {
+                        p.muted
                     } else {
+                        p.text_2
+                    };
+                    Frame::new()
+                        .fill(p.input_bg)
+                        .stroke(Stroke::new(1.0, p.line))
+                        .corner_radius(CornerRadius::same(CONTROL_RADIUS as u8))
+                        .inner_margin(Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                Label::new(
+                                    RichText::new(preview)
+                                        .font(FontId::new(11.0, FontRole::Mono.family()))
+                                        .color(preview_color),
+                                )
+                                .wrap(),
+                            );
+                        });
+                });
+
+            // Закреплённые уведомления над футером: всегда видны, не прокручиваются.
+            if let Some(text) = &import_text {
+                ui.add_space(10.0);
+                info_box(ui, text, BoxKind::Info);
+            }
+            if let Some(text) = &encoding_text {
+                ui.add_space(10.0);
+                info_box(ui, text, BoxKind::Info);
+            }
+            if let Some(error) = &pinned_error {
+                ui.add_space(10.0);
+                info_box(ui, error, BoxKind::Error);
+            }
+            if let Some(text) = &overwrite_text {
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(p.danger_soft)
+                    .stroke(Stroke::new(1.0, p.danger_border))
+                    .corner_radius(CornerRadius::same(PANEL_RADIUS as u8))
+                    .inner_margin(Margin::symmetric(11, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(text)
+                                    .font(FontId::new(12.0, FontRole::Sans.family()))
+                                    .color(p.danger_text),
+                            )
+                            .wrap(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if dialog_button(ui, "Перезаписать", FlatButtonKind::Danger)
+                            {
+                                confirm_overwrite = true;
+                            }
+                            if dialog_button(ui, "Отменить", FlatButtonKind::Secondary) {
+                                dismiss_overwrite = true;
+                            }
+                        });
+                    });
+            }
+
+            // 6. Кнопки.
+            ui.add_space(16.0);
+            let mut primary_clicked = false;
+            let mut cancel_clicked = false;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let primary_label = match state.mode {
+                    SaveMode::NewFile => "Создать и сохранить",
+                    SaveMode::Current => "Сохранить",
+                };
+                if dialog_button_enabled(
+                    ui,
+                    primary_label,
+                    FlatButtonKind::Primary,
+                    !state.overwrite_pending,
+                ) {
+                    primary_clicked = true;
+                }
+                if dialog_button(ui, "Отмена", FlatButtonKind::Secondary) {
+                    cancel_clicked = true;
+                }
+            });
+
+            if cancel_clicked {
+                action = SaveDialogAction::Cancel;
+            }
+            if dismiss_overwrite {
+                state.overwrite_pending = false;
+            }
+            if confirm_overwrite {
+                match plan_dialog_save(state, tab) {
+                    Ok(target) => {
                         state.error = None;
                         action = SaveDialogAction::Save {
                             tab_id: state.tab_id.unwrap_or(tab.tab_id),
@@ -1021,10 +1040,35 @@ pub fn show_save_dialog(
                             title: state.title.clone(),
                         };
                     }
+                    Err(error) => {
+                        state.overwrite_pending = false;
+                        state.error = Some(error_text(&error, state));
+                    }
                 }
             }
-        }
-    });
+            if primary_clicked && action == SaveDialogAction::None && !state.overwrite_pending {
+                match plan_dialog_save(state, tab) {
+                    Err(error) => {
+                        state.overwrite_pending = false;
+                        state.error = Some(error_text(&error, state));
+                    }
+                    Ok(target) => {
+                        if needs_overwrite(&target) {
+                            state.error = None;
+                            state.overwrite_pending = true;
+                        } else {
+                            state.error = None;
+                            action = SaveDialogAction::Save {
+                                tab_id: state.tab_id.unwrap_or(tab.tab_id),
+                                target,
+                                title: state.title.clone(),
+                            };
+                        }
+                    }
+                }
+            }
+        },
+    );
     if response.should_close() && action == SaveDialogAction::None {
         action = SaveDialogAction::Cancel;
     }
@@ -1115,6 +1159,42 @@ fn info_box(ui: &mut Ui, text: &str, kind: BoxKind) {
                 .wrap(),
             );
         });
+}
+
+/// Высота информационного блока `info_box` с учётом рамки 1 px, отступов
+/// `Margin::symmetric(12, 10)` и переноса текста (px).
+fn info_box_height(ui: &Ui, text: &str, width: f32) -> f32 {
+    let p = palette();
+    let wrap_width = (width - 26.0).max(40.0);
+    let text_height = ui
+        .painter()
+        .layout(
+            text.to_owned(),
+            FontId::new(12.0, FontRole::Sans.family()),
+            p.text_2,
+            wrap_width,
+        )
+        .size()
+        .y;
+    text_height + 22.0
+}
+
+/// Высота блока подтверждения перезаписи с рамкой 1 px, отступами
+/// `Margin::symmetric(11, 9)`, текстом и кнопками (px).
+fn overwrite_box_height(ui: &Ui, text: &str, width: f32) -> f32 {
+    let p = palette();
+    let wrap_width = (width - 24.0).max(40.0);
+    let text_height = ui
+        .painter()
+        .layout(
+            text.to_owned(),
+            FontId::new(12.0, FontRole::Sans.family()),
+            p.danger_text,
+            wrap_width,
+        )
+        .size()
+        .y;
+    text_height + 20.0 + 8.0 + BUTTON_HEIGHT
 }
 
 fn text_input(
@@ -1279,10 +1359,14 @@ fn small_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
 }
 
 fn dialog_button(ui: &mut Ui, label: &str, kind: FlatButtonKind) -> bool {
+    dialog_button_enabled(ui, label, kind, true)
+}
+
+fn dialog_button_enabled(ui: &mut Ui, label: &str, kind: FlatButtonKind, enabled: bool) -> bool {
     let p = palette();
     let font = FontId::new(12.5, FontRole::SansMedium.family());
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, p.text);
     let width = (galley.size().x + 28.0).max(88.0);
-    let response = flat_button(ui, label, kind, width, true);
-    activated(ui, &response)
+    let response = flat_button(ui, label, kind, width, enabled);
+    enabled && activated(ui, &response)
 }

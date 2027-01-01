@@ -1,6 +1,9 @@
 //! Базовая геометрия: прямоугольники, якоря, кубическая кривая и наконечник.
 
-use crate::model::{Anchor, AnchorId, Location, Note, Project};
+use crate::model::{
+    Anchor, AnchorId, Location, MAX_NOTE_HEIGHT, MAX_NOTE_WIDTH, MIN_NOTE_HEIGHT, MIN_NOTE_WIDTH,
+    NOTE_DEFAULT_WIDTH, NOTE_PAD_X, Note, Project,
+};
 
 /// Отступ декоративной рамки локации от края изображения (мировые px).
 pub const FRAME_PAD: f32 = 7.0;
@@ -36,8 +39,10 @@ pub const ARROW_CORE_HALF_WIDTH: f32 = 5.1;
 /// Глубина выемки основного наконечника (доля длины).
 pub const ARROW_CORE_NOTCH: f32 = 0.7;
 
-/// Ширина заметки в мировых px (как в макете).
-pub const NOTE_WIDTH: f32 = 236.0;
+/// Ширина заметки по умолчанию в мировых px (как в макете).
+///
+/// Совместимый алиас на [`crate::model::NOTE_DEFAULT_WIDTH`].
+pub const NOTE_WIDTH: f32 = NOTE_DEFAULT_WIDTH;
 /// Высота заметки без текста (заголовок, служебная строка и отступы).
 ///
 /// Должна совпадать с `note_chrome_height()` в `src/canvas/layout.rs`
@@ -306,18 +311,43 @@ pub fn resize_handle_center(location: &Location) -> [f32; 2] {
     [image.right(), image.bottom()]
 }
 
-/// Оценка высоты заметки по её тексту (без измерения шрифта).
+/// Ширина заметки в мировых px: конечное значение в пределах
+/// `[MIN_NOTE_WIDTH, MAX_NOTE_WIDTH]`, иначе `NOTE_DEFAULT_WIDTH`.
+pub fn note_width(note: &Note) -> f32 {
+    if note.width.is_finite() {
+        note.width.clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH)
+    } else {
+        NOTE_DEFAULT_WIDTH
+    }
+}
+
+/// Оценка высоты заметки с учётом её ширины, текста и явной высоты `note.height`.
+///
+/// Автоматическая (требуемая текстом) высота не обрезается сверху `MAX_NOTE_HEIGHT`:
+/// верхняя граница применяется только к явной высоте пользователя.
 pub fn note_height(note: &Note) -> f32 {
+    let width = note_width(note);
+    let usable = width - 2.0 * NOTE_PAD_X;
+    let chars_per_line = ((usable / (NOTE_DEFAULT_WIDTH - 2.0 * NOTE_PAD_X))
+        * NOTE_TEXT_CHARS_PER_LINE as f32)
+        .floor()
+        .max(1.0) as usize;
     let chars = note.text.chars().count();
-    let lines = chars.div_ceil(NOTE_TEXT_CHARS_PER_LINE);
+    let lines = chars.div_ceil(chars_per_line);
     let text_height =
         (lines as f32 * NOTE_TEXT_LINE_HEIGHT + NOTE_TEXT_LINE_PADDING).max(NOTE_MIN_TEXT_HEIGHT);
-    NOTE_BASE_HEIGHT + text_height
+    let required = NOTE_BASE_HEIGHT + text_height;
+    let explicit = note
+        .height
+        .filter(|height| height.is_finite())
+        .map(|height| height.clamp(MIN_NOTE_HEIGHT, MAX_NOTE_HEIGHT))
+        .unwrap_or(0.0);
+    required.max(explicit).max(MIN_NOTE_HEIGHT)
 }
 
 /// Оценка прямоугольника заметки в мировых координатах.
 pub fn note_rect(note: &Note) -> Rect {
-    Rect::new(note.x, note.y, NOTE_WIDTH, note_height(note))
+    Rect::new(note.x, note.y, note_width(note), note_height(note))
 }
 
 /// Точка на кубической кривой Безье (формула из `cubicGeo` макета).

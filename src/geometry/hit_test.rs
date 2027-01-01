@@ -14,8 +14,8 @@ use crate::model::{
 };
 
 use super::base::{
-    anchor_world_pos, anchor_world_pos_by_id, distance, location_card_rect, note_rect,
-    resize_handle_center,
+    Rect, anchor_world_pos, anchor_world_pos_by_id, distance, location_card_rect, note_rect,
+    note_width, resize_handle_center,
 };
 use super::labels::{PathLabel, estimate_label_size, layout_path_labels_from_geometries};
 use super::path::{
@@ -252,6 +252,7 @@ pub fn hit_test(
         selected_path,
         &labels,
         Some(&geometries),
+        None,
     )
 }
 
@@ -273,13 +274,38 @@ pub fn hit_test_with_labels(
     selected_path: Option<&PathId>,
     labels: &[PathLabel],
 ) -> Option<HitTarget> {
-    hit_test_resolved(
+    hit_test_with_labels_and_note_heights(
         project,
         point,
         selected_location,
         selected_path,
         labels,
         None,
+    )
+}
+
+/// Полный hit-test полотна с готовыми подписями и измеренными высотами заметок.
+///
+/// `note_heights` задаёт измеренную эффективную высоту заметок в мировых px
+/// (например, из canvas-раскладки): для заметки из карты берётся
+/// `Rect { x, y, width: note_width(note), height }`, иначе — оценка [`note_rect`].
+/// Остальные правила приоритетов те же, что у [`hit_test_with_labels`].
+pub fn hit_test_with_labels_and_note_heights(
+    project: &Project,
+    world: [f32; 2],
+    selected_location: Option<&LocationId>,
+    selected_path: Option<&PathId>,
+    labels: &[PathLabel],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> Option<HitTarget> {
+    hit_test_resolved(
+        project,
+        world,
+        selected_location,
+        selected_path,
+        labels,
+        None,
+        note_heights,
     )
 }
 
@@ -290,6 +316,7 @@ fn hit_test_resolved(
     selected_path: Option<&PathId>,
     labels: &[PathLabel],
     geometries: Option<&HashMap<PathId, PathGeometry>>,
+    note_heights: Option<&HashMap<NoteId, f32>>,
 ) -> Option<HitTarget> {
     if let Some(location_id) = hit_test_resize_handle(project, selected_location, point) {
         return Some(HitTarget::ResizeHandle { location_id });
@@ -358,7 +385,14 @@ fn hit_test_resolved(
                 }
             }
             Block::Note(_, note) => {
-                if note_rect(note).contains(point) {
+                let rect = note_heights
+                    .and_then(|heights| heights.get(&note.id))
+                    .filter(|height| height.is_finite())
+                    .map_or_else(
+                        || note_rect(note),
+                        |height| Rect::new(note.x, note.y, note_width(note), *height),
+                    );
+                if rect.contains(point) {
                     consider_hit(
                         &mut best,
                         rank,

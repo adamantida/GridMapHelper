@@ -26,8 +26,8 @@ use gridmap_helper::geometry::{
 use gridmap_helper::model::{
     Anchor, AnchorId, AssetId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, LOCATION_ASPECT_MAX,
     LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX, LOCATION_WIDTH_MIN, LayerKind, Location, LocationId,
-    MAX_ATTACH, MIN_ATTACH, Note, NoteId, NoteTone, Path, PathId, PathKind, PathRouting, PathShape,
-    Project, TabId, layer_sort_key,
+    MAX_ATTACH, MIN_ATTACH, NOTE_DEFAULT_WIDTH, Note, NoteId, NoteTone, Path, PathId, PathKind,
+    PathRouting, PathShape, Project, TabId, layer_sort_key,
 };
 use gridmap_helper::persistence::{
     FORMAT_ID, FORMAT_VERSION, LoadError, ProjectFile, read_project_file, validate_project_file,
@@ -105,6 +105,8 @@ fn make_note(id: &str, x: f32, y: f32) -> Note {
         id: NoteId::from(id),
         x,
         y,
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
         tone: NoteTone::Parchment,
         title: "Заметка".to_owned(),
         text: "Текст заметки.".to_owned(),

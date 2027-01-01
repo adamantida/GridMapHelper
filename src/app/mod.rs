@@ -31,7 +31,7 @@ use crate::model::limits::{MAX_IMAGE_BYTES, MAX_LOCATIONS};
 use crate::persistence::read_project_file;
 use crate::theme::palette;
 use crate::ui::{
-    CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, GITHUB_URL, InspectorDeleteRequest,
+    CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, InspectorDeleteRequest,
     InspectorState, RouteDialogState, SaveDialogAction, SaveDialogError, SaveDialogState,
     SaveError, SaveMode, TOP_BAR_HEIGHT, add_recent_folder, check_target_not_open_elsewhere,
     save_tab_to, show_about_dialog, show_confirm_dialog, show_drop_overlay, show_empty_state,
@@ -330,7 +330,6 @@ impl GridMapApp {
             ChromeAction::CopyPath => self.copy_current_path(ctx),
             ChromeAction::Shortcuts => self.ui.shortcuts_open = true,
             ChromeAction::About => self.ui.about_open = true,
-            ChromeAction::OpenGithub => self.open_github(ctx),
         }
         ctx.request_repaint();
     }
@@ -1307,14 +1306,6 @@ impl GridMapApp {
         self.push_toast(Toast::success("Путь к файлу скопирован"));
     }
 
-    fn open_github(&mut self, ctx: &egui::Context) {
-        if let Some(url) = GITHUB_URL.filter(|url| !url.trim().is_empty()) {
-            ctx.open_url(egui::OpenUrl::new_tab(url));
-        } else {
-            self.push_toast(Toast::info("Репозиторий GitHub пока не настроен"));
-        }
-    }
-
     // ------------------------------------------------------------------
     // Ввод полотна, тосты, фоновые события
     // ------------------------------------------------------------------
@@ -1653,7 +1644,7 @@ impl eframe::App for GridMapApp {
             );
         }
 
-        // 1. Шапка окна (32 px): меню, вкладки, «+», GitHub, кнопки окна.
+        // 1. Шапка окна (32 px): меню, вкладки, «+», кнопки окна.
         let mut chrome_action = ChromeAction::None;
         {
             let tabs = &self.tabs;

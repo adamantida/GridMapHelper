@@ -11,7 +11,9 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::{AssetError, AssetStatus, AssetStore, register_loaded_image_from_data_url};
-use crate::model::limits::{DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, DEFAULT_TRAVEL_HOURS};
+use crate::model::limits::{
+    DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, DEFAULT_TRAVEL_HOURS, NOTE_DEFAULT_WIDTH,
+};
 use crate::model::parse_duration_hours;
 use crate::model::{Anchor, AnchorId, Group, GroupId, Location, LocationId, Note, NoteAttachment};
 use crate::model::{
@@ -139,6 +141,10 @@ pub struct NoteDto {
     pub id: NoteId,
     pub x: f32,
     pub y: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
     pub tone: NoteTone,
     pub title: String,
     pub text: String,
@@ -255,6 +261,12 @@ impl ProjectFile {
                     id: note.id.clone(),
                     x: note.x,
                     y: note.y,
+                    width: if note.width != NOTE_DEFAULT_WIDTH {
+                        Some(note.width)
+                    } else {
+                        None
+                    },
+                    height: note.height,
                     tone: note.tone,
                     title: note.title.clone(),
                     text: note.text.clone(),
@@ -357,6 +369,8 @@ impl ProjectFile {
                 id: note.id.clone(),
                 x: note.x,
                 y: note.y,
+                width: note.width.unwrap_or(NOTE_DEFAULT_WIDTH),
+                height: note.height,
                 tone: note.tone,
                 title: note.title.clone(),
                 text: note.text.clone(),

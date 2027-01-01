@@ -12,6 +12,8 @@
 //! клавиши (`↑/↓`, `Home/End`, `Enter/Space`, `Esc`, `Tab`) — [`menu_key_action`],
 //! вызываемый из `canvas::input::handle_canvas_input`.
 
+use std::collections::HashMap;
+
 use egui::{
     Align2, Color32, Context, CornerRadius, Event, Frame, Id, Key, Margin, Order, Pos2, Rect,
     Sense, Shadow, Stroke, Ui, Vec2, pos2, vec2,
@@ -22,7 +24,7 @@ use crate::app::state::{
     BlockRef, InlineTarget, SelectModifiers, Selection, Toast, Tool, group_of_block,
 };
 use crate::app::tab::AtlasTab;
-use crate::geometry::hit_test::{HitTarget, hit_test_with_labels};
+use crate::geometry::hit_test::{HitTarget, hit_test_with_labels_and_note_heights};
 use crate::geometry::labels::PathLabel;
 use crate::geometry::{anchor_world_pos_by_id, default_waypoints};
 use crate::model::{
@@ -1077,6 +1079,20 @@ pub fn context_target_for_click(
     modifiers: SelectModifiers,
     labels: &[PathLabel],
 ) -> ContextTarget {
+    context_target_for_click_with_note_heights(tab, world, modifiers, labels, None)
+}
+
+/// То же, что [`context_target_for_click`], но с измеренными высотами заметок
+/// (`NoteId -> эффективная высота в мировых px`): правый клик по нижней части
+/// нарисованной карточки выбирает заметку, а не пустое полотно.
+#[must_use]
+pub fn context_target_for_click_with_note_heights(
+    tab: &mut AtlasTab,
+    world: [f32; 2],
+    modifiers: SelectModifiers,
+    labels: &[PathLabel],
+    note_heights: Option<&HashMap<NoteId, f32>>,
+) -> ContextTarget {
     let selected_location = match &tab.selection {
         Selection::Location(id) => Some(id.clone()),
         _ => None,
@@ -1085,12 +1101,13 @@ pub fn context_target_for_click(
         Selection::Path(id) => Some(id.clone()),
         _ => None,
     };
-    let hit = hit_test_with_labels(
+    let hit = hit_test_with_labels_and_note_heights(
         &tab.project,
         world,
         selected_location.as_ref(),
         selected_path.as_ref(),
         labels,
+        note_heights,
     );
     let block = match hit {
         Some(HitTarget::ResizeHandle { location_id }) => Some(BlockRef::Location(location_id)),

@@ -9,7 +9,9 @@ use std::collections::HashSet;
 
 use thiserror::Error;
 
-use crate::geometry::{DEFAULT_BEND, anchor_world_pos_by_id, default_waypoints, find_anchor};
+use crate::geometry::{
+    DEFAULT_BEND, anchor_world_pos_by_id, default_waypoints, find_anchor, note_height, note_width,
+};
 use crate::model::*;
 
 use super::state::{
@@ -390,6 +392,35 @@ pub fn resize_location(tab: &mut AtlasTab, location_id: &LocationId, width: f32)
     }
     let before = tab.project.clone();
     apply_resize_location(&mut tab.project, location_id, width);
+    tab.history.record(before, &tab.project)
+}
+
+/// Задаёт ширину и высоту заметки; `height = None` возвращает автоматическую высоту.
+///
+/// Ширина ограничивается `[MIN_NOTE_WIDTH, MAX_NOTE_WIDTH]`, явная высота —
+/// `[MIN_NOTE_HEIGHT, MAX_NOTE_HEIGHT]`; неконечные значения отклоняются (`false`).
+/// При изменении пишется одна запись истории.
+pub fn resize_note(tab: &mut AtlasTab, note_id: &NoteId, width: f32, height: Option<f32>) -> bool {
+    if !width.is_finite() {
+        return false;
+    }
+    let width = width.clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH);
+    let height = match height {
+        Some(height) if height.is_finite() => Some(height.clamp(MIN_NOTE_HEIGHT, MAX_NOTE_HEIGHT)),
+        Some(_) => return false,
+        None => None,
+    };
+    let Some(note) = find_note(&tab.project, note_id) else {
+        return false;
+    };
+    if note.width == width && note.height == height {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(note) = find_note_mut(&mut tab.project, note_id) {
+        note.width = width;
+        note.height = height;
+    }
     tab.history.record(before, &tab.project)
 }
 
@@ -875,6 +906,8 @@ pub fn add_note(tab: &mut AtlasTab, x: f32, y: f32) -> Option<NoteId> {
         id: id.clone(),
         x: finite_or_zero(x),
         y: finite_or_zero(y),
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
         tone: NoteTone::Parchment,
         title: "Заметка Мастера".to_owned(),
         text: String::new(),
@@ -1230,7 +1263,9 @@ pub fn move_group(tab: &mut AtlasTab, group_id: &GroupId, dx: f32, dy: f32) -> b
 /// Начинает перетаскивание: открывает транзакцию истории и запоминает вид drag.
 ///
 /// Для `DragKind::Move` требуется непустое выделение блоков, для `Resize` — существующая
-/// локация, для `Waypoint` — существующий путь в режиме `Over` с формой `Flex`/`Angular`
+/// локация, для `ResizeNote` — существующая заметка (стартовая высота — оценка
+/// `note_height`; для измеренной высоты используйте [`begin_note_resize`]), для
+/// `Waypoint` — существующий путь в режиме `Over` с формой `Flex`/`Angular`
 /// и допустимый индекс (для пустых `waypoints` допускаются индексы точек формы по
 /// умолчанию). Перетаскивание недоступно, если уже идёт сессия drag, активно
 /// inline-редактирование или открыта чужая транзакция истории; в этих случаях
@@ -1242,6 +1277,7 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
     let valid = match &kind {
         DragKind::Move => !tab.selection.blocks(&tab.project).is_empty(),
         DragKind::Resize(location_id) => find_location(&tab.project, location_id).is_some(),
+        DragKind::ResizeNote(note_id) => find_note(&tab.project, note_id).is_some(),
         DragKind::Waypoint { path_id, index } => {
             let Some(path) = find_path(&tab.project, path_id) else {
                 return false;
@@ -1260,23 +1296,71 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
     if !valid {
         return false;
     }
+    let start_height = match &kind {
+        DragKind::ResizeNote(note_id) => find_note(&tab.project, note_id)
+            .map(note_height)
+            .unwrap_or(0.0),
+        _ => 0.0,
+    };
     tab.history.begin_transaction(&tab.project);
     tab.drag = Some(DragSession {
         kind,
         dx: 0.0,
         dy: 0.0,
         moved: false,
+        start_height,
     });
+    true
+}
+
+/// Начинает перетаскивание ручки ресайза заметки с измеренной эффективной высотой
+/// карточки `start_height_world` (мировые px), чтобы старт не прыгал у заметки с
+/// автоматической высотой (`height = None`).
+///
+/// Открывает транзакцию истории, как [`begin_drag`]. Возвращает `false`, если
+/// `start_height_world` неконечна, заметка не найдена или перетаскивание недоступно
+/// (активный drag, inline-редактирование, открытая чужая транзакция истории).
+pub fn begin_note_resize(tab: &mut AtlasTab, note_id: &NoteId, start_height_world: f32) -> bool {
+    if !start_height_world.is_finite() || find_note(&tab.project, note_id).is_none() {
+        return false;
+    }
+    if !begin_drag(tab, DragKind::ResizeNote(note_id.clone())) {
+        return false;
+    }
+    if let Some(session) = &mut tab.drag {
+        session.start_height = start_height_world;
+    }
     true
 }
 
 /// Обновляет активное перетаскивание суммарным смещением указателя `(dx, dy)` в мировых
 /// координатах от точки pointer down.
 ///
-/// Проект восстанавливается из снимка транзакции и получает суммарный сдвиг заново,
-/// поэтому серия вызовов не накапливает дрейф, а `Resize` считается от исходной ширины.
+/// Делегирует в [`update_drag_with_note_metrics`] без измеренной метрики: требуемая
+/// высота заметки оценивается `geometry::note_height`.
 /// Возвращает `true`, если проект отличается от снимка начала перетаскивания.
 pub fn update_drag(tab: &mut AtlasTab, dx: f32, dy: f32) -> bool {
+    update_drag_with_note_metrics(tab, dx, dy, None)
+}
+
+/// Обновляет активное перетаскивание с дополнительной метрикой для `ResizeNote`.
+///
+/// Проект восстанавливается из снимка транзакции и получает суммарный сдвиг заново,
+/// поэтому серия вызовов не накапливает дрейф, а `Resize` считается от исходной ширины.
+/// Для `ResizeNote` ширина считается от исходной, а высота — как максимум из
+/// `start_height + dy` и требуемой высоты при новой ширине. `note_required_height`
+/// задаёт измеренную требуемую высоту карточки (хром + тело, как у `note_height`)
+/// по `(текст, ширина)` в мировых px; `None` использует оценку `geometry::note_height`.
+/// Если ширина и высота не изменились (в пределах `1e-4`), проект остаётся снимком
+/// и возвращается `false` (автоматическая высота `None` не превращается в `Some`).
+/// Возвращает `true`, если проект отличается от снимка начала перетаскивания.
+#[allow(clippy::type_complexity)]
+pub fn update_drag_with_note_metrics(
+    tab: &mut AtlasTab,
+    dx: f32,
+    dy: f32,
+    note_required_height: Option<&dyn Fn(&str, f32) -> f32>,
+) -> bool {
     if !dx.is_finite() || !dy.is_finite() {
         return false;
     }
@@ -1297,6 +1381,34 @@ pub fn update_drag(tab: &mut AtlasTab, dx: f32, dy: f32) -> bool {
             };
             let width = (location.width + dx).clamp(MIN_LOCATION_WIDTH, MAX_LOCATION_WIDTH);
             apply_resize_location(&mut project, location_id, width)
+        }
+        DragKind::ResizeNote(note_id) => {
+            let Some(initial) = find_note(&project, note_id) else {
+                return false;
+            };
+            let initial_width = note_width(initial);
+            let width = (initial_width + dx).clamp(MIN_NOTE_WIDTH, MAX_NOTE_WIDTH);
+            let required = match note_required_height {
+                Some(measure_required_height) => measure_required_height(&initial.text, width),
+                None => {
+                    let mut auto_note = initial.clone();
+                    auto_note.width = width;
+                    auto_note.height = None;
+                    note_height(&auto_note)
+                }
+            };
+            let start_height = tab
+                .drag
+                .as_ref()
+                .map_or_else(|| note_height(initial), |session| session.start_height);
+            let height = (start_height + dy)
+                .max(required)
+                .clamp(MIN_NOTE_HEIGHT, MAX_NOTE_HEIGHT);
+            if (width - initial_width).abs() <= 1e-4 && (height - start_height).abs() <= 1e-4 {
+                false
+            } else {
+                apply_resize_note(&mut project, note_id, width, Some(height))
+            }
         }
         DragKind::Waypoint { path_id, index } => {
             apply_waypoint_drag(&mut project, path_id, *index, dx, dy)
@@ -1610,6 +1722,23 @@ fn apply_resize_location(project: &mut Project, location_id: &LocationId, width:
     }
     location.width = width;
     sync_attached_notes(project, location_id);
+    true
+}
+
+fn apply_resize_note(
+    project: &mut Project,
+    note_id: &NoteId,
+    width: f32,
+    height: Option<f32>,
+) -> bool {
+    let Some(note) = find_note_mut(project, note_id) else {
+        return false;
+    };
+    if note.width == width && note.height == height {
+        return false;
+    }
+    note.width = width;
+    note.height = height;
     true
 }
 

@@ -6,7 +6,8 @@
 
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Layout, Margin,
-    Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2,
+    vec2,
 };
 
 use crate::app::{ConfirmDialog, Toast, ToastKind};
@@ -17,6 +18,15 @@ use crate::theme::{
 
 use super::top_bar::{UiIcon, paint_ui_icon};
 use super::widgets::{keyboard_activated, paint_focus_ring};
+
+/// Размер поверхности окна «Горячие клавиши» по умолчанию (px).
+pub(crate) const SHORTCUTS_DIALOG_DEFAULT_SIZE: [f32; 2] = [560.0, 360.0];
+/// Минимальный размер поверхности окна «Горячие клавиши» (px).
+pub(crate) const SHORTCUTS_DIALOG_MIN_SIZE: [f32; 2] = [380.0, 240.0];
+/// Размер поверхности окна «О программе» по умолчанию (px).
+pub(crate) const ABOUT_DIALOG_DEFAULT_SIZE: [f32; 2] = [448.0, 260.0];
+/// Минимальный размер поверхности окна «О программе» (px).
+pub(crate) const ABOUT_DIALOG_MIN_SIZE: [f32; 2] = [320.0, 180.0];
 
 /// Выбор пользователя в диалоге подтверждения.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -338,6 +348,109 @@ fn modal_shell<R>(
         })
 }
 
+/// Каркас растягиваемой модальной поверхности: scrim, плоская поверхность,
+/// рамка, тень и ручка изменения размера в правом нижнем углу.
+///
+/// Размер хранится в памяти egui по id модалки (в пределах сессии),
+/// ограничен `min_size..=screen - 32 px`. Содержимое получает внутренний
+/// отступ 24 px и доступную ширину/высоту поверхности. Модалка остаётся
+/// центрированной, поэтому при перетаскивании ручки размер меняется
+/// симметрично (угол следует за курсором: `+2 × drag_delta`). Если
+/// содержимое требует больше высоты, чем заданный размер (например, при
+/// закреплённых уведомлениях), поверхность автоматически увеличивается до
+/// фактического содержимого в пределах экрана.
+pub(super) fn resizable_modal_shell<R>(
+    ctx: &egui::Context,
+    id: &'static str,
+    default_size: impl Into<Vec2>,
+    min_size: Vec2,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let p = palette();
+    let min_size = vec2(min_size.x.max(160.0), min_size.y.max(120.0));
+    let default_size = default_size.into();
+    let max_size = (ctx.content_rect().size() - vec2(32.0, 32.0)).max(min_size);
+    let size_key = Id::unique(id).with("size");
+    let handle_id = Id::unique(id).with("resize_handle");
+    let stored = ctx
+        .data(|data| data.get_temp::<Vec2>(size_key))
+        .unwrap_or(default_size);
+    let mut size = vec2(
+        stored.x.clamp(min_size.x, max_size.x),
+        stored.y.clamp(min_size.y, max_size.y),
+    );
+    egui::Modal::new(Id::unique(id))
+        .backdrop_color(p.scrim)
+        .frame(
+            Frame::new()
+                .fill(p.panel_2)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(CornerRadius::same(FLOATING_RADIUS as u8))
+                .shadow(floating_shadow())
+                .inner_margin(Margin::same(0)),
+        )
+        .show(ctx, |ui| {
+            let origin = ui.available_rect_before_wrap().min;
+            let content_rect = Rect::from_min_size(origin, size);
+            let response = ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
+                Frame::new()
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.set_min_height(ui.available_height());
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            add_contents(ui)
+                        })
+                        .inner
+                    })
+                    .inner
+            });
+            let inner = response.inner;
+            let used = response.response.rect.size();
+            let actual_size = vec2(
+                size.x.max(used.x).min(max_size.x),
+                size.y.max(used.y).min(max_size.y),
+            );
+            let rect = Rect::from_min_size(origin, actual_size);
+            let handle_rect = Rect::from_min_size(rect.max - vec2(22.0, 22.0), vec2(22.0, 22.0));
+            let handle_response = ui
+                .interact(handle_rect, handle_id, Sense::click_and_drag())
+                .on_hover_cursor(CursorIcon::ResizeNwSe);
+            if handle_response.dragged() {
+                let delta = handle_response.drag_delta() * 2.0;
+                size.x = (actual_size.x + delta.x).clamp(min_size.x, max_size.x);
+                size.y = (actual_size.y + delta.y).clamp(min_size.y, max_size.y);
+                ctx.data_mut(|data| data.insert_temp(size_key, size));
+                ctx.request_repaint();
+            }
+            let painter = ui.painter().with_clip_rect(rect);
+            let grip_color = if handle_response.hovered() || handle_response.dragged() {
+                p.text
+            } else {
+                p.muted
+            };
+            paint_resize_grip(&painter, rect, grip_color);
+            inner
+        })
+}
+
+/// Видимая ручка изменения размера в правом нижнем углу поверхности.
+pub(super) fn paint_resize_grip(painter: &Painter, rect: Rect, color: Color32) {
+    let stroke = Stroke::new(1.0, color);
+    let right = rect.right() - 2.0;
+    let bottom = rect.bottom() - 2.0;
+    for index in 0..3 {
+        // Линии в пределах 9 px от угла: вся видимая ручка попадает в зону
+        // захвата угла `Window` (resize_grab_radius_corner = 10 px).
+        let size = 2.0 + index as f32 * 2.5;
+        painter.line_segment(
+            [pos2(right - size, bottom), pos2(right, bottom - size)],
+            stroke,
+        );
+    }
+}
+
 /// Общий заголовок модалок подтверждения и ошибки: линейная иконка, заголовок и сообщение.
 fn modal_header(ui: &mut Ui, title: &str, message: &str) {
     let p = palette();
@@ -504,19 +617,31 @@ pub fn show_shortcuts_dialog(ctx: &egui::Context, open: &mut bool) -> bool {
         return false;
     }
     let mut close = false;
-    let response = modal_shell(ctx, "gridmap_shortcuts_dialog", 520.0, |ui| {
-        modal_title_bar(ui, "Горячие клавиши", &mut close);
-        ui.add_space(16.0);
-        ui.columns(2, |columns| {
-            for column in columns.iter_mut() {
-                column.spacing_mut().item_spacing.y = 6.0;
-            }
-            for (index, (keys, label)) in SHORTCUTS.iter().enumerate() {
-                shortcut_row(&mut columns[index % 2], keys, label);
-            }
-        });
-        ui.add_space(4.0);
-    });
+    let response = resizable_modal_shell(
+        ctx,
+        "gridmap_shortcuts_dialog",
+        SHORTCUTS_DIALOG_DEFAULT_SIZE,
+        vec2(SHORTCUTS_DIALOG_MIN_SIZE[0], SHORTCUTS_DIALOG_MIN_SIZE[1]),
+        |ui| {
+            modal_title_bar(ui, "Горячие клавиши", &mut close);
+            ui.add_space(16.0);
+            let scroll_max = ui.available_height().max(48.0);
+            egui::ScrollArea::vertical()
+                .id_salt("gridmap_shortcuts_body")
+                .auto_shrink([false, false])
+                .max_height(scroll_max)
+                .show(ui, |ui| {
+                    ui.columns(2, |columns| {
+                        for column in columns.iter_mut() {
+                            column.spacing_mut().item_spacing.y = 6.0;
+                        }
+                        for (index, (keys, label)) in SHORTCUTS.iter().enumerate() {
+                            shortcut_row(&mut columns[index % 2], keys, label);
+                        }
+                    });
+                });
+        },
+    );
     if close || response.should_close() {
         *open = false;
     }
@@ -530,9 +655,20 @@ pub fn show_about_dialog(ctx: &egui::Context, open: &mut bool) -> bool {
     }
     let p = palette();
     let mut close = false;
-    let response = modal_shell(ctx, "gridmap_about_dialog", 400.0, |ui| {
-        modal_title_bar(ui, "О программе", &mut close);
-        ui.add_space(16.0);
+    let response = resizable_modal_shell(
+        ctx,
+        "gridmap_about_dialog",
+        ABOUT_DIALOG_DEFAULT_SIZE,
+        vec2(ABOUT_DIALOG_MIN_SIZE[0], ABOUT_DIALOG_MIN_SIZE[1]),
+        |ui| {
+            modal_title_bar(ui, "О программе", &mut close);
+            ui.add_space(16.0);
+            let scroll_max = ui.available_height().max(48.0);
+            egui::ScrollArea::vertical()
+            .id_salt("gridmap_about_body")
+            .auto_shrink([false, false])
+            .max_height(scroll_max)
+            .show(ui, |ui| {
         ui.add(
             Label::new(
                 RichText::new("GridMapHelper")
@@ -571,9 +707,11 @@ pub fn show_about_dialog(ctx: &egui::Context, open: &mut bool) -> bool {
                 .font(FontId::new(11.0, FontRole::Mono.family()))
                 .color(p.muted),
             )
-            .wrap(),
-        );
-    });
+                .wrap(),
+            );
+            });
+        },
+    );
     if close || response.should_close() {
         *open = false;
     }
@@ -717,10 +855,13 @@ fn shortcut_row(ui: &mut Ui, keys: &str, label: &str) {
         painter.rect_filled(rect, radius, p.panel_3);
         painter.rect_stroke(rect, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
         painter.galley(rect.center() - galley.size() * 0.5, galley, p.text);
-        ui.add(Label::new(
-            RichText::new(label)
-                .font(FontId::new(11.5, FontRole::Sans.family()))
-                .color(p.text_2),
-        ));
+        ui.add(
+            Label::new(
+                RichText::new(label)
+                    .font(FontId::new(11.5, FontRole::Sans.family()))
+                    .color(p.text_2),
+            )
+            .wrap(),
+        );
     });
 }

@@ -143,6 +143,8 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                 id: NoteId::from("note-rumor"),
                 x: -604.0,
                 y: 96.0,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Ink,
                 title: "Слух из таверны".to_owned(),
                 text: "В порту видели корабль без флага.".to_owned(),
@@ -158,6 +160,8 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                 id: NoteId::from("note-free"),
                 x: 10.0,
                 y: 20.0,
+                width: NOTE_DEFAULT_WIDTH,
+                height: None,
                 tone: NoteTone::Wine,
                 title: "Свободная заметка".to_owned(),
                 text: "Текст.".to_owned(),
@@ -732,4 +736,93 @@ fn write_project_file_reports_invalid_path_and_io_errors() {
     );
     assert!(error.to_string().contains("записать"));
     assert!(!nested.exists());
+}
+
+#[test]
+fn note_resize_roundtrip_persists_width_height_and_legacy_file_without_fields_uses_defaults() {
+    let (mut project, assets, viewport) = full_project();
+    let resized_id = project.notes[0].id.clone();
+    project.notes[0].width = 360.0;
+    project.notes[0].height = Some(240.0);
+    let default_id = project.notes[1].id.clone();
+    assert_eq!(project.notes[1].width, NOTE_DEFAULT_WIDTH);
+    assert_eq!(project.notes[1].height, None);
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("note-size.gridmap");
+
+    write_project_file(&path, &project, &assets, Some(viewport)).expect("resized note must write");
+    let text = fs::read_to_string(&path).expect("written file must be readable");
+    let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
+    let notes = value["project"]["notes"]
+        .as_array()
+        .expect("notes must be an array");
+    let saved_resized = notes
+        .iter()
+        .find(|note| note["id"] == json!(resized_id.as_str()))
+        .expect("resized note must be serialized");
+    assert_eq!(saved_resized["width"], json!(360.0));
+    assert_eq!(saved_resized["height"], json!(240.0));
+    let saved_default = notes
+        .iter()
+        .find(|note| note["id"] == json!(default_id.as_str()))
+        .expect("default note must be serialized");
+    assert!(
+        saved_default.get("width").is_none(),
+        "default width must not be written: {saved_default}"
+    );
+    assert!(
+        saved_default.get("height").is_none(),
+        "auto height must not be written: {saved_default}"
+    );
+
+    let loaded = read_project_file(&path).expect("written resized project must load");
+    assert_eq!(loaded.project, project);
+    let loaded_resized = loaded
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == resized_id)
+        .expect("resized note must be loaded");
+    assert_eq!(loaded_resized.width, 360.0);
+    assert_eq!(loaded_resized.height, Some(240.0));
+    let loaded_default = loaded
+        .project
+        .notes
+        .iter()
+        .find(|note| note.id == default_id)
+        .expect("default note must be loaded");
+    assert_eq!(loaded_default.width, NOTE_DEFAULT_WIDTH);
+    assert_eq!(loaded_default.height, None);
+
+    // Файл старого формата: у заметок удалены поля width/height — валиден, дефолты.
+    let mut legacy_value = value.clone();
+    for note in legacy_value["project"]["notes"]
+        .as_array_mut()
+        .expect("notes array")
+    {
+        note.as_object_mut().expect("note object").remove("width");
+        note.as_object_mut().expect("note object").remove("height");
+    }
+    let legacy_path = dir.path().join("legacy-no-note-size.gridmap");
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_value).expect("legacy JSON must serialize"),
+    )
+    .expect("legacy file must be writable");
+    let legacy_loaded =
+        read_project_file(&legacy_path).expect("legacy file without note size must load");
+    for note in &legacy_loaded.project.notes {
+        assert_eq!(
+            note.width,
+            NOTE_DEFAULT_WIDTH,
+            "legacy note {} must default to NOTE_DEFAULT_WIDTH",
+            note.id.as_str()
+        );
+        assert_eq!(
+            note.height,
+            None,
+            "legacy note {} must have auto height",
+            note.id.as_str()
+        );
+    }
 }
