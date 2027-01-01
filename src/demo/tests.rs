@@ -23,7 +23,7 @@ fn assert_close(actual: f32, expected: f32) {
 }
 
 #[test]
-fn demo_project_matches_prototype_composition() {
+fn demo_project_has_expected_composition() {
     let project = demo_project();
     assert_eq!(project.title, DEMO_TITLE);
     assert_eq!(project.title, "Земли Семи Ветров");

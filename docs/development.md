@@ -61,7 +61,7 @@ model/ — канонические доменные типы и лимиты, �
 | Каталог | Содержимое |
 |---|---|
 | `src/model/` | `Project`, `Location`, `Anchor`, `Path` (включая `bidirectional`), `Note`, `Group`, типизированные ID, лимиты и значения по умолчанию, `TimeUnit` (`сек`/`мин`/`час`/`день`), `parse_duration_hours`/`parse_duration_to_unit`, `PathWaypoint`; чистый домен без `egui` и I/O |
-| `src/persistence/` | `ProjectFile` и DTO макета, преобразование в домен и обратно, валидация, типизированные ошибки `LoadError`, атомарная запись |
+| `src/persistence/` | `ProjectFile` и DTO проекта, преобразование в домен и обратно, валидация, типизированные ошибки `LoadError`, атомарная запись |
 | `src/assets/` | `AssetStore`, `AssetStatus`, data URL, SHA-256-дедупликация, определение формата по содержимому (`sniff_image_media_type`), декодирование растров/SVG/AVIF, AVIF-кодек, фоновый `WorkerPool` с событиями прогресса и отменой задач вкладки |
 | `src/geometry/` | Камера, якоря, кубическая кривая и наконечник, формы `Curved`/`Flex`/`Angular`, обход `Around`, раскладка подписей, hit-test |
 | `src/routes/` | Ориентированный мультиграф локаций, альтернативные маршруты (Дейкстра + Йен, до 5), матрица минимальных затрат (Флойд—Уоршелл) |
@@ -74,7 +74,6 @@ model/ — канонические доменные типы и лимиты, �
 | `build.rs` | Встраивание `assets/icon.ico` в Windows-бинарник через `rc.exe` из Windows SDK (`rustc-link-arg-bins`); на других ОС шаг пропускается |
 | `tests/` | Интеграционные тесты (`persistence_roundtrip.rs`, `path_geometry.rs`, `routes.rs`, `avif_pipeline.rs`, `avif_smoke.rs`, `final_regressions.rs`), `support/` и `fixtures/legacy_layout.gridmap` |
 | `docs/` | Документация проекта: формат `.gridmap`, управление, разработка |
-| `design/` | `prototype.html` — исходный интерактивный HTML-макет |
 
 Модульные тесты лежат в отдельных `src/**/tests.rs` (модель, ассеты, персистентность, геометрия, маршруты, тема, полотно, приложение, UI, демо). Правила зависимостей: `model`, `geometry` и `routes` не зависят от `egui` и файлов; `persistence` — единственный владелец DTO; `app` — единственный владелец изменяемого состояния и побочных эффектов; `ui` и `canvas` только отрисовывают, обрабатывают ввод и возвращают команды в `app`.
 
