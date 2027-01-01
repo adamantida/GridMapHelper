@@ -1,2 +1,18 @@
-/target
-.codegraph/
+# Сборка и локальные инструменты
+/target/
+/.codegraph/
+/.agents/
+/.claude/
+/.codex/
+/.dsh/
+/.idea/
+/.vscode/
+
+# Локальные служебные материалы (не входят в продукт)
+/AGENTS.md
+/design/AGENTS.md
+/docs/aegis/
+
+# ОС
+Thumbs.db
+.DS_Store
