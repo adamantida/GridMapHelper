@@ -34,8 +34,9 @@ pub use route_calculator::{
 pub use save_dialog::{
     DEFAULT_FILE_SLUG, GRIDMAP_EXTENSION, GRIDMAP_SUFFIX, MAX_RECENT_FOLDERS, MAX_SAVE_NAME_CHARS,
     SLUG_MAX_CHARS, SaveDialogAction, SaveDialogError, SaveDialogState, SaveError, SaveMode,
-    SaveNameError, SavePathError, SaveTarget, add_recent_folder, check_target_not_open_elsewhere,
-    default_save_mode, encoding_in_progress, file_slug, mode_available, needs_overwrite, plan_save,
+    SaveNameError, SavePathError, SavePurpose, SaveTarget, add_recent_folder, check_convert_target,
+    check_target_not_open_elsewhere, convert_default_file_name, default_save_mode,
+    encoding_in_progress, file_slug, mode_available, needs_overwrite, plan_save,
     plan_save_for_tabs, save_path_preview, save_tab_to, shorten_path, show_save_dialog,
     validate_save_folder, validate_save_name,
 };

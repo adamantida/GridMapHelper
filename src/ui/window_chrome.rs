@@ -13,6 +13,7 @@ use egui::{
 };
 
 use crate::app::{AppUiState, AtlasTab, TabSet};
+use crate::persistence::FileFormat;
 use crate::theme::palette::CONTROL_RADIUS;
 use crate::theme::{FontRole, palette, with_alpha};
 
@@ -48,6 +49,9 @@ pub enum ChromeAction {
     ImportImages,
     /// «Сохранить» / «Файл → Сохранить…»: всегда открыть окно сохранения.
     Save,
+    /// «Файл → Перевести в формат CBOR…»: явная конвертация активной v1-вкладки
+    /// в новый файл CBOR v2.
+    ConvertToCbor,
     /// «Выход» или крестик окна: закрыть окно (с подтверждением для грязных вкладок).
     Exit,
     /// Свернуть окно.
@@ -212,6 +216,9 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
         .and_then(|tab| tab.current_path.as_ref())
         .is_some();
     let has_active = tabs.active().is_some();
+    let can_convert = tabs
+        .active()
+        .is_some_and(|tab| tab.format == FileFormat::V1Json);
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(menus_rect)
@@ -269,6 +276,15 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                         .clicked()
                     {
                         action = ChromeAction::Save;
+                        ui.close();
+                    }
+                    let convert = ui
+                        .add_enabled(can_convert, egui::Button::new("Перевести в формат CBOR…"))
+                        .on_disabled_hover_text(
+                            "Доступно только для активного атласа в формате v1 (JSON)",
+                        );
+                    if convert.clicked() {
+                        action = ChromeAction::ConvertToCbor;
                         ui.close();
                     }
                     ui.separator();

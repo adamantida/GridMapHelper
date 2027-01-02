@@ -1,11 +1,15 @@
 //! Снимки несохранённых вкладок для восстановления после аварийного закрытия.
 //!
-//! Каждый снимок — валидный `.gridmap` v1 и JSON-манифест с идентификатором,
-//! заголовком, прежним путём и временем сохранения. Снимки пишутся только для
-//! грязных вкладок не чаще раза в [`RECOVERY_INTERVAL`] (20 с), а удаляются после
-//! сохранения вкладки, её чистого закрытия или отказа от восстановления. Файлы
-//! пользователя при восстановлении не перезаписываются: вкладка открывается
-//! грязной с прежним путём и сохраняется только явной командой «Сохранить».
+//! Снимок пишется в формате вкладки (`tab.format`): валидный `.gridmap` v1 (JSON)
+//! или v2 (сигнатура `GRIDMAP\0` + CBOR), рядом — прежний JSON-манифест с
+//! идентификатором, заголовком, прежним путём и временем сохранения. Поля
+//! манифеста не меняются, поэтому старые v1-снимки и манифесты остаются
+//! совместимыми, а чтение само определяет формат по сигнатуре. Снимки пишутся
+//! только для грязных вкладок не чаще раза в [`RECOVERY_INTERVAL`] (20 с), а
+//! удаляются после сохранения вкладки, её чистого закрытия или отказа от
+//! восстановления. Файлы пользователя при восстановлении не перезаписываются:
+//! вкладка открывается грязной с прежним путём и сохраняется только явной
+//! командой «Сохранить».
 //!
 //! В нативном приложении запись снимков выполняется в фоновом потоке
 //! ([`RecoveryManager::tick_async`]) с коалесингом по вкладке: UI-поток только
@@ -30,7 +34,10 @@ use thiserror::Error;
 use crate::assets::AssetStore;
 use crate::geometry::Camera;
 use crate::model::TabId;
-use crate::persistence::{LoadError, ProjectFile, read_project_file, validate_project_file};
+use crate::persistence::{
+    FileFormat, LoadError, ProjectFile, ProjectFileV2, read_project_file, validate_project_file,
+    validate_project_file_v2,
+};
 
 use super::files::write_file_atomic as write_file_atomic_with_parents;
 use super::tab::AtlasTab;
@@ -87,7 +94,11 @@ pub enum RecoveryError {
 impl RecoveryError {
     /// Транзиентная ли ошибка: снимок/манифест не удаляются и попытка повторяется
     /// (например, файл занят другим процессом или нет места на диске).
-    /// Ошибки разбора/валидации (`false`) означают повреждённые данные — их можно чистить.
+    /// Ошибки разбора/валидации (`false`) означают повреждённые данные — их можно
+    /// чистить. Сюда же относятся ошибки CBOR (`CborDecode`, `TrailingCborData`,
+    /// `InvalidMagic`) и ассетов v2 (`ImageDecode`, `AssetHashMismatch`,
+    /// `AssetIdMismatch`, `AssetMediaTypeMismatch`, `AssetTooLarge`, `UnusedAsset`):
+    /// это повреждённый снимок, а не временная ошибка ввода-вывода.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
@@ -147,14 +158,15 @@ pub fn write_recovery_snapshot(
     tab: &AtlasTab,
 ) -> Result<RecoveryEntry, RecoveryError> {
     let title = tab.display_title();
-    let (file, _) = prepare_snapshot(
+    let prepared = prepare_snapshot(
         &tab.project,
         &tab.assets,
         tab.camera,
         title,
         tab.current_path.as_deref(),
+        tab.format,
     )?;
-    write_prepared(dir, tab_id, file, title, tab.current_path.as_deref())
+    write_prepared(dir, tab_id, prepared, title, tab.current_path.as_deref())
 }
 
 /// Перечисляет валидные снимки в `dir` (полная проверка `.gridmap`).
@@ -296,11 +308,14 @@ pub fn remove_recovery(dir: &Path, id: &str) -> bool {
 /// Вкладка возвращается грязной (`dirty() == true`) с прежним `current_path`, чтобы
 /// файл пользователя не перезаписался без явной команды «Сохранить». `tab_id`
 /// возвращаемой вкладки — временный `TabId(0)`; приложение заменяет его id из
-/// `TabSet` при добавлении вкладки. Файлы снимка не удаляются: при транзиентной
-/// ошибке вызывающий может повторить попытку, а повреждённые данные чистит сам.
+/// `TabSet` при добавлении вкладки. Формат вкладки берётся из
+/// `LoadedProject::format`: снимок v1
+/// восстанавливается как JSON v1, снимок v2 — как CBOR v2. Файлы снимка не
+/// удаляются: при транзиентной ошибке вызывающий может повторить попытку, а
+/// повреждённые данные чистит сам.
 pub fn restore_tab_from_entry(entry: &RecoveryEntry) -> Result<AtlasTab, RecoveryError> {
     let loaded = read_project_file(&entry.recovery_file)?;
-    let mut tab = AtlasTab::with_project(TabId(0), loaded.project);
+    let mut tab = AtlasTab::with_project_format(TabId(0), loaded.project, loaded.format);
     tab.assets = loaded.assets;
     if let Some(viewport) = loaded.viewport {
         tab.camera = Camera::from_viewport(&viewport);
@@ -322,6 +337,7 @@ struct RecoveryJob {
     camera: Camera,
     title: String,
     source_path: Option<PathBuf>,
+    format: FileFormat,
 }
 
 enum RecoveryCommand {
@@ -573,6 +589,7 @@ impl RecoveryManager {
             camera: tab.camera,
             title: tab.display_title().to_owned(),
             source_path: tab.current_path.clone(),
+            format: tab.format,
         };
         match tx.send(RecoveryCommand::Write(Box::new(job))) {
             Ok(()) => true,
@@ -603,7 +620,7 @@ fn worker_loop(
     shared: &WorkerShared,
     error_tx: &Sender<RecoveryError>,
 ) {
-    let mut last_hashes: HashMap<TabId, u64> = HashMap::new();
+    let mut last_hashes: HashMap<TabId, SnapshotKey> = HashMap::new();
     while let Ok(command) = rx.recv() {
         match command {
             RecoveryCommand::Write(job) => {
@@ -616,13 +633,18 @@ fn worker_loop(
                     job.camera,
                     &job.title,
                     job.source_path.as_deref(),
+                    job.format,
                 );
-                let (file, hash) = match prepared {
+                let prepared = match prepared {
                     Ok(value) => value,
                     Err(error) => {
                         let _ = error_tx.send(error);
                         continue;
                     }
+                };
+                let key = SnapshotKey {
+                    hash: prepared.hash,
+                    format: prepared.format,
                 };
                 let id = recovery_id(job.tab_id);
                 let snapshot_file = shared.dir.join(format!("{id}.{SNAPSHOT_EXTENSION}"));
@@ -630,7 +652,7 @@ fn worker_loop(
                 if is_unchanged(
                     &last_hashes,
                     job.tab_id,
-                    hash,
+                    key,
                     &snapshot_file,
                     &manifest_file,
                 ) {
@@ -643,7 +665,7 @@ fn worker_loop(
                 if is_unchanged(
                     &last_hashes,
                     job.tab_id,
-                    hash,
+                    key,
                     &snapshot_file,
                     &manifest_file,
                 ) {
@@ -652,12 +674,12 @@ fn worker_loop(
                 match write_prepared(
                     &shared.dir,
                     job.tab_id,
-                    file,
+                    prepared,
                     &job.title,
                     job.source_path.as_deref(),
                 ) {
                     Ok(_) => {
-                        let _ = last_hashes.insert(job.tab_id, hash);
+                        let _ = last_hashes.insert(job.tab_id, key);
                     }
                     Err(error) => {
                         let _ = error_tx.send(error);
@@ -677,14 +699,22 @@ fn is_latest(shared: &WorkerShared, tab_id: TabId, seq: u64) -> bool {
     state.latest_seq.get(&tab_id) == Some(&seq)
 }
 
-fn is_unchanged(
-    last_hashes: &HashMap<TabId, u64>,
-    tab_id: TabId,
+/// Ключ неизменности снимка: хэш логического содержимого (не зависит от
+/// кодировки и `savedAt`) и формат, в котором снимок должен лежать на диске.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotKey {
     hash: u64,
+    format: FileFormat,
+}
+
+fn is_unchanged(
+    last_hashes: &HashMap<TabId, SnapshotKey>,
+    tab_id: TabId,
+    key: SnapshotKey,
     snapshot_file: &Path,
     manifest_file: &Path,
 ) -> bool {
-    last_hashes.get(&tab_id) == Some(&hash) && snapshot_file.is_file() && manifest_file.is_file()
+    last_hashes.get(&tab_id) == Some(&key) && snapshot_file.is_file() && manifest_file.is_file()
 }
 
 fn lock_state(mutex: &Mutex<WorkerState>) -> MutexGuard<'_, WorkerState> {
@@ -699,32 +729,62 @@ fn lock_file(mutex: &Mutex<()>) -> MutexGuard<'_, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Подготовленный к записи снимок: байты в формате вкладки, время снимка,
+/// хэш коалесинга и формат.
+struct PreparedSnapshot {
+    bytes: Vec<u8>,
+    saved_at: String,
+    hash: u64,
+    format: FileFormat,
+}
+
 fn prepare_snapshot(
     project: &crate::model::Project,
     assets: &AssetStore,
     camera: Camera,
     title: &str,
     source_path: Option<&Path>,
-) -> Result<(ProjectFile, u64), RecoveryError> {
-    let mut file = ProjectFile::from_domain(project, assets, Some(camera.to_viewport()))?;
-    validate_project_file(&file)?;
-    let saved_at = file.saved_at.clone();
+    format: FileFormat,
+) -> Result<PreparedSnapshot, RecoveryError> {
+    let viewport = Some(camera.to_viewport());
     // `savedAt` меняется при каждой записи; для сравнения «не изменилось» хэшируем
-    // содержимое без него, чтобы не перезаписывать неизменившиеся вкладки.
-    file.saved_at.clear();
+    // логическое содержимое DTO v1 без него. Это представление не зависит от
+    // кодировки (JSON v1 или CBOR v2), поэтому один и тот же проект даёт один хэш.
+    let mut hash_file = ProjectFile::from_domain(project, assets, viewport)?;
+    validate_project_file(&hash_file)?;
+    let v1_saved_at = hash_file.saved_at.clone();
+    hash_file.saved_at.clear();
     let mut hasher = DefaultHasher::new();
-    serde_json::to_string(&file)?.hash(&mut hasher);
+    serde_json::to_string(&hash_file)?.hash(&mut hasher);
     title.hash(&mut hasher);
     source_path.hash(&mut hasher);
     let hash = hasher.finish();
-    file.saved_at = saved_at;
-    Ok((file, hash))
+    let (bytes, saved_at) = match format {
+        FileFormat::V1Json => {
+            hash_file.saved_at = v1_saved_at;
+            let mut json = serde_json::to_string_pretty(&hash_file)?;
+            json.push('\n');
+            (json.into_bytes(), hash_file.saved_at)
+        }
+        FileFormat::V2Cbor => {
+            let file = ProjectFileV2::from_domain(project, assets, viewport)?;
+            validate_project_file_v2(&file)?;
+            let saved_at = file.saved_at.clone();
+            (file.encode()?, saved_at)
+        }
+    };
+    Ok(PreparedSnapshot {
+        bytes,
+        saved_at,
+        hash,
+        format,
+    })
 }
 
 fn write_prepared(
     dir: &Path,
     tab_id: TabId,
-    file: ProjectFile,
+    prepared: PreparedSnapshot,
     title: &str,
     source_path: Option<&Path>,
 ) -> Result<RecoveryEntry, RecoveryError> {
@@ -732,10 +792,11 @@ fn write_prepared(
     let id = recovery_id(tab_id);
     let snapshot_name = format!("{id}.{SNAPSHOT_EXTENSION}");
     let recovery_file = dir.join(&snapshot_name);
-    let saved_at = file.saved_at.clone();
-    let mut json = serde_json::to_string_pretty(&file)?;
-    json.push('\n');
-    write_file_atomic_with_parents(&recovery_file, json.as_bytes())?;
+    let saved_at = prepared.saved_at;
+    // Байты уже полностью сериализованы и проверены в формате вкладки
+    // (v1 — pretty JSON с завершающим `\n`, v2 — сигнатура + CBOR); запись
+    // атомарная: временный файл рядом → sync_all → rename.
+    write_file_atomic_with_parents(&recovery_file, &prepared.bytes)?;
     let entry = RecoveryEntry {
         id: id.clone(),
         title: title.to_owned(),
