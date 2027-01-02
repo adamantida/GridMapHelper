@@ -1,108 +1,154 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="icon-title icon-desc">
+  <title id="icon-title">Атлас Мастера — GridMapHelper</title>
+  <desc id="icon-desc">Латунная обсерватория под северной звездой на тёмной графитовой плитке.</desc>
+
   <defs>
-    <clipPath id="app-clip">
-      <rect width="512" height="512" rx="112"/>
+    <clipPath id="tile-clip">
+      <rect width="512" height="512" rx="118"/>
     </clipPath>
-    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#24475a"/>
-      <stop offset=".5" stop-color="#142b3a"/>
-      <stop offset="1" stop-color="#09131c"/>
+
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#27292e"/>
+      <stop offset=".45" stop-color="#17181b"/>
+      <stop offset="1" stop-color="#0c0d0f"/>
     </linearGradient>
-    <radialGradient id="halo" cx=".5" cy=".42" r=".58">
-      <stop offset="0" stop-color="#83c9cc" stop-opacity=".34"/>
-      <stop offset=".55" stop-color="#3e7484" stop-opacity=".12"/>
-      <stop offset="1" stop-color="#09131c" stop-opacity="0"/>
+    <radialGradient id="halo" cx=".5" cy=".42" r=".62">
+      <stop offset="0" stop-color="#c9a15a" stop-opacity=".22"/>
+      <stop offset=".55" stop-color="#c9a15a" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#c9a15a" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="dome" x1=".2" y1="0" x2=".8" y2="1">
-      <stop offset="0" stop-color="#57909f"/>
-      <stop offset=".5" stop-color="#2d566a"/>
-      <stop offset="1" stop-color="#183544"/>
+    <radialGradient id="vignette" cx=".5" cy=".46" r=".7">
+      <stop offset=".62" stop-color="#08090b" stop-opacity="0"/>
+      <stop offset="1" stop-color="#08090b" stop-opacity=".42"/>
+    </radialGradient>
+
+    <linearGradient id="ring" x1=".15" y1=".05" x2=".85" y2=".95">
+      <stop offset="0" stop-color="#f5dca4"/>
+      <stop offset=".42" stop-color="#c9a15a"/>
+      <stop offset="1" stop-color="#77542a"/>
     </linearGradient>
-    <linearGradient id="tower" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#132b39"/>
-      <stop offset=".45" stop-color="#294f61"/>
-      <stop offset="1" stop-color="#102330"/>
+    <linearGradient id="brass" x1=".1" y1="0" x2=".9" y2="1">
+      <stop offset="0" stop-color="#ffe7b0"/>
+      <stop offset=".36" stop-color="#ddb56d"/>
+      <stop offset=".7" stop-color="#b78747"/>
+      <stop offset="1" stop-color="#805a2d"/>
     </linearGradient>
-    <radialGradient id="lamp" cx=".5" cy=".5" r=".5">
-      <stop offset="0" stop-color="#ffe9b0" stop-opacity=".9"/>
-      <stop offset=".5" stop-color="#f5c573" stop-opacity=".42"/>
-      <stop offset="1" stop-color="#f5c573" stop-opacity="0"/>
+    <linearGradient id="dome" x1=".18" y1="0" x2=".82" y2="1">
+      <stop offset="0" stop-color="#ffe8b5"/>
+      <stop offset=".42" stop-color="#d7ad65"/>
+      <stop offset="1" stop-color="#966b38"/>
+    </linearGradient>
+    <linearGradient id="tower" x1=".05" y1="0" x2=".95" y2="1">
+      <stop offset="0" stop-color="#f2d191"/>
+      <stop offset=".48" stop-color="#c99a55"/>
+      <stop offset="1" stop-color="#875f32"/>
+    </linearGradient>
+    <linearGradient id="band" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8dfa6"/>
+      <stop offset=".55" stop-color="#d2a45c"/>
+      <stop offset="1" stop-color="#9d723b"/>
+    </linearGradient>
+    <linearGradient id="tube" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0" stop-color="#a1753d"/>
+      <stop offset=".42" stop-color="#e8c27e"/>
+      <stop offset=".72" stop-color="#fff0c4"/>
+      <stop offset="1" stop-color="#d5aa62"/>
+    </linearGradient>
+    <radialGradient id="lens" cx=".38" cy=".32" r=".72">
+      <stop offset="0" stop-color="#f1fffc"/>
+      <stop offset=".42" stop-color="#91c9c2"/>
+      <stop offset="1" stop-color="#315e5d"/>
     </radialGradient>
     <radialGradient id="star-glow" cx=".5" cy=".5" r=".5">
-      <stop offset="0" stop-color="#fff3c9" stop-opacity=".9"/>
-      <stop offset=".45" stop-color="#f5ce88" stop-opacity=".35"/>
-      <stop offset="1" stop-color="#f5ce88" stop-opacity="0"/>
+      <stop offset="0" stop-color="#ffe7a8" stop-opacity=".62"/>
+      <stop offset=".45" stop-color="#c9a15a" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#c9a15a" stop-opacity="0"/>
     </radialGradient>
     <mask id="moon-cut">
       <rect width="512" height="512" fill="#fff"/>
-      <circle cx="421" cy="102" r="31" fill="#000"/>
+      <circle cx="147" cy="131" r="21" fill="#000"/>
     </mask>
   </defs>
 
-  <g clip-path="url(#app-clip)">
-    <rect width="512" height="512" fill="url(#sky)"/>
-    <circle cx="256" cy="226" r="238" fill="url(#halo)"/>
+  <g clip-path="url(#tile-clip)">
+    <rect width="512" height="512" fill="url(#tile)"/>
+    <circle cx="256" cy="242" r="242" fill="url(#halo)"/>
 
-    <!-- Небесная сфера и орбиты -->
+    <!-- Небесная сфера: тонкие дуги и редкие звёзды -->
     <g fill="none" stroke-linecap="round">
-      <circle cx="256" cy="256" r="204" stroke="#8fd0c9" stroke-width="2.5" opacity=".13"/>
-      <circle cx="256" cy="256" r="176" stroke="#d6ad6c" stroke-width="2.5" opacity=".17" stroke-dasharray="3 15"/>
-      <ellipse cx="256" cy="248" rx="198" ry="66" transform="rotate(-24 256 248)" stroke="#8fd0c9" stroke-width="2.5" opacity=".15"/>
-      <ellipse cx="256" cy="248" rx="190" ry="54" transform="rotate(28 256 248)" stroke="#d6ad6c" stroke-width="2.5" opacity=".14" stroke-dasharray="2 12"/>
+      <ellipse cx="256" cy="252" rx="156" ry="60" transform="rotate(-24 256 252)" stroke="#86b3af" stroke-width="3" opacity=".24"/>
+      <ellipse cx="256" cy="252" rx="142" ry="44" transform="rotate(28 256 252)" stroke="#e6c37e" stroke-width="2.5" opacity=".16" stroke-dasharray="2 12"/>
+    </g>
+    <g fill="#f2dba9">
+      <circle cx="118" cy="238" r="3.5" opacity=".58"/>
+      <circle cx="154" cy="334" r="3" opacity=".45"/>
+      <circle cx="376" cy="286" r="3" opacity=".5"/>
+      <circle cx="366" cy="352" r="2.5" opacity=".4"/>
+      <circle cx="324" cy="118" r="3" opacity=".5"/>
+    </g>
+    <circle cx="134" cy="140" r="26" fill="#e7c685" opacity=".72" mask="url(#moon-cut)"/>
+
+    <!-- Латунный астролябический обод -->
+    <circle cx="256" cy="256" r="196" fill="none" stroke="url(#ring)" stroke-width="10"/>
+    <circle cx="256" cy="256" r="176" fill="none" stroke="#f1d391" stroke-width="2.5" opacity=".24"/>
+    <g stroke="#e7c37b" stroke-width="3" stroke-linecap="round" opacity=".45">
+      <path d="M256 68V80"/>
+      <path d="M256 432V444"/>
+      <path d="M68 256H80"/>
+      <path d="M432 256H444"/>
     </g>
 
-    <!-- Луна и звёзды -->
-    <circle cx="396" cy="118" r="35" fill="#f2dfb5" mask="url(#moon-cut)"/>
-    <g fill="#f4e4bb">
-      <circle cx="112" cy="146" r="5.5" opacity=".9"/>
-      <circle cx="158" cy="96" r="3.8" opacity=".75"/>
-      <circle cx="92" cy="224" r="3.6" opacity=".7"/>
-      <circle cx="188" cy="168" r="2.8" opacity=".65"/>
-      <circle cx="408" cy="228" r="3.4" opacity=".65"/>
-      <circle cx="132" cy="292" r="3" opacity=".55"/>
-      <circle cx="370" cy="82" r="3" opacity=".65"/>
+    <!-- золотая обсерватория -->
+    <g stroke-linejoin="round">
+      <!-- мягкая опора/тень под силуэтом -->
+      <ellipse cx="256" cy="397" rx="108" ry="15" fill="#07080a" opacity=".55"/>
+
+      <!-- башня -->
+      <rect x="190" y="300" width="132" height="82" rx="17" fill="url(#tower)"/>
+      <path d="M199 361H313" stroke="#6f4c24" stroke-width="4" opacity=".28" stroke-linecap="round"/>
+      <path d="M221 302V378M256 302V378M291 302V378" stroke="#7f5a2c" stroke-width="4" opacity=".24" stroke-linecap="round"/>
+
+      <!-- купол -->
+      <path d="M158 302A98 98 0 0 1 354 302Z" fill="url(#dome)"/>
+      <path d="M256 204V300M207 232Q188 264 184 300M305 232Q324 264 328 300" fill="none" stroke="#715026" stroke-width="4" opacity=".3" stroke-linecap="round"/>
+      <path d="M158 302A98 98 0 0 1 354 302" fill="none" stroke="#ffe9b6" stroke-width="3" opacity=".35" stroke-linecap="round"/>
+
+      <!-- пояс между куполом и башней -->
+      <rect x="150" y="286" width="212" height="36" rx="18" fill="url(#band)"/>
+      <path d="M174 294H338" stroke="#fff0c5" stroke-width="4" opacity=".38" stroke-linecap="round"/>
+
+      <!-- окна и дверь: тёмные вырезы в латуни -->
+      <rect x="209" y="324" width="20" height="36" rx="10" fill="#111214"/>
+      <rect x="283" y="324" width="20" height="36" rx="10" fill="#111214"/>
+      <path d="M232 380V355A24 24 0 0 1 280 355V380Z" fill="#111214"/>
+      <path d="M241 380V358A15 15 0 0 1 271 358V380Z" fill="#f6d38c" opacity=".92"/>
+      <path d="M256 342V380" stroke="#9b6d36" stroke-width="4" opacity=".72" stroke-linecap="round"/>
+
+      <!-- плинтус -->
+      <rect x="164" y="364" width="184" height="36" rx="18" fill="url(#brass)"/>
+      <path d="M184 373H336" stroke="#fff0c5" stroke-width="4" opacity=".34" stroke-linecap="round"/>
+
+      <!-- телескоп: тёмный контур отделяет трубу от купола -->
+      <path d="M266 238L370 176" stroke="#151619" stroke-width="48" stroke-linecap="round"/>
+      <path d="M268 236L370 176" stroke="url(#tube)" stroke-width="28" stroke-linecap="round"/>
+      <path d="M282 230L356 186" stroke="#fff2cb" stroke-width="4" opacity=".34" stroke-linecap="round"/>
+      <path d="M300 218L316 228" stroke="#7a572d" stroke-width="7" opacity=".5" stroke-linecap="round"/>
+      <!-- объектив -->
+      <circle cx="384" cy="168" r="24" fill="#151619"/>
+      <circle cx="384" cy="168" r="18" fill="url(#brass)"/>
+      <circle cx="384" cy="168" r="10" fill="url(#lens)"/>
+      <circle cx="380" cy="164" r="3" fill="#f5fffd" opacity=".8"/>
     </g>
-    <circle cx="366" cy="170" r="52" fill="url(#star-glow)"/>
-    <path d="M366 146 373 163 390 170 373 177 366 194 359 177 342 170 359 163Z" fill="#f8dfa8"/>
-    <circle cx="366" cy="170" r="5" fill="#fff6da"/>
 
-    <!-- Холмы -->
-    <path d="M0 454C74 430 142 438 214 458 304 482 388 438 512 452V512H0Z" fill="#0b1924"/>
-    <path d="M0 474C92 456 170 466 252 480 344 494 422 468 512 474V512H0Z" fill="#0d1f2b"/>
-    <path d="M34 462C110 440 172 448 232 464" fill="none" stroke="#d6ad6c" stroke-width="3" opacity=".24" stroke-linecap="round"/>
-    <path d="M330 470C396 458 450 450 494 460" fill="none" stroke="#8fd0c9" stroke-width="3" opacity=".2" stroke-linecap="round"/>
+    <!-- северная звезда -->
+    <circle cx="402" cy="118" r="62" fill="url(#star-glow)"/>
+    <path d="M402 80 411 109 440 118 411 127 402 156 393 127 364 118 393 109Z" fill="#ffe7ad"/>
+    <path d="M402 96 407 113 424 118 407 123 402 140 397 123 380 118 397 113Z" fill="#fff8df"/>
+    <circle cx="402" cy="118" r="4.5" fill="#fffdf0"/>
 
-    <!-- Основание и башня -->
-    <ellipse cx="256" cy="470" rx="142" ry="18" fill="#07121a" opacity=".65"/>
-    <rect x="166" y="432" width="180" height="36" rx="12" fill="#183544" stroke="#d6ad6c" stroke-width="8"/>
-    <rect x="186" y="294" width="140" height="148" rx="10" fill="url(#tower)" stroke="#e3ba76" stroke-width="9"/>
-    <path d="M195 336H317M195 410H317" stroke="#8fd0c9" stroke-width="4" opacity=".24" stroke-linecap="round"/>
-    <path d="M212 302V432M256 310V432M300 302V432" stroke="#8fd0c9" stroke-width="3" opacity=".16"/>
-
-    <!-- Тёплые окна и дверь -->
-    <circle cx="256" cy="412" r="86" fill="url(#lamp)" opacity=".65"/>
-    <rect x="205" y="344" width="20" height="44" rx="10" fill="#0b1822" stroke="#e3ba76" stroke-width="5"/>
-    <rect x="208" y="348" width="14" height="36" rx="7" fill="#f8d18a" opacity=".92"/>
-    <rect x="287" y="344" width="20" height="44" rx="10" fill="#0b1822" stroke="#e3ba76" stroke-width="5"/>
-    <rect x="290" y="348" width="14" height="36" rx="7" fill="#f8d18a" opacity=".92"/>
-    <path d="M230 438V400Q256 370 282 400V438Z" fill="#0a1620" stroke="#e3ba76" stroke-width="8" stroke-linejoin="round"/>
-    <path d="M241 438V404Q256 386 271 404V438Z" fill="#f8d18a"/>
-    <path d="M256 392V438" stroke="#c88e4e" stroke-width="4" opacity=".7"/>
-
-    <!-- Купол с прорезью и телескопом -->
-    <path d="M152 298A104 104 0 0 1 360 298Z" fill="url(#dome)" stroke="#e8bd78" stroke-width="10" stroke-linejoin="round"/>
-    <path d="M256 198Q204 232 190 294M256 198Q308 232 322 294M256 198V298" fill="none" stroke="#9bc3c8" stroke-width="4" opacity=".32" stroke-linecap="round"/>
-    <rect x="172" y="288" width="168" height="24" rx="12" fill="#1d3d4d" stroke="#e3ba76" stroke-width="8"/>
-    <g transform="rotate(33 256 298)">
-      <rect x="236" y="186" width="40" height="120" rx="20" fill="#091520" stroke="#e3ba76" stroke-width="6"/>
-      <path d="M256 286V172" stroke="#e3ba76" stroke-width="24" stroke-linecap="round"/>
-      <path d="M256 278V176" stroke="#f8dfa8" stroke-width="9" stroke-linecap="round"/>
-      <circle cx="256" cy="164" r="17" fill="#8fd0c9" stroke="#e3ba76" stroke-width="7"/>
-      <circle cx="256" cy="164" r="6" fill="#e9fbf8" opacity=".85"/>
-      <path d="M244 234H268" stroke="#d6ad6c" stroke-width="5" opacity=".65" stroke-linecap="round"/>
-    </g>
+    <rect width="512" height="512" fill="url(#vignette)"/>
   </g>
 
-  <rect x="14" y="14" width="484" height="484" rx="102" fill="none" stroke="#e3ba76" stroke-width="6" opacity=".62"/>
-  <rect x="29" y="29" width="454" height="454" rx="88" fill="none" stroke="#8fd0c9" stroke-width="2.5" opacity=".24"/>
+  <!-- тонкий внутренний кант -->
+  <rect x="5" y="5" width="502" height="502" rx="114" fill="none" stroke="#f2d28f" stroke-width="2" opacity=".28"/>
 </svg>
