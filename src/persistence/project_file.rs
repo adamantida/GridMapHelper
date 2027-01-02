@@ -1,5 +1,6 @@
-//! DTO формата `.gridmap` v1, преобразование в доменную модель и файловые операции.
+//! DTO формата `.gridmap` v1, общие преобразования DTO↔домен и атомарная запись файлов.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -10,33 +11,37 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::assets::{AssetError, AssetStatus, AssetStore, register_loaded_image_from_data_url};
+use crate::assets::{
+    AssetError, AssetStatus, AssetStore, ImageAsset, register_loaded_image_from_data_url,
+};
 use crate::model::limits::{
     DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, DEFAULT_TRAVEL_HOURS, NOTE_DEFAULT_WIDTH,
 };
 use crate::model::parse_duration_hours;
-use crate::model::{Anchor, AnchorId, Group, GroupId, Location, LocationId, Note, NoteAttachment};
 use crate::model::{
-    NoteId, NoteTone, Path as DomainPath, PathId, PathKind, PathRouting, PathShape, PathWaypoint,
+    Anchor, AnchorId, Group, GroupId, Location, LocationId, Note, NoteAttachment, NoteId, NoteTone,
+    Path as DomainPath, PathId, PathKind, PathRouting, PathShape, PathWaypoint, Project, Viewport,
 };
-use crate::model::{Project, Viewport};
 
+use super::FileFormat;
 use super::error::LoadError;
-use super::validation::{validate_project_file, validate_structure};
+use super::validation::validate_structure;
 
-/// Идентификатор формата `.gridmap` v1.
+/// Идентификатор формата `.gridmap` (общий для v1 и v2).
 pub const FORMAT_ID: &str = "gridmap-helper/project";
 
-/// Поддерживаемая версия формата `.gridmap`.
-pub const FORMAT_VERSION: u32 = 1;
+/// Поддерживаемая версия формата `.gridmap` v1 (JSON).
+pub const FORMAT_VERSION_V1: u32 = 1;
 
-/// Результат чтения файла проекта: доменный атлас, ассеты и необязательный viewport.
+/// Результат чтения файла проекта: доменный атлас, ассеты, необязательный viewport
+/// и формат, из которого он прочитан.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedProject {
     pub project: Project,
     pub assets: AssetStore,
     pub viewport: Option<Viewport>,
     pub saved_at: String,
+    pub format: FileFormat,
 }
 
 /// Корневой DTO файла `.gridmap` v1.
@@ -180,7 +185,7 @@ pub struct NoteDto {
     pub locked: bool,
 }
 
-fn default_block_z() -> i32 {
+pub(super) fn default_block_z() -> i32 {
     DEFAULT_BLOCK_Z
 }
 
@@ -192,8 +197,206 @@ fn default_path_z() -> i32 {
     DEFAULT_PATH_Z
 }
 
-fn now_iso8601() -> String {
+pub(super) fn now_iso8601() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Выбирает сохраняемый data URL ассета: AVIF только для `AssetStatus::Ready`
+/// с заданным `avif_data_url`, иначе оригинал. Единое правило для v1 (`src`) и v2 (`assets`).
+pub(super) fn saved_image_data_url(asset: &ImageAsset) -> &str {
+    if asset.status == AssetStatus::Ready {
+        asset
+            .avif_data_url
+            .as_deref()
+            .unwrap_or(asset.original_data_url.as_str())
+    } else {
+        asset.original_data_url.as_str()
+    }
+}
+
+/// DTO точки привязки из доменной модели (общее преобразование v1/v2).
+pub(super) fn anchor_dto_from_anchor(anchor: &Anchor) -> AnchorDto {
+    AnchorDto {
+        id: anchor.id.clone(),
+        name: anchor.name.clone(),
+        u: anchor.u,
+        v: anchor.v,
+        size: anchor.size,
+    }
+}
+
+/// Доменная точка привязки из DTO (общее преобразование v1/v2).
+pub(super) fn anchor_from_dto(anchor: &AnchorDto) -> Anchor {
+    Anchor {
+        id: anchor.id.clone(),
+        name: anchor.name.clone(),
+        u: anchor.u,
+        v: anchor.v,
+        size: anchor.size,
+    }
+}
+
+/// DTO пути из доменной модели (общее преобразование v1/v2).
+pub(super) fn road_dto_from_path(path: &DomainPath) -> RoadDto {
+    RoadDto {
+        id: path.id.clone(),
+        from: path.from.clone(),
+        to: path.to.clone(),
+        name: path.name.clone(),
+        duration: path.duration.clone(),
+        travel_hours: Some(path.travel_hours),
+        kind: path.kind,
+        shape: path.shape,
+        routing: path.routing,
+        bidirectional: path.bidirectional,
+        bend: path.bend,
+        waypoints: path.waypoints.clone(),
+        description: path.description.clone(),
+        z_index: path.z_index,
+        hidden: path.hidden,
+        locked: path.locked,
+    }
+}
+
+/// Доменный путь из DTO (общее преобразование v1/v2).
+pub(super) fn path_from_road(road: &RoadDto) -> DomainPath {
+    DomainPath {
+        id: road.id.clone(),
+        from: road.from.clone(),
+        to: road.to.clone(),
+        name: road.name.clone(),
+        duration: road.duration.clone(),
+        travel_hours: road.resolved_travel_hours(),
+        kind: road.kind,
+        shape: road.shape,
+        routing: road.routing,
+        bidirectional: road.bidirectional,
+        bend: road.bend,
+        waypoints: road.waypoints.clone(),
+        description: road.description.clone(),
+        z_index: road.z_index,
+        hidden: road.hidden,
+        locked: road.locked,
+    }
+}
+
+/// DTO заметки из доменной модели (общее преобразование v1/v2).
+pub(super) fn note_dto_from_note(note: &Note) -> NoteDto {
+    let (attached_to, attach_u, attach_v, offset_x, offset_y) = match &note.attachment {
+        None => (None, 0.0, 0.0, 0.0, 0.0),
+        Some(NoteAttachment::Location { location_id, u, v }) => {
+            (Some(location_id.to_string()), *u, *v, 0.0, 0.0)
+        }
+        Some(NoteAttachment::Anchor {
+            anchor_id,
+            offset_x,
+            offset_y,
+        }) => (Some(anchor_id.to_string()), 0.0, 0.0, *offset_x, *offset_y),
+        Some(NoteAttachment::Path { path_id }) => (Some(path_id.to_string()), 0.0, 0.0, 0.0, 0.0),
+        Some(NoteAttachment::Group { group_id }) => {
+            (Some(group_id.to_string()), 0.0, 0.0, 0.0, 0.0)
+        }
+    };
+    NoteDto {
+        id: note.id.clone(),
+        x: note.x,
+        y: note.y,
+        width: if note.width != NOTE_DEFAULT_WIDTH {
+            Some(note.width)
+        } else {
+            None
+        },
+        height: note.height,
+        tone: note.tone,
+        title: note.title.clone(),
+        text: note.text.clone(),
+        z_index: note.z_index,
+        group_id: note.group_id.clone(),
+        attached_to,
+        attach_u,
+        attach_v,
+        offset_x,
+        offset_y,
+        hidden: note.hidden,
+        locked: note.locked,
+    }
+}
+
+/// Индекс целей привязки заметок по глобально уникальным ID (общий для v1 и v2).
+pub(super) struct AttachmentIndex<'a> {
+    locations: HashSet<&'a str>,
+    anchors: HashSet<&'a str>,
+    paths: HashSet<&'a str>,
+    groups: HashSet<&'a str>,
+}
+
+impl<'a> AttachmentIndex<'a> {
+    pub(super) fn new(
+        locations: impl IntoIterator<Item = &'a str>,
+        anchors: impl IntoIterator<Item = &'a str>,
+        paths: impl IntoIterator<Item = &'a str>,
+        groups: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            locations: locations.into_iter().collect(),
+            anchors: anchors.into_iter().collect(),
+            paths: paths.into_iter().collect(),
+            groups: groups.into_iter().collect(),
+        }
+    }
+}
+
+/// Собирает доменную заметку из DTO по индексу целей привязки (общее правило v1/v2).
+pub(super) fn note_from_dto(
+    index: &AttachmentIndex<'_>,
+    note: &NoteDto,
+) -> Result<Note, LoadError> {
+    let attachment = match note.attached_to.as_deref() {
+        None => None,
+        Some(target_id) => {
+            if index.locations.contains(target_id) {
+                Some(NoteAttachment::Location {
+                    location_id: LocationId::new(target_id),
+                    u: note.attach_u,
+                    v: note.attach_v,
+                })
+            } else if index.anchors.contains(target_id) {
+                Some(NoteAttachment::Anchor {
+                    anchor_id: AnchorId::new(target_id),
+                    offset_x: note.offset_x,
+                    offset_y: note.offset_y,
+                })
+            } else if index.paths.contains(target_id) {
+                Some(NoteAttachment::Path {
+                    path_id: PathId::new(target_id),
+                })
+            } else if index.groups.contains(target_id) {
+                Some(NoteAttachment::Group {
+                    group_id: GroupId::new(target_id),
+                })
+            } else {
+                return Err(LoadError::UnknownReference {
+                    field: "notes.attachedTo",
+                    id: target_id.to_owned(),
+                });
+            }
+        }
+    };
+    Ok(Note {
+        id: note.id.clone(),
+        x: note.x,
+        y: note.y,
+        width: note.width.unwrap_or(NOTE_DEFAULT_WIDTH),
+        height: note.height,
+        tone: note.tone,
+        title: note.title.clone(),
+        text: note.text.clone(),
+        z_index: note.z_index,
+        group_id: note.group_id.clone(),
+        attachment,
+        hidden: note.hidden,
+        locked: note.locked,
+    })
 }
 
 impl ProjectFile {
@@ -214,25 +417,11 @@ impl ProjectFile {
                     location_id: location.id.to_string(),
                     asset_id: location.image.to_string(),
                 })?;
-            let src = if asset.status == AssetStatus::Ready {
-                asset
-                    .avif_data_url
-                    .as_deref()
-                    .unwrap_or(asset.original_data_url.as_str())
-            } else {
-                asset.original_data_url.as_str()
-            }
-            .to_owned();
+            let src = saved_image_data_url(asset).to_owned();
             let anchors: Vec<AnchorDto> = location
                 .anchors
                 .iter()
-                .map(|anchor| AnchorDto {
-                    id: anchor.id.clone(),
-                    name: anchor.name.clone(),
-                    u: anchor.u,
-                    v: anchor.v,
-                    size: anchor.size,
-                })
+                .map(anchor_dto_from_anchor)
                 .collect();
             nodes.push(NodeDto {
                 id: location.id.clone(),
@@ -251,79 +440,12 @@ impl ProjectFile {
             });
         }
 
-        let roads: Vec<RoadDto> = project
-            .paths
-            .iter()
-            .map(|path| RoadDto {
-                id: path.id.clone(),
-                from: path.from.clone(),
-                to: path.to.clone(),
-                name: path.name.clone(),
-                duration: path.duration.clone(),
-                travel_hours: Some(path.travel_hours),
-                kind: path.kind,
-                shape: path.shape,
-                routing: path.routing,
-                bidirectional: path.bidirectional,
-                bend: path.bend,
-                waypoints: path.waypoints.clone(),
-                description: path.description.clone(),
-                z_index: path.z_index,
-                hidden: path.hidden,
-                locked: path.locked,
-            })
-            .collect();
-
-        let notes: Vec<NoteDto> = project
-            .notes
-            .iter()
-            .map(|note| {
-                let (attached_to, attach_u, attach_v, offset_x, offset_y) = match &note.attachment {
-                    None => (None, 0.0, 0.0, 0.0, 0.0),
-                    Some(NoteAttachment::Location { location_id, u, v }) => {
-                        (Some(location_id.to_string()), *u, *v, 0.0, 0.0)
-                    }
-                    Some(NoteAttachment::Anchor {
-                        anchor_id,
-                        offset_x,
-                        offset_y,
-                    }) => (Some(anchor_id.to_string()), 0.0, 0.0, *offset_x, *offset_y),
-                    Some(NoteAttachment::Path { path_id }) => {
-                        (Some(path_id.to_string()), 0.0, 0.0, 0.0, 0.0)
-                    }
-                    Some(NoteAttachment::Group { group_id }) => {
-                        (Some(group_id.to_string()), 0.0, 0.0, 0.0, 0.0)
-                    }
-                };
-                NoteDto {
-                    id: note.id.clone(),
-                    x: note.x,
-                    y: note.y,
-                    width: if note.width != NOTE_DEFAULT_WIDTH {
-                        Some(note.width)
-                    } else {
-                        None
-                    },
-                    height: note.height,
-                    tone: note.tone,
-                    title: note.title.clone(),
-                    text: note.text.clone(),
-                    z_index: note.z_index,
-                    group_id: note.group_id.clone(),
-                    attached_to,
-                    attach_u,
-                    attach_v,
-                    offset_x,
-                    offset_y,
-                    hidden: note.hidden,
-                    locked: note.locked,
-                }
-            })
-            .collect();
+        let roads: Vec<RoadDto> = project.paths.iter().map(road_dto_from_path).collect();
+        let notes: Vec<NoteDto> = project.notes.iter().map(note_dto_from_note).collect();
 
         Ok(Self {
             format: FORMAT_ID.to_owned(),
-            version: FORMAT_VERSION,
+            version: FORMAT_VERSION_V1,
             saved_at: now_iso8601(),
             project: ProjectDto {
                 title: project.title.clone(),
@@ -356,17 +478,7 @@ impl ProjectFile {
                         AssetError::Decode(source) => LoadError::ImageDecode { field, source },
                     }
                 })?;
-            let anchors: Vec<Anchor> = node
-                .anchors
-                .iter()
-                .map(|anchor| Anchor {
-                    id: anchor.id.clone(),
-                    name: anchor.name.clone(),
-                    u: anchor.u,
-                    v: anchor.v,
-                    size: anchor.size,
-                })
-                .collect();
+            let anchors: Vec<Anchor> = node.anchors.iter().map(anchor_from_dto).collect();
             locations.push(Location {
                 id: node.id.clone(),
                 title: node.title.clone(),
@@ -384,52 +496,23 @@ impl ProjectFile {
             });
         }
 
-        let paths: Vec<DomainPath> = self
-            .project
-            .roads
-            .iter()
-            .map(|road| DomainPath {
-                id: road.id.clone(),
-                from: road.from.clone(),
-                to: road.to.clone(),
-                name: road.name.clone(),
-                duration: road.duration.clone(),
-                travel_hours: road.resolved_travel_hours(),
-                kind: road.kind,
-                shape: road.shape,
-                routing: road.routing,
-                bidirectional: road.bidirectional,
-                bend: road.bend,
-                waypoints: road.waypoints.clone(),
-                description: road.description.clone(),
-                z_index: road.z_index,
-                hidden: road.hidden,
-                locked: road.locked,
-            })
-            .collect();
+        let paths: Vec<DomainPath> = self.project.roads.iter().map(path_from_road).collect();
 
+        let index = AttachmentIndex::new(
+            self.project.nodes.iter().map(|node| node.id.as_str()),
+            self.project
+                .nodes
+                .iter()
+                .flat_map(|node| node.anchors.iter())
+                .map(|anchor| anchor.id.as_str()),
+            self.project.roads.iter().map(|road| road.id.as_str()),
+            self.project.groups.iter().map(|group| group.id.as_str()),
+        );
         let notes: Vec<Note> = self
             .project
             .notes
             .iter()
-            .map(|note| -> Result<Note, LoadError> {
-                let attachment = resolve_note_attachment(&self.project, note)?;
-                Ok(Note {
-                    id: note.id.clone(),
-                    x: note.x,
-                    y: note.y,
-                    width: note.width.unwrap_or(NOTE_DEFAULT_WIDTH),
-                    height: note.height,
-                    tone: note.tone,
-                    title: note.title.clone(),
-                    text: note.text.clone(),
-                    z_index: note.z_index,
-                    group_id: note.group_id.clone(),
-                    attachment,
-                    hidden: note.hidden,
-                    locked: note.locked,
-                })
-            })
+            .map(|note| note_from_dto(&index, note))
             .collect::<Result<Vec<_>, LoadError>>()?;
 
         Ok(LoadedProject {
@@ -443,101 +526,9 @@ impl ProjectFile {
             assets,
             viewport: self.viewport,
             saved_at: self.saved_at.clone(),
+            format: FileFormat::V1Json,
         })
     }
-}
-
-/// Восстанавливает цель привязки заметки по `attachedTo`: тип определяется по
-/// коллекции, в которой найден глобально уникальный ID.
-fn resolve_note_attachment(
-    project: &ProjectDto,
-    note: &NoteDto,
-) -> Result<Option<NoteAttachment>, LoadError> {
-    let Some(target_id) = note.attached_to.as_deref() else {
-        return Ok(None);
-    };
-    if let Some(location) = project
-        .nodes
-        .iter()
-        .find(|node| node.id.as_str() == target_id)
-    {
-        return Ok(Some(NoteAttachment::Location {
-            location_id: location.id.clone(),
-            u: note.attach_u,
-            v: note.attach_v,
-        }));
-    }
-    if let Some(anchor) = project
-        .nodes
-        .iter()
-        .flat_map(|node| node.anchors.iter())
-        .find(|anchor| anchor.id.as_str() == target_id)
-    {
-        return Ok(Some(NoteAttachment::Anchor {
-            anchor_id: anchor.id.clone(),
-            offset_x: note.offset_x,
-            offset_y: note.offset_y,
-        }));
-    }
-    if let Some(path) = project
-        .roads
-        .iter()
-        .find(|road| road.id.as_str() == target_id)
-    {
-        return Ok(Some(NoteAttachment::Path {
-            path_id: path.id.clone(),
-        }));
-    }
-    if let Some(group) = project
-        .groups
-        .iter()
-        .find(|group| group.id.as_str() == target_id)
-    {
-        return Ok(Some(NoteAttachment::Group {
-            group_id: group.id.clone(),
-        }));
-    }
-    Err(LoadError::UnknownReference {
-        field: "notes.attachedTo",
-        id: target_id.to_owned(),
-    })
-}
-
-/// Читает и валидирует файл `.gridmap`, регистрируя ассеты в `AssetStore` с лёгким
-/// probe размеров без декодирования пикселей.
-pub fn read_project_file(path: impl AsRef<Path>) -> Result<LoadedProject, LoadError> {
-    let path = path.as_ref();
-    let text = fs::read_to_string(path).map_err(|source| LoadError::IoRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let file: ProjectFile = serde_json::from_str(&text)?;
-    file.to_domain()
-}
-
-/// Записывает проект в `.gridmap` v1 атомарно: временный файл рядом с целевым → rename.
-///
-/// `savedAt` обновляется; AVIF записывается только при `status == AssetStatus::Ready`
-/// и заданном `avif_data_url`, иначе используется `original_data_url`. При ошибке
-/// существующий файл не изменяется.
-pub fn write_project_file(
-    path: impl AsRef<Path>,
-    project: &Project,
-    assets: &AssetStore,
-    viewport: Option<Viewport>,
-) -> Result<(), LoadError> {
-    let path = path.as_ref();
-    let file = ProjectFile::from_domain(project, assets, viewport)?;
-    validate_project_file(&file)?;
-    let mut json = serde_json::to_string_pretty(&file)?;
-    json.push('\n');
-    if path.file_name().is_none() {
-        return Err(LoadError::InvalidPath(path.to_path_buf()));
-    }
-    write_file_atomic(path, json.as_bytes()).map_err(|source| LoadError::IoWrite {
-        path: path.to_path_buf(),
-        source,
-    })
 }
 
 /// Атомарно записывает байты в файл: временный файл рядом с целевым → `sync_all` → rename.

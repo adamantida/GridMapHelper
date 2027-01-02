@@ -26,6 +26,14 @@ pub enum LoadError {
     InvalidPath(PathBuf),
     #[error("Файл проекта содержит некорректный JSON: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("Файл проекта содержит некорректный CBOR: {0}")]
+    CborDecode(#[from] ciborium::de::Error<io::Error>),
+    #[error("Не удалось закодировать проект в CBOR: {0}")]
+    CborEncode(#[from] ciborium::ser::Error<io::Error>),
+    #[error("После CBOR-элемента обнаружены лишние данные: {found} байт")]
+    TrailingCborData { found: usize },
+    #[error("Файл не является .gridmap v2: отсутствует сигнатура «GRIDMAP»")]
+    InvalidMagic,
     #[error("Неподдерживаемый формат файла: «{found}», ожидается «{expected}»")]
     UnsupportedFormat {
         found: String,
@@ -82,4 +90,32 @@ pub enum LoadError {
         location_id: String,
         asset_id: String,
     },
+    #[error(
+        "Хеш ассета «{asset_id}» не совпадает с содержимым: указан «{declared}», вычислен «{computed}»"
+    )]
+    AssetHashMismatch {
+        asset_id: String,
+        declared: String,
+        computed: String,
+    },
+    #[error(
+        "Идентификатор ассета «{asset_id}» не соответствует содержимому: ожидается «{expected}»"
+    )]
+    AssetIdMismatch { asset_id: String, expected: String },
+    #[error(
+        "Медиатип ассета «{asset_id}» не совпадает с содержимым: указан «{declared}», определён «{detected}»"
+    )]
+    AssetMediaTypeMismatch {
+        asset_id: String,
+        declared: String,
+        detected: String,
+    },
+    #[error("Размер ассета «{asset_id}» ({size} байт) превышает лимит {max} байт")]
+    AssetTooLarge {
+        asset_id: String,
+        size: usize,
+        max: usize,
+    },
+    #[error("Ассет «{asset_id}» не используется ни одной локацией")]
+    UnusedAsset { asset_id: String },
 }

@@ -18,7 +18,7 @@ use egui::{
 use crate::app::{AtlasTab, TabId, TabSet};
 use crate::assets::AssetStatus;
 use crate::model::limits::MAX_TITLE_CHARS;
-use crate::persistence::write_project_file;
+use crate::persistence::{FileFormat, write_project_file};
 use crate::theme::{BUTTON_HEIGHT, CONTROL_RADIUS, FontRole, PANEL_RADIUS, palette};
 
 use super::modals::{FlatButtonKind, activated, flat_button, resizable_modal_shell};
@@ -702,6 +702,7 @@ pub fn save_tab_to(tab: &mut AtlasTab, target: &SaveTarget, title: &str) -> Resu
         &project,
         &tab.assets,
         Some(tab.camera.to_viewport()),
+        FileFormat::V1Json,
     )
     .map_err(|error| SaveError::Write(error.to_string()))?;
     // Название применяется только после успешной записи файла и оформляется общей
