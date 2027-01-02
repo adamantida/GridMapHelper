@@ -259,19 +259,12 @@ pub fn read_image_file_bounded(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Ищет уже открытую вкладку с тем же файлом.
 ///
-/// Сравнивает пути через [`paths_refer_to_same_file`]: точный путь, канонические
-/// пути (чтобы `dir\.\file.gridmap` совпадал с уже открытым `dir\file.gridmap`)
-/// и регистронезависимо на Windows (`DIR\FILE.GRIDMAP` совпадает с `dir\file.gridmap`).
+/// Делегирует единому правилу идентичности [`TabSet::find_by_path`] (тот же
+/// [`paths_refer_to_same_file`]): точный путь, канонизация существующего файла
+/// или папки (`dir\.\file.gridmap`) и регистронезависимое сравнение на Windows.
 #[must_use]
 pub fn find_open_tab(tabs: &TabSet, path: &Path) -> Option<TabId> {
-    tabs.tabs()
-        .iter()
-        .find(|tab| {
-            tab.current_path
-                .as_ref()
-                .is_some_and(|open| paths_refer_to_same_file(open, path))
-        })
-        .map(|tab| tab.tab_id)
+    tabs.find_by_path(path)
 }
 
 /// Канонический идентификатор пути для сравнения файлов.

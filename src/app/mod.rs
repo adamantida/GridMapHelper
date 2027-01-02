@@ -1024,7 +1024,11 @@ impl GridMapApp {
                         }
                     }
                     Err(error) => {
-                        self.save_dialog.error = Some(error.message());
+                        self.save_dialog.error = Some(error.message_for(if converting {
+                            SavePurpose::ConvertV1ToCbor
+                        } else {
+                            SavePurpose::Save
+                        }));
                         self.save_dialog.overwrite_pending = false;
                     }
                 }
