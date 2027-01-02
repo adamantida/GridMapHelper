@@ -119,6 +119,7 @@ fn sample_anchor() -> Anchor {
         name: "Северные ворота".to_owned(),
         u: 0.84,
         v: 0.3,
+        size: None,
     }
 }
 
@@ -150,6 +151,7 @@ fn sample_location() -> Location {
                 name: "Южная тропа".to_owned(),
                 u: 0.2,
                 v: 0.9,
+                size: None,
             },
         ],
         z_index: 7,
@@ -201,7 +203,7 @@ fn sample_note() -> Note {
         text: "В порту видели корабль без флага.".to_owned(),
         z_index: 12,
         group_id: Some(GroupId::from("grp-north")),
-        attachment: Some(NoteAttachment {
+        attachment: Some(NoteAttachment::Location {
             location_id: LocationId::from("loc-pass"),
             u: 0.25,
             v: 0.5,
@@ -269,6 +271,8 @@ fn limits_match_the_v1_contract() {
     assert_eq!(MAX_WAYPOINT_ACROSS, 2.0);
     assert_eq!(MIN_ATTACH, -2.0);
     assert_eq!(MAX_ATTACH, 3.0);
+    assert_eq!(MIN_ANCHOR_SIZE, 4.0);
+    assert_eq!(MAX_ANCHOR_SIZE, 32.0);
 }
 
 #[test]
@@ -697,9 +701,16 @@ fn note_roundtrip_uses_nested_attachment_and_camel_case() {
     assert_eq!(value["groupId"], json!("grp-north"));
     assert_eq!(
         value["attachment"],
-        json!({"locationId": "loc-pass", "u": 0.25, "v": 0.5})
+        json!({"location": {"locationId": "loc-pass", "u": 0.25, "v": 0.5}})
     );
-    assert!(value["attachment"].get("location_id").is_none());
+    assert!(
+        value["attachment"].get("locationId").is_none(),
+        "domain attachment is an enum with a camelCase variant wrapper: {value}"
+    );
+    assert!(
+        value["attachment"]["location"].get("location_id").is_none(),
+        "Rust field name location_id must not leak"
+    );
     assert!(
         value.get("z_index").is_none(),
         "Rust field name z_index must not leak"
@@ -874,7 +885,7 @@ fn project_roundtrip_keeps_all_collections() {
     assert_eq!(value["paths"][0]["travelHours"], json!(72.0));
     assert_eq!(value["notes"][0]["id"], json!("note-rumor"));
     assert_eq!(
-        value["notes"][0]["attachment"]["locationId"],
+        value["notes"][0]["attachment"]["location"]["locationId"],
         json!("loc-pass")
     );
     assert_eq!(value["groups"][0]["id"], json!("grp-north"));
@@ -1150,6 +1161,7 @@ fn location_with(
                 name: (*anchor_id).to_owned(),
                 u: 0.5,
                 v: 0.5,
+                size: None,
             })
             .collect(),
         z_index: DEFAULT_BLOCK_Z,
@@ -1543,4 +1555,275 @@ fn visible_project_filters_hidden_objects_and_keeps_groups() {
     assert_eq!(project.locations.len(), 3, "source project is not mutated");
     assert_eq!(project.paths.len(), 4, "source project is not mutated");
     assert_eq!(project.notes.len(), 3, "source project is not mutated");
+}
+
+// ---------------------------------------------------------------------------
+// QA: размер якоря, цели привязки заметок и подписи
+// ---------------------------------------------------------------------------
+
+#[test]
+fn anchor_size_defaults_none_serializes_only_when_set_and_roundtrips() {
+    let legacy: Anchor = serde_json::from_str(r#"{"id":"pin-a","name":"Ворота","u":0.84,"v":0.3}"#)
+        .expect("legacy Anchor JSON without size must deserialize");
+    assert_eq!(legacy.size, None, "legacy Anchor must default size=None");
+
+    let anchor = sample_anchor();
+    let value = serde_json::to_value(&anchor).expect("Anchor must serialize");
+    assert_eq!(value["id"], json!("pin-pass-north"));
+    assert!(
+        value.get("size").is_none(),
+        "size=None must be omitted from Anchor JSON: {value}"
+    );
+    let decoded: Anchor = serde_json::from_value(value).expect("Anchor must deserialize");
+    assert_eq!(decoded, anchor);
+
+    let mut sized = sample_anchor();
+    sized.size = Some(12.5);
+    let value = serde_json::to_value(&sized).expect("sized Anchor must serialize");
+    assert_eq!(value["size"], json!(12.5_f32));
+    let decoded: Anchor = serde_json::from_value(value).expect("sized Anchor must deserialize");
+    assert_eq!(decoded, sized);
+    assert_eq!(decoded.size, Some(12.5));
+
+    // Size внутри Location: пишется только у якорей с заданным размером.
+    let mut location = sample_location();
+    location.anchors[0].size = Some(MAX_ANCHOR_SIZE);
+    let value = serde_json::to_value(&location).expect("Location must serialize");
+    assert_eq!(value["anchors"][0]["size"], json!(32.0_f32));
+    assert!(
+        value["anchors"][1].get("size").is_none(),
+        "anchor with size=None must omit size: {value}"
+    );
+    let decoded: Location = serde_json::from_value(value).expect("Location must deserialize");
+    assert_eq!(decoded, location);
+
+    // Явный null читается как None.
+    let explicit_null: Anchor =
+        serde_json::from_str(r#"{"id":"pin-b","name":"Точка","u":0.1,"v":0.2,"size":null}"#)
+            .expect("explicit null size must deserialize");
+    assert_eq!(explicit_null.size, None);
+}
+
+fn assert_note_attachment_roundtrip(attachment: NoteAttachment, expected: serde_json::Value) {
+    let value = serde_json::to_value(&attachment).expect("NoteAttachment must serialize");
+    assert_eq!(value, expected);
+    let decoded: NoteAttachment =
+        serde_json::from_value(value).expect("NoteAttachment must deserialize");
+    assert_eq!(decoded, attachment);
+}
+
+#[test]
+fn note_attachment_enum_wire_format_covers_all_targets_and_roundtrips() {
+    assert_note_attachment_roundtrip(
+        NoteAttachment::Location {
+            location_id: LocationId::from("loc-a"),
+            u: 0.25,
+            v: -1.5,
+        },
+        json!({"location": {"locationId": "loc-a", "u": 0.25, "v": -1.5}}),
+    );
+    assert_note_attachment_roundtrip(
+        NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-a"),
+            offset_x: 12.5,
+            offset_y: -7.25,
+        },
+        json!({"anchor": {"anchorId": "pin-a", "offsetX": 12.5, "offsetY": -7.25}}),
+    );
+    assert_note_attachment_roundtrip(
+        NoteAttachment::Path {
+            path_id: PathId::from("way-a"),
+        },
+        json!({"path": {"pathId": "way-a"}}),
+    );
+    assert_note_attachment_roundtrip(
+        NoteAttachment::Group {
+            group_id: GroupId::from("grp-a"),
+        },
+        json!({"group": {"groupId": "grp-a"}}),
+    );
+
+    // Note с каждой целью переживает serde-roundtrip.
+    for attachment in [
+        NoteAttachment::Location {
+            location_id: LocationId::from("loc-a"),
+            u: 0.25,
+            v: 0.5,
+        },
+        NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-a"),
+            offset_x: 8.0,
+            offset_y: -3.0,
+        },
+        NoteAttachment::Path {
+            path_id: PathId::from("way-a"),
+        },
+        NoteAttachment::Group {
+            group_id: GroupId::from("grp-a"),
+        },
+    ] {
+        let mut note = sample_note();
+        note.attachment = Some(attachment);
+        let json = serde_json::to_string(&note).expect("Note must serialize");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("Note JSON must parse");
+        assert!(
+            value["attachment"].get("location_id").is_none()
+                && value["attachment"].get("offset_x").is_none()
+                && value["attachment"].get("path_id").is_none()
+                && value["attachment"].get("group_id").is_none(),
+            "Rust field names must not leak into Note JSON: {value}"
+        );
+        let decoded: Note = serde_json::from_str(&json).expect("Note must deserialize");
+        assert_eq!(decoded, note);
+    }
+}
+
+#[test]
+fn note_attachment_label_covers_every_target_and_missing_targets() {
+    let mut project = Project {
+        title: "Подписи".to_owned(),
+        locations: vec![
+            location_with(
+                "loc-a",
+                &["pin-blank", "pin-named", "pin-whitespace"],
+                None,
+                false,
+                false,
+            ),
+            location_with(
+                "loc-blank",
+                &["pin-in-blank", "pin-blank-in-blank"],
+                None,
+                false,
+                false,
+            ),
+        ],
+        paths: vec![
+            path_with("way-named", "pin-named", "pin-blank", false, false),
+            path_with("way-blank", "pin-blank", "pin-named", false, false),
+        ],
+        notes: Vec::new(),
+        groups: vec![
+            group_with("grp-named", None, false, false),
+            group_with("grp-blank", None, false, false),
+        ],
+    };
+    project.locations[0].title = "Старый перевал".to_owned();
+    project.locations[0].anchors[0].name = String::new();
+    project.locations[0].anchors[1].name = "Северные ворота".to_owned();
+    project.locations[0].anchors[2].name = "   	 ".to_owned();
+    project.locations[1].title = String::new();
+    project.locations[1].anchors[0].name = "Тайная тропа".to_owned();
+    project.locations[1].anchors[1].name = "  ".to_owned();
+    project.paths[0].name = "Соляной тракт".to_owned();
+    project.paths[1].name = String::new();
+    project.groups[0].name = "Северный путь".to_owned();
+    project.groups[1].name = String::new();
+
+    let location = |id: &str| NoteAttachment::Location {
+        location_id: LocationId::from(id),
+        u: 0.0,
+        v: 0.0,
+    };
+    let anchor = |id: &str| NoteAttachment::Anchor {
+        anchor_id: AnchorId::from(id),
+        offset_x: 0.0,
+        offset_y: 0.0,
+    };
+
+    assert_eq!(
+        note_attachment_label(&project, &location("loc-a")),
+        "Старый перевал"
+    );
+    assert_eq!(
+        note_attachment_label(&project, &location("loc-blank")),
+        "Без названия"
+    );
+    assert_eq!(
+        note_attachment_label(&project, &location("loc-missing")),
+        "Локация"
+    );
+
+    assert_eq!(
+        note_attachment_label(&project, &anchor("pin-named")),
+        "Старый перевал · Северные ворота"
+    );
+    assert_eq!(
+        note_attachment_label(&project, &anchor("pin-blank")),
+        "Старый перевал · Точка 1",
+        "пустое имя якоря даёт 1-based индекс якоря в локации"
+    );
+    assert_eq!(
+        note_attachment_label(&project, &anchor("pin-whitespace")),
+        "Старый перевал · Точка 3",
+        "пробельное имя считается пустым и нумеруется по индексу"
+    );
+    assert_eq!(
+        note_attachment_label(&project, &anchor("pin-in-blank")),
+        "Без названия · Тайная тропа"
+    );
+    assert_eq!(
+        note_attachment_label(&project, &anchor("pin-blank-in-blank")),
+        "Без названия · Точка 2"
+    );
+    assert_eq!(
+        note_attachment_label(&project, &anchor("pin-missing")),
+        "Точка"
+    );
+
+    assert_eq!(
+        note_attachment_label(
+            &project,
+            &NoteAttachment::Path {
+                path_id: PathId::from("way-named"),
+            },
+        ),
+        "Путь · Соляной тракт"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &project,
+            &NoteAttachment::Path {
+                path_id: PathId::from("way-blank"),
+            },
+        ),
+        "Путь · Без названия"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &project,
+            &NoteAttachment::Path {
+                path_id: PathId::from("way-missing"),
+            },
+        ),
+        "Путь"
+    );
+
+    assert_eq!(
+        note_attachment_label(
+            &project,
+            &NoteAttachment::Group {
+                group_id: GroupId::from("grp-named"),
+            },
+        ),
+        "Группа · Северный путь"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &project,
+            &NoteAttachment::Group {
+                group_id: GroupId::from("grp-blank"),
+            },
+        ),
+        "Группа · Без названия"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &project,
+            &NoteAttachment::Group {
+                group_id: GroupId::from("grp-missing"),
+            },
+        ),
+        "Группа"
+    );
 }

@@ -57,6 +57,18 @@ pub enum ExportDialogAction {
     Cancel,
 }
 
+/// Действие на экране приветствия при отсутствии открытых вкладок.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WelcomeAction {
+    /// Действия нет.
+    #[default]
+    None,
+    /// «Новый атлас» — создать пустую вкладку.
+    NewAtlas,
+    /// «Тест» — открыть демо-атлас «Земли Семи Ветров» в новой вкладке.
+    OpenTest,
+}
+
 /// Выбор пользователя в диалоге подтверждения.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConfirmChoice {
@@ -157,6 +169,175 @@ pub fn show_empty_state(ui: &mut Ui, project: &Project) -> bool {
     );
     painter.galley(hint_pos, hint, p.muted);
     true
+}
+
+/// Центрированный экран приветствия при отсутствии открытых вкладок.
+///
+/// Рисует эмблему-карту, заголовок «Атлас Мастера», подсказку и две кнопки:
+/// основную «Новый атлас» и вторичную «Тест». Возвращает выбранное действие;
+/// вкладки и приложение создаёт/открывает `App`.
+pub fn show_welcome_screen(ui: &mut Ui) -> WelcomeAction {
+    let rect = ui.max_rect();
+    if rect.width() < 300.0 || rect.height() < 160.0 {
+        return WelcomeAction::None;
+    }
+    let p = palette();
+    let center_x = rect.center().x;
+    let title_font = FontRole::SerifBold.font_id(28.0);
+    let hint_font = FontId::new(13.0, FontRole::Sans.family());
+    let title = ui
+        .painter()
+        .layout_no_wrap("Атлас Мастера".to_owned(), title_font, p.text);
+    let title_size = title.size();
+    let hint_text = "Создайте новый атлас или откройте демо-атлас, чтобы начать работу.";
+    let hint_width = (rect.width() - 48.0).clamp(200.0, 460.0);
+    let hint = ui
+        .painter()
+        .layout(hint_text.to_owned(), hint_font, p.text_2, hint_width);
+    let hint_size = hint.size();
+    let emblem_box = 88.0;
+    let gap_title = 16.0;
+    let gap_hint = 10.0;
+    let gap_buttons = 24.0;
+    let button_height = 40.0;
+    let total = emblem_box
+        + gap_title
+        + title_size.y
+        + gap_hint
+        + hint_size.y
+        + gap_buttons
+        + button_height;
+    let gap = 12.0;
+    let available = (rect.width() - 48.0).max(0.0);
+    let button_width = ((available - gap) / 2.0).clamp(120.0, 172.0);
+    let total_width = button_width * 2.0 + gap;
+    let content_width = total_width.max(hint_size.x).max(title_size.x);
+    const WELCOME_PAD: f32 = 24.0;
+    if total + WELCOME_PAD * 2.0 > rect.height() || content_width + WELCOME_PAD * 2.0 > rect.width()
+    {
+        return WelcomeAction::None;
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let top = (rect.center().y - total * 0.5).max(rect.top() + WELCOME_PAD);
+    let emblem_center = pos2(center_x, top + emblem_box * 0.5);
+    painter.circle_stroke(emblem_center, 42.0, Stroke::new(1.0, p.line_strong));
+    painter.circle_filled(emblem_center, 40.0, p.accent_soft);
+    paint_map_icon(&painter, emblem_center, 54.0, p.accent_bright);
+    let title_pos = pos2(center_x - title_size.x * 0.5, top + emblem_box + gap_title);
+    painter.galley(title_pos, title, p.text);
+    let hint_top = title_pos.y + title_size.y + gap_hint;
+    let hint_pos = pos2(center_x - hint_size.x * 0.5, hint_top);
+    painter.galley(hint_pos, hint, p.text_2);
+    let button_y = hint_top + hint_size.y + gap_buttons;
+    let left = center_x - total_width * 0.5;
+    let new_rect = Rect::from_min_size(pos2(left, button_y), vec2(button_width, button_height));
+    let test_rect = Rect::from_min_size(
+        pos2(left + button_width + gap, button_y),
+        vec2(button_width, button_height),
+    );
+    let new_clicked = welcome_button(
+        ui,
+        new_rect,
+        "Новый атлас",
+        WelcomeButtonKind::Primary,
+        "gridmap_welcome_new_atlas",
+    );
+    let test_clicked = welcome_button(
+        ui,
+        test_rect,
+        "Тест",
+        WelcomeButtonKind::SecondaryAccent,
+        "gridmap_welcome_open_test",
+    );
+    if new_clicked {
+        WelcomeAction::NewAtlas
+    } else if test_clicked {
+        WelcomeAction::OpenTest
+    } else {
+        WelcomeAction::None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WelcomeButtonKind {
+    Primary,
+    SecondaryAccent,
+}
+
+fn welcome_button(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    kind: WelcomeButtonKind,
+    id_salt: &'static str,
+) -> bool {
+    let p = palette();
+    let response = ui
+        .interact(rect, Id::unique(id_salt), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+    let focused = response.has_focus();
+    let clicked = response.clicked() || keyboard_activated(ui, &response);
+    if response.clicked() {
+        response.request_focus();
+    }
+    let radius = CornerRadius::same((CONTROL_RADIUS + 1.0) as u8);
+    let (fill, stroke, stroke_width, text_color) = match kind {
+        WelcomeButtonKind::Primary => (
+            if pressed {
+                p.accent_pressed
+            } else if hovered {
+                p.accent_bright
+            } else {
+                p.accent
+            },
+            p.accent,
+            1.0,
+            p.accent_ink,
+        ),
+        WelcomeButtonKind::SecondaryAccent => (
+            if pressed {
+                p.panel_3
+            } else if hovered {
+                p.accent_soft
+            } else {
+                Color32::TRANSPARENT
+            },
+            if hovered || focused {
+                p.accent_bright
+            } else {
+                p.accent_border
+            },
+            1.0,
+            p.accent_bright,
+        ),
+    };
+    let painter = ui.painter().with_clip_rect(rect.expand(4.0));
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, fill);
+    }
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new(stroke_width, stroke),
+        StrokeKind::Inside,
+    );
+    if focused {
+        paint_focus_ring(&painter, rect, CONTROL_RADIUS + 1.0);
+    }
+    let label_galley = painter.layout_no_wrap(
+        label.to_owned(),
+        FontId::new(13.0, FontRole::SansBold.family()),
+        text_color,
+    );
+    painter.galley(
+        rect.center() - label_galley.size() * 0.5,
+        label_galley,
+        text_color,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.to_owned()));
+    clicked
 }
 
 /// Мягкая тень плавающих поверхностей и тостов: offset [0, 6], blur 16.

@@ -17,18 +17,79 @@ fn screen_input(events: Vec<Event>) -> RawInput {
     }
 }
 
-fn frame(ctx: &Context, app: &mut GridMapApp, raw: RawInput) {
+fn frame_shapes(
+    ctx: &Context,
+    app: &mut GridMapApp,
+    raw: RawInput,
+) -> Vec<egui::epaint::ClippedShape> {
     let mut output = ctx.run_ui(raw, |ui| {
         let mut frame = eframe::Frame::_new_kittest();
         eframe::App::ui(app, ui, &mut frame);
     });
+    let shapes = std::mem::take(&mut output.shapes);
     output.textures_delta.clear();
+    shapes
+}
+
+fn frame(ctx: &Context, app: &mut GridMapApp, raw: RawInput) {
+    frame_shapes(ctx, app, raw);
+}
+
+fn visit_shape(shape: &egui::Shape, visit: &mut impl FnMut(&egui::Shape)) {
+    visit(shape);
+    if let egui::Shape::Vec(children) = shape {
+        for child in children {
+            visit_shape(child, visit);
+        }
+    }
+}
+
+fn text_positions(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Pos2, Vec2)> {
+    let mut out = Vec::new();
+    for clipped in shapes {
+        visit_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(text) = shape {
+                out.push((text.galley.text().to_owned(), text.pos, text.galley.size()));
+            }
+        });
+    }
+    out
+}
+
+fn click_label(ctx: &Context, app: &mut GridMapApp, label: &str) {
+    frame(ctx, app, screen_input(Vec::new()));
+    let shapes = frame_shapes(ctx, app, screen_input(Vec::new()));
+    let target = text_positions(&shapes)
+        .into_iter()
+        .find(|(text, _, _)| text == label)
+        .map(|(_, pos, size)| pos + size * 0.5)
+        .unwrap_or_else(|| panic!("App frame must paint «{label}»"));
+    let now = ctx.input(|input| input.time);
+    frame(
+        ctx,
+        app,
+        timed(
+            screen_input(vec![
+                Event::PointerMoved(target),
+                pointer_button(target, PointerButton::Primary, true),
+            ]),
+            now + 1.0,
+        ),
+    );
+    frame(
+        ctx,
+        app,
+        timed(
+            screen_input(vec![pointer_button(target, PointerButton::Primary, false)]),
+            now + 1.05,
+        ),
+    );
 }
 
 fn warm_app() -> (Context, GridMapApp) {
     let ctx = Context::default();
     gridmap_helper::theme::apply(&ctx);
-    let mut app = GridMapApp::new_headless();
+    let mut app = GridMapApp::new_headless_with_demo();
     // Два прогрева, как в реальном окне: области панелей уже зарегистрированы.
     frame(&ctx, &mut app, screen_input(Vec::new()));
     frame(&ctx, &mut app, screen_input(Vec::new()));
@@ -323,4 +384,82 @@ fn full_app_dropped_non_image_shows_error_dialog() {
         app.error.is_some(),
         "dropping a non-image must show the import error dialog"
     );
+}
+
+#[test]
+fn full_app_empty_start_welcome_buttons_create_empty_tab_and_open_demo() {
+    let ctx = Context::default();
+    gridmap_helper::theme::apply(&ctx);
+    let mut app = GridMapApp::new_headless();
+    assert!(app.tabs.is_empty());
+    frame(&ctx, &mut app, screen_input(Vec::new()));
+    let shapes = frame_shapes(&ctx, &mut app, screen_input(Vec::new()));
+    let texts: Vec<String> = text_positions(&shapes)
+        .into_iter()
+        .map(|(text, _, _)| text)
+        .collect();
+    assert!(texts.iter().any(|text| text == "Атлас Мастера"));
+    assert!(texts.iter().any(|text| text == "Новый атлас"));
+    assert!(texts.iter().any(|text| text == "Тест"));
+
+    click_label(&ctx, &mut app, "Новый атлас");
+    assert_eq!(app.tabs.len(), 1);
+    let first_id = app.tabs.active_id().expect("new empty tab");
+    assert_eq!(app.tabs.active().unwrap().project.title, "Новый атлас");
+    assert!(app.tabs.active().unwrap().project.locations.is_empty());
+    app.request_close_tab(&ctx, first_id);
+    assert!(app.tabs.is_empty());
+
+    click_label(&ctx, &mut app, "Тест");
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(
+        app.tabs.active().unwrap().project.title,
+        gridmap_helper::demo::DEMO_TITLE
+    );
+    assert_eq!(app.tabs.active().unwrap().project.locations.len(), 3);
+}
+
+#[test]
+fn full_app_empty_start_dropped_png_creates_tab_and_adds_location() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("dropped-empty.png");
+    let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        8,
+        8,
+        image::Rgba([90, 160, 210, 255]),
+    ));
+    image
+        .save_with_format(&path, image::ImageFormat::Png)
+        .expect("write test png");
+
+    let ctx = Context::default();
+    gridmap_helper::theme::apply(&ctx);
+    let mut app = GridMapApp::new_headless();
+    assert!(app.tabs.is_empty());
+    let mut raw = screen_input(Vec::new());
+    raw.dropped_files = vec![Arc::new(TestDroppedFile(path)) as egui::DroppedFileHandle];
+    frame(&ctx, &mut app, raw);
+    assert!(app.error.is_none(), "unexpected error: {:?}", app.error);
+    assert_eq!(app.tabs.len(), 1, "dropping an image must create a tab");
+    assert_eq!(app.pending_imports.len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        frame(&ctx, &mut app, screen_input(Vec::new()));
+        let tab = app.tabs.active().expect("created tab");
+        if tab
+            .project
+            .locations
+            .iter()
+            .any(|location| location.title == "dropped-empty")
+        {
+            assert_eq!(tab.project.locations.len(), 1);
+            assert_eq!(app.pending_imports.len(), 0);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dropped PNG was not decoded into a location in time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

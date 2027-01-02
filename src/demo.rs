@@ -63,6 +63,7 @@ fn anchor(id: &str, name: &str, u: f32, v: f32) -> Anchor {
         name: name.to_owned(),
         u,
         v,
+        size: None,
     }
 }
 
@@ -212,7 +213,7 @@ pub fn demo_project() -> Project {
                 text: "На перевале снова видели огни. Старый тракт перекрыт до рассвета — караван задержится на два дня.".to_owned(),
                 z_index: DEFAULT_BLOCK_Z,
                 group_id: Some(group_id.clone()),
-                attachment: Some(NoteAttachment {
+                attachment: Some(NoteAttachment::Location {
                     location_id: LocationId::from(DEMO_PASS_ID),
                     u: rumor_u,
                     v: rumor_v,

@@ -28,6 +28,7 @@ fn anchor(id: &str, u: f32, v: f32) -> Anchor {
         name: id.to_owned(),
         u,
         v,
+        size: None,
     }
 }
 
@@ -3994,4 +3995,405 @@ fn hit_test_include_hidden_participates_in_normal_z_priority() {
         }),
         "with include_hidden=true the hidden location participates normally and wins by z_index"
     );
+}
+
+// ---------------------------------------------------------------------------
+// QA: размер якорей в hit-test, цели заметок и линия-указатель
+// ---------------------------------------------------------------------------
+
+#[test]
+fn anchor_hit_radius_and_hit_test_anchor_respect_anchor_size() {
+    let base_anchor = anchor("pin-a", 0.5, 0.5);
+    assert_eq!(ANCHOR_HIT_RADIUS, 14.0);
+    assert_eq!(anchor_hit_radius(&base_anchor), 14.0, "size=None → 14");
+    for (size, expected) in [
+        (MIN_ANCHOR_SIZE, 14.0),
+        (10.0, 14.0),
+        (10.5, 14.5),
+        (16.0, 20.0),
+        (32.0, 36.0),
+        (MAX_ANCHOR_SIZE, 36.0),
+    ] {
+        let mut sized = base_anchor.clone();
+        sized.size = Some(size);
+        assert_close(
+            anchor_hit_radius(&sized),
+            expected,
+            EPS,
+            &format!("anchor_hit_radius(size={size})"),
+        );
+    }
+
+    let project_with_size = |size: Option<f32>| {
+        let mut location = location(
+            "loc-a",
+            100.0,
+            100.0,
+            200.0,
+            2.0,
+            vec![anchor("pin-a", 0.5, 0.5)],
+        );
+        location.anchors[0].size = size;
+        project(vec![location], Vec::new(), Vec::new())
+    };
+    let pin = AnchorId::from("pin-a");
+    let loc_id = LocationId::from("loc-a");
+    let expected_hit = Some((pin.clone(), loc_id.clone()));
+    let center = [200.0, 150.0];
+
+    // size=None: радиус 14 px, граница включительно.
+    let default_sized = project_with_size(None);
+    assert_eq!(anchor_world_pos_by_id(&default_sized, &pin), Some(center));
+    assert_eq!(
+        hit_test_anchor(&default_sized, [200.0, 164.0]),
+        expected_hit
+    );
+    assert_eq!(hit_test_anchor(&default_sized, [200.0, 164.01]), None);
+    assert_eq!(
+        hit_test_anchor(&default_sized, [214.0, 150.0]),
+        expected_hit
+    );
+    assert_eq!(hit_test_anchor(&default_sized, [214.01, 150.0]), None);
+
+    // size=10: max(14, 10+4) = 14 — поведение не меняется.
+    let size_10 = project_with_size(Some(10.0));
+    assert_eq!(anchor_hit_radius(&size_10.locations[0].anchors[0]), 14.0);
+    assert_eq!(hit_test_anchor(&size_10, [200.0, 164.0]), expected_hit);
+    assert_eq!(hit_test_anchor(&size_10, [200.0, 164.01]), None);
+
+    // size=16: радиус 20 px.
+    let size_16 = project_with_size(Some(16.0));
+    assert_eq!(anchor_hit_radius(&size_16.locations[0].anchors[0]), 20.0);
+    assert_eq!(hit_test_anchor(&size_16, [200.0, 170.0]), expected_hit);
+    assert_eq!(hit_test_anchor(&size_16, [200.0, 170.01]), None);
+    assert_eq!(hit_test_anchor(&size_16, [179.0, 150.0]), None);
+
+    // size=32: радиус 36 px, увеличенный маркер ловится и по диагонали.
+    let size_32 = project_with_size(Some(32.0));
+    assert_eq!(anchor_hit_radius(&size_32.locations[0].anchors[0]), 36.0);
+    assert_eq!(hit_test_anchor(&size_32, [200.0, 186.0]), expected_hit);
+    assert_eq!(hit_test_anchor(&size_32, [200.0, 186.01]), None);
+    let diagonal_25 = [200.0 + 15.0, 150.0 + 20.0];
+    assert!(dist(diagonal_25, center) < 36.0);
+    assert_eq!(hit_test_anchor(&size_32, diagonal_25), expected_hit);
+    assert_eq!(
+        hit_test(&size_32, [200.0, 180.0], None, None),
+        Some(HitTarget::Anchor {
+            anchor_id: pin.clone(),
+            location_id: loc_id.clone(),
+        }),
+        "full hit-test uses the sized anchor radius"
+    );
+
+    // Скрытый увеличенный якорь исключается по умолчанию и находится с include_hidden=true.
+    let mut hidden_sized = size_32.clone();
+    hidden_sized.locations[0].hidden = true;
+    let point_30 = [200.0, 180.0];
+    assert_eq!(hit_test_anchor(&hidden_sized, point_30), None);
+    assert_eq!(
+        hit_test_anchor_with_hidden(&hidden_sized, point_30, false),
+        None
+    );
+    assert_eq!(
+        hit_test_anchor_with_hidden(&hidden_sized, point_30, true),
+        expected_hit
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &hidden_sized,
+            point_30,
+            None,
+            None,
+            &[],
+            None,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        hit_test_with_labels_note_heights_and_hidden(
+            &hidden_sized,
+            point_30,
+            None,
+            None,
+            &[],
+            None,
+            true
+        ),
+        Some(HitTarget::Anchor {
+            anchor_id: pin.clone(),
+            location_id: loc_id.clone(),
+        })
+    );
+    let mut hidden_default = default_sized.clone();
+    hidden_default.locations[0].hidden = true;
+    assert_eq!(
+        hit_test_anchor_with_hidden(&hidden_default, point_30, true),
+        None,
+        "30 px away misses a hidden default-sized anchor"
+    );
+}
+
+#[test]
+fn note_link_target_point_resolves_every_target_kind_and_missing_targets() {
+    let mut atlas = project(
+        vec![
+            location(
+                "loc-a",
+                100.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-a", 0.5, 0.5)],
+            ),
+            location(
+                "loc-b",
+                500.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-b", 0.25, 0.75)],
+            ),
+        ],
+        vec![path("way-ab", "pin-a", "pin-b")],
+        vec![
+            note("note-in-root", 700.0, 400.0, "в корне", 0),
+            note("note-in-child", 40.0, 500.0, "в дочерней", 0),
+            note("note-unrelated", 900.0, 900.0, "вне групп", 0),
+        ],
+    );
+    atlas.locations[0].group_id = Some(GroupId::from("grp-child"));
+    atlas.locations[1].group_id = Some(GroupId::from("grp-root"));
+    atlas.notes[0].group_id = Some(GroupId::from("grp-root"));
+    atlas.notes[1].group_id = Some(GroupId::from("grp-child"));
+    atlas.groups = vec![
+        Group {
+            id: GroupId::from("grp-root"),
+            name: "Корень".to_owned(),
+            color: GroupColor::Gold,
+            parent_id: None,
+            hidden: false,
+            locked: false,
+        },
+        Group {
+            id: GroupId::from("grp-child"),
+            name: "Дочерняя".to_owned(),
+            color: GroupColor::Mint,
+            parent_id: Some(GroupId::from("grp-root")),
+            hidden: false,
+            locked: false,
+        },
+        Group {
+            id: GroupId::from("grp-empty"),
+            name: "Пустая".to_owned(),
+            color: GroupColor::Slate,
+            parent_id: None,
+            hidden: false,
+            locked: false,
+        },
+    ];
+
+    let target_note = |attachment: Option<NoteAttachment>| {
+        let mut target = note("note-target", 10.0, 20.0, "цель", 0);
+        target.attachment = attachment;
+        target
+    };
+
+    assert_eq!(
+        note_link_target_point(&atlas, &target_note(None)),
+        None,
+        "unattached note has no link target"
+    );
+
+    let loc_a = &atlas.locations[0];
+    let expected_location = Some(location_card_rect(loc_a).center());
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Location {
+                location_id: loc_a.id.clone(),
+                u: 0.25,
+                v: 0.75,
+            }))
+        ),
+        expected_location,
+        "location target is the center of the location card"
+    );
+
+    let pin_b = AnchorId::from("pin-b");
+    let expected_anchor = anchor_world_pos_by_id(&atlas, &pin_b);
+    assert_eq!(expected_anchor, Some([550.0, 175.0]));
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Anchor {
+                anchor_id: pin_b.clone(),
+                offset_x: 40.0,
+                offset_y: -30.0,
+            }))
+        ),
+        expected_anchor,
+        "anchor target is the anchor world position (offset does not change the point)"
+    );
+
+    let way_ab = PathId::from("way-ab");
+    let path_geometry = path_geometry(&atlas, &atlas.paths[0]).expect("path anchors exist");
+    let expected_path = Some(path_geometry.midpoint());
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Path {
+                path_id: way_ab.clone(),
+            }))
+        ),
+        expected_path,
+        "path target is the path geometry midpoint"
+    );
+
+    let root_bounds = [
+        location_card_rect(&atlas.locations[0]),
+        location_card_rect(&atlas.locations[1]),
+        note_rect(&atlas.notes[0]),
+        note_rect(&atlas.notes[1]),
+    ]
+    .into_iter()
+    .reduce(|current, rect| current.union(&rect))
+    .expect("root group has members");
+    let expected_root = Some(root_bounds.center());
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Group {
+                group_id: GroupId::from("grp-root"),
+            }))
+        ),
+        expected_root,
+        "group target is the center of the union bounds of the whole subtree"
+    );
+
+    let child_bounds = [
+        location_card_rect(&atlas.locations[0]),
+        note_rect(&atlas.notes[1]),
+    ]
+    .into_iter()
+    .reduce(|current, rect| current.union(&rect))
+    .expect("child group has members");
+    let expected_child = Some(child_bounds.center());
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Group {
+                group_id: GroupId::from("grp-child"),
+            }))
+        ),
+        expected_child,
+        "child group target only includes its own subtree"
+    );
+    assert_ne!(expected_root, expected_child);
+
+    for attachment in [
+        NoteAttachment::Location {
+            location_id: LocationId::from("loc-missing"),
+            u: 0.5,
+            v: 0.5,
+        },
+        NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-missing"),
+            offset_x: 0.0,
+            offset_y: 0.0,
+        },
+        NoteAttachment::Path {
+            path_id: PathId::from("way-missing"),
+        },
+        NoteAttachment::Group {
+            group_id: GroupId::from("grp-missing"),
+        },
+        NoteAttachment::Group {
+            group_id: GroupId::from("grp-empty"),
+        },
+    ] {
+        assert_eq!(
+            note_link_target_point(&atlas, &target_note(Some(attachment.clone()))),
+            None,
+            "missing or empty target {attachment:?} has no link point"
+        );
+    }
+}
+
+#[test]
+fn note_leader_line_returns_closest_boundary_point_and_rejects_invalid_inputs() {
+    let rect = Rect::new(100.0, 50.0, 80.0, 40.0);
+    assert_eq!((rect.right(), rect.bottom()), (180.0, 90.0));
+
+    // Внутри и на границе/углах линия не рисуется.
+    for point in [
+        [140.0, 70.0],
+        [100.0, 50.0],
+        [180.0, 50.0],
+        [180.0, 90.0],
+        [100.0, 90.0],
+        [140.0, 50.0],
+        [180.0, 70.0],
+        [140.0, 90.0],
+        [100.0, 70.0],
+    ] {
+        assert_eq!(
+            note_leader_line(rect, point),
+            None,
+            "point {point:?} inside/on the note rect needs no leader"
+        );
+    }
+
+    // Снаружи: start — ближайшая точка границы, цель сохраняется.
+    for (target, expected_start) in [
+        ([200.0, 70.0], [180.0, 70.0]),
+        ([0.0, 70.0], [100.0, 70.0]),
+        ([140.0, 0.0], [140.0, 50.0]),
+        ([140.0, 150.0], [140.0, 90.0]),
+        ([300.0, 300.0], [180.0, 90.0]),
+        ([-50.0, -50.0], [100.0, 50.0]),
+        ([300.0, 50.0], [180.0, 50.0]),
+        ([100.0, -100.0], [100.0, 50.0]),
+        ([350.0, 70.0], [180.0, 70.0]),
+    ] {
+        assert_eq!(
+            note_leader_line(rect, target),
+            Some((expected_start, target)),
+            "leader for target {target:?}"
+        );
+        assert!(
+            rect.contains(expected_start),
+            "start {expected_start:?} must lie on the note rect boundary"
+        );
+    }
+
+    // Вырожденные и неконечные прямоугольники — None.
+    for bad_rect in [
+        Rect::new(0.0, 0.0, 0.0, 10.0),
+        Rect::new(0.0, 0.0, 10.0, 0.0),
+        Rect::new(0.0, 0.0, -10.0, 10.0),
+        Rect::new(0.0, 0.0, 10.0, -10.0),
+        Rect::new(f32::NAN, 0.0, 10.0, 10.0),
+        Rect::new(0.0, f32::INFINITY, 10.0, 10.0),
+        Rect::new(0.0, 0.0, f32::NAN, 10.0),
+        Rect::new(0.0, 0.0, 10.0, f32::NEG_INFINITY),
+    ] {
+        assert_eq!(
+            note_leader_line(bad_rect, [200.0, 70.0]),
+            None,
+            "degenerate/non-finite rect {bad_rect:?} yields no leader"
+        );
+    }
+    for bad_target in [
+        [f32::NAN, 70.0],
+        [200.0, f32::INFINITY],
+        [f32::NEG_INFINITY, 0.0],
+        [200.0, f32::NAN],
+    ] {
+        assert_eq!(
+            note_leader_line(rect, bad_target),
+            None,
+            "non-finite target {bad_target:?} yields no leader"
+        );
+    }
 }

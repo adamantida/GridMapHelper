@@ -3,7 +3,7 @@
 //! вложенные группы/вложения, параллельные пути, шаблоны путей и поиск.
 //!
 //! Файл владеет собственными билдерами и не зависит от `tests/support/mod.rs`.
-use egui::Context;
+use egui::{Context, Pos2, RawInput, Rect as EguiRect, Vec2};
 use gridmap_helper::app::actions::{self, ClipboardError, ObjectClipboard, PathError};
 use gridmap_helper::app::recovery::{
     RECOVERY_INTERVAL, RecoveryChoice, RecoveryManager, list_recovery_entries, recovery_id,
@@ -29,17 +29,19 @@ use gridmap_helper::canvas::{
 use gridmap_helper::geometry::{Camera, location_card_rect, note_rect, path_geometry};
 use gridmap_helper::model::{
     Anchor, AnchorId, AssetId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, Group, GroupColor, GroupId,
-    Location, LocationId, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS, NOTE_DEFAULT_WIDTH, Note,
-    NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind, PathRouting, PathShape, Project,
-    TimeUnit, effective_group_hidden, effective_group_locked, effective_location_hidden,
-    effective_location_locked, effective_note_hidden, effective_note_locked, effective_path_hidden,
-    effective_path_locked, group_ancestor_ids, group_descendant_ids, group_root_id,
-    visible_project,
+    Location, LocationId, MAX_ANCHOR_SIZE, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS, MIN_ANCHOR_SIZE,
+    NOTE_DEFAULT_WIDTH, Note, NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind,
+    PathRouting, PathShape, Project, TimeUnit, effective_group_hidden, effective_group_locked,
+    effective_location_hidden, effective_location_locked, effective_note_hidden,
+    effective_note_locked, effective_path_hidden, effective_path_locked, group_ancestor_ids,
+    group_descendant_ids, group_root_id, note_attachment_label, visible_project,
 };
 use gridmap_helper::persistence::{LoadError, read_project_file, write_project_file};
-use gridmap_helper::routes::{CostMatrix, RouteGraph, alternative_routes, shortest_route};
+use gridmap_helper::routes::{
+    CostMatrix, RouteError, RouteGraph, RouteNodeId, alternative_routes, shortest_route,
+};
 use gridmap_helper::theme::palette;
-use gridmap_helper::ui::{CHROME_HEIGHT, ChromeAction, TOP_BAR_HEIGHT};
+use gridmap_helper::ui::{CHROME_HEIGHT, ChromeAction, MAX_POINT_MATRIX_NODES, TOP_BAR_HEIGHT};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -56,6 +58,7 @@ fn anchor(id: &str, u: f32, v: f32) -> Anchor {
         name: id.to_owned(),
         u,
         v,
+        size: None,
     }
 }
 fn make_location(
@@ -217,7 +220,7 @@ fn rich_tab(id: u64, title: &str) -> AtlasTab {
     let mut path = make_path("way-1", "Тракт", "pin-1", "pin-2", 5.0);
     path.duration = "5 часов".to_owned();
     let mut note = make_note("note-1", "Заметка", "Текст заметки", 50.0, 500.0);
-    note.attachment = Some(NoteAttachment {
+    note.attachment = Some(NoteAttachment::Location {
         location_id: LocationId::from("loc-1"),
         u: 0.1,
         v: 0.2,
@@ -1601,7 +1604,7 @@ fn clipboard_copies_location_with_anchors_and_asset_across_tabs_and_saves() {
 
 #[test]
 fn app_clipboard_cross_tab_paste_and_duplicate_offsets() {
-    let mut app = GridMapApp::new_headless();
+    let mut app = GridMapApp::new_headless_with_demo();
     let (source_tab_id, loc_id, orig_x, orig_y) = {
         let tab = app.tabs.active().expect("demo tab");
         let location = tab
@@ -1822,7 +1825,7 @@ fn clipboard_copies_nested_group_tree_members_attachments_and_assets() {
     l2.group_id = Some(GroupId::from("g-grand"));
     let mut n1 = make_note("note-1", "Заметка", "Текст", 30.0, 400.0);
     n1.group_id = Some(GroupId::from("g-grand"));
-    n1.attachment = Some(NoteAttachment {
+    n1.attachment = Some(NoteAttachment::Location {
         location_id: LocationId::from("loc-1"),
         u: 0.25,
         v: 0.75,
@@ -1923,8 +1926,11 @@ fn clipboard_copies_nested_group_tree_members_attachments_and_assets() {
         .attachment
         .as_ref()
         .expect("attachment must be remapped");
-    assert_eq!(attachment.location_id, new_l1.id);
-    assert_eq!((attachment.u, attachment.v), (0.25, 0.75));
+    let NoteAttachment::Location { location_id, u, v } = attachment else {
+        panic!("expected Location attachment, got {attachment:?}");
+    };
+    assert_eq!(location_id, &new_l1.id);
+    assert_eq!((*u, *v), (0.25, 0.75));
 
     // Сохранение/чтение вложенной группы с вложением.
     let dir = tempdir().unwrap();
@@ -1969,7 +1975,10 @@ fn clipboard_copies_nested_group_tree_members_attachments_and_assets() {
         .iter()
         .find(|l| l.title == "Локация A (копия)")
         .unwrap();
-    assert_eq!(loaded_attachment.location_id, loaded_l1.id);
+    let NoteAttachment::Location { location_id, .. } = loaded_attachment else {
+        panic!("expected Location attachment after load, got {loaded_attachment:?}");
+    };
+    assert_eq!(location_id, &loaded_l1.id);
     assert_eq!(loaded.assets.len(), 2);
 }
 
@@ -2080,17 +2089,20 @@ fn parallel_paths_roundtrip_routes_matrix_and_visibility() {
             .iter()
             .all(|e| e.path_id != PathId::from("p-hidden"))
     );
-    let outgoing = graph.outgoing_edges(&loc_a);
+    let node_a = RouteNodeId::Location(loc_a.clone());
+    let node_b = RouteNodeId::Location(loc_b.clone());
+    let node_c = RouteNodeId::Location(loc_c.clone());
+    let outgoing = graph.outgoing_edges(&node_a);
     assert_eq!(outgoing.len(), 2, "два параллельных ребра из A");
     let hours: Vec<f32> = outgoing.iter().map(|e| e.hours).collect();
     assert!(
         hours.contains(&4.0) && hours.contains(&12.0),
         "веса параллельных рёбер: {hours:?}"
     );
-    let shortest = shortest_route(&graph, &loc_a, &loc_b).expect("shortest A→B");
+    let shortest = shortest_route(&graph, &node_a, &node_b).expect("shortest A→B");
     approx(shortest.total_hours, 4.0, 1e-3, "shortest A→B");
     assert_eq!(shortest.path_ids(), vec![PathId::from("p-short")]);
-    let alternatives = alternative_routes(&graph, &loc_a, &loc_b).expect("alternatives A→B");
+    let alternatives = alternative_routes(&graph, &node_a, &node_b).expect("alternatives A→B");
     assert_eq!(
         alternatives.len(),
         2,
@@ -2101,18 +2113,18 @@ fn parallel_paths_roundtrip_routes_matrix_and_visibility() {
     assert_eq!(alternatives[1].path_ids(), vec![PathId::from("p-long")]);
     approx(alternatives[1].total_hours, 12.0, 1e-3, "alternative 1");
     let matrix = CostMatrix::from_project(&visible);
-    assert_eq!(matrix.cost(&loc_a, &loc_b), Some(4.0));
-    assert_eq!(matrix.cost(&loc_b, &loc_c), Some(3.0));
+    assert_eq!(matrix.cost(&node_a, &node_b), Some(4.0));
+    assert_eq!(matrix.cost(&node_b, &node_c), Some(3.0));
     assert_eq!(
-        matrix.cost(&loc_a, &loc_c),
+        matrix.cost(&node_a, &node_c),
         Some(7.0),
         "A→C через более короткий параллельный путь"
     );
-    assert_eq!(matrix.cost(&loc_b, &loc_a), None);
-    assert_eq!(matrix.cost(&loc_c, &loc_a), None);
+    assert_eq!(matrix.cost(&node_b, &node_a), None);
+    assert_eq!(matrix.cost(&node_c, &node_a), None);
     let full_matrix = CostMatrix::from_project(&loaded.project);
     assert_eq!(
-        full_matrix.cost(&loc_a, &loc_c),
+        full_matrix.cost(&node_a, &node_c),
         Some(1.0),
         "без visible_project скрытый путь участвует"
     );
@@ -2580,7 +2592,7 @@ fn search_project_finds_all_types_case_insensitive_marks_hidden_locked_and_focus
 #[test]
 fn app_search_jump_centers_selection_reveals_hidden_and_chrome_actions() {
     let ctx = Context::default();
-    let mut app = GridMapApp::new_headless();
+    let mut app = GridMapApp::new_headless_with_demo();
     let loc_id = app
         .tabs
         .active()
@@ -2714,13 +2726,13 @@ fn nested_tab(id: u64) -> AtlasTab {
     b.group_id = Some(GroupId::from("g-grand"));
     let mut n1 = make_note("note-1", "Заметка 1", "Текст заметки", 20.0, 300.0);
     n1.group_id = Some(GroupId::from("g-grand"));
-    n1.attachment = Some(NoteAttachment {
+    n1.attachment = Some(NoteAttachment::Location {
         location_id: LocationId::from("loc-a"),
         u: 0.5,
         v: 0.5,
     });
     let mut n2 = make_note("note-2", "Внешняя заметка", "Снаружи", 600.0, 300.0);
-    n2.attachment = Some(NoteAttachment {
+    n2.attachment = Some(NoteAttachment::Location {
         location_id: LocationId::from("loc-a"),
         u: 0.2,
         v: 0.2,
@@ -3536,4 +3548,1968 @@ fn recovery_transient_io_errors_do_not_delete_snapshot_in_list_or_restore() {
     let restored = restore_tab_from_entry(&entries[0])
         .expect("повторное восстановление после снятия блокировки");
     assert_eq!(restored.project, expected_project);
+}
+
+// ----------------------------------------------------------------------
+// Точечная маршрутизация, матрица по точкам и лимит 200
+// ----------------------------------------------------------------------
+
+fn anchor_in<'a>(project: &'a Project, id: &str) -> &'a Anchor {
+    project
+        .locations
+        .iter()
+        .flat_map(|location| location.anchors.iter())
+        .find(|anchor| anchor.id.as_str() == id)
+        .unwrap_or_else(|| panic!("anchor {id} must exist"))
+}
+
+#[test]
+fn point_routes_roundtrip_same_location_parallel_bidirectional_hidden() {
+    let mut assets = AssetStore::default();
+    let asset_id = add_png_asset(&mut assets, &solid_png(16, 16, [120, 180, 90, 255]));
+    let mut a = make_location(
+        "loc-a",
+        "A",
+        0.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![anchor("a1", 0.25, 0.5), anchor("a2", 0.75, 0.5)],
+    );
+    let mut b = make_location(
+        "loc-b",
+        "B",
+        400.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![anchor("b1", 0.5, 0.5), anchor("b2", 0.25, 0.5)],
+    );
+    let mut c = make_location(
+        "loc-c",
+        "C",
+        800.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![anchor("c1", 0.5, 0.5)],
+    );
+    a.image = asset_id.clone();
+    b.image = asset_id.clone();
+    c.image = asset_id;
+    c.hidden = true;
+    let mut same = make_path("p-same", "Внутри A", "a1", "a2", 2.0);
+    same.duration = "2 часа".to_owned();
+    let mut fast = make_path("p-fast", "Быстрый", "a1", "b1", 4.0);
+    fast.duration = "4 часа".to_owned();
+    let mut slow = make_path("p-slow", "Медленный", "a1", "b1", 10.0);
+    slow.bidirectional = true;
+    slow.duration = "10 часов".to_owned();
+    let mut loop_path = make_path("p-loop", "Петля", "a1", "a1", 1.0);
+    loop_path.duration = "1 час".to_owned();
+    let mut hidden = make_path("p-hidden", "Скрытый", "a2", "b1", 1.0);
+    hidden.hidden = true;
+    hidden.duration = "1 час".to_owned();
+    let mut to_hidden = make_path("p-to-hidden", "К C", "b2", "c1", 3.0);
+    to_hidden.duration = "3 часа".to_owned();
+    let project = make_project(
+        "Точки",
+        vec![a, b, c],
+        vec![same, fast, slow, loop_path, hidden, to_hidden],
+        Vec::new(),
+        Vec::new(),
+    );
+    let root = tempdir().unwrap();
+    let file = root.path().join("points.gridmap");
+    write_project_file(&file, &project, &assets, None).expect("point project saves");
+    let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        raw["project"]["roads"].as_array().unwrap().len(),
+        6,
+        "все пути, включая same-location/петлю/скрытые, сохраняются"
+    );
+    let loaded = read_project_file(&file).expect("point project loads");
+    assert_eq!(loaded.project, project);
+
+    let node = |id: &str| RouteNodeId::Anchor(AnchorId::from(id));
+    let loc_node = |id: &str| RouteNodeId::Location(LocationId::from(id));
+    let visible = visible_project(&loaded.project);
+    assert_eq!(visible.locations.len(), 2, "скрытая локация C исключена");
+    assert_eq!(
+        visible.paths.len(),
+        4,
+        "p-hidden и p-to-hidden исключены, p-same/p-fast/p-slow/p-loop видимы"
+    );
+    let graph = RouteGraph::from_project_points(&visible);
+    assert_eq!(
+        graph.nodes,
+        vec![node("a1"), node("a2"), node("b1"), node("b2")],
+        "узлы-точки только видимых локаций в порядке локаций/якорей"
+    );
+    assert_eq!(graph.node_index(&node("a2")), Some(1));
+    assert_eq!(
+        graph.edges.len(),
+        4,
+        "p-same, p-fast, p-slow (+reverse); loop и скрытые пропущены"
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .all(|edge| edge.path_id != PathId::from("p-hidden")
+                && edge.path_id != PathId::from("p-loop")
+                && edge.path_id != PathId::from("p-to-hidden"))
+    );
+    let outgoing = graph.outgoing_edges(&node("a1"));
+    assert_eq!(outgoing.len(), 3, "same-location + два параллельных из a1");
+    let hours: Vec<f32> = outgoing.iter().map(|edge| edge.hours).collect();
+    assert!(
+        hours.contains(&2.0) && hours.contains(&4.0) && hours.contains(&10.0),
+        "веса рёбер из a1: {hours:?}"
+    );
+    let shortest =
+        shortest_route(&graph, &node("a1"), &node("a2")).expect("shortest same-location");
+    approx(shortest.total_hours, 2.0, 1e-3, "same-location shortest");
+    assert_eq!(shortest.path_ids(), vec![PathId::from("p-same")]);
+    assert_eq!(shortest.from, node("a1"));
+    assert_eq!(shortest.to, node("a2"));
+    let shortest = shortest_route(&graph, &node("a1"), &node("b1")).expect("shortest parallel");
+    approx(shortest.total_hours, 4.0, 1e-3, "parallel shortest");
+    assert_eq!(shortest.path_ids(), vec![PathId::from("p-fast")]);
+    let reverse = shortest_route(&graph, &node("b1"), &node("a1")).expect("bidirectional reverse");
+    approx(reverse.total_hours, 10.0, 1e-3, "reverse shortest");
+    assert_eq!(reverse.path_ids(), vec![PathId::from("p-slow")]);
+    assert_eq!(
+        shortest_route(&graph, &node("b2"), &node("a1")),
+        None,
+        "скрытый путь не участвует в точечном графе"
+    );
+    let alternatives =
+        alternative_routes(&graph, &node("a1"), &node("b1")).expect("point alternatives");
+    assert_eq!(alternatives.len(), 2, "параллельные пути — альтернативы");
+    assert_eq!(alternatives[0].path_ids(), vec![PathId::from("p-fast")]);
+    approx(
+        alternatives[0].total_hours,
+        4.0,
+        1e-3,
+        "point alternative 0",
+    );
+    assert_eq!(alternatives[1].path_ids(), vec![PathId::from("p-slow")]);
+    approx(
+        alternatives[1].total_hours,
+        10.0,
+        1e-3,
+        "point alternative 1",
+    );
+    assert!(matches!(
+        alternative_routes(&graph, &node("missing"), &node("a1")),
+        Err(RouteError::UnknownSource(id)) if id == node("missing")
+    ));
+    assert!(matches!(
+        alternative_routes(&graph, &node("a1"), &node("missing")),
+        Err(RouteError::UnknownTarget(id)) if id == node("missing")
+    ));
+    let matrix = CostMatrix::from_project_points(&visible);
+    assert_eq!(matrix.size(), 4);
+    assert_eq!(matrix.nodes, graph.nodes);
+    assert_eq!(matrix.cost(&node("a1"), &node("a2")), Some(2.0));
+    assert_eq!(matrix.cost(&node("a1"), &node("b1")), Some(4.0));
+    assert_eq!(matrix.cost(&node("b1"), &node("a1")), Some(10.0));
+    assert_eq!(matrix.cost(&node("a1"), &node("a1")), Some(0.0));
+    assert_eq!(matrix.cost(&node("b2"), &node("a1")), None);
+    assert_eq!(matrix.index_of(&node("b1")), Some(2));
+
+    // Полный проект без фильтра видимости: скрытые пути участвуют.
+    let full = CostMatrix::from_project_points(&loaded.project);
+    assert_eq!(full.size(), 5, "узлы включают скрытую точку c1");
+    assert_eq!(
+        full.cost(&node("a2"), &node("b1")),
+        Some(1.0),
+        "скрытый путь без visible_project"
+    );
+    assert_eq!(full.cost(&node("b2"), &node("c1")), Some(3.0));
+
+    // Режим локаций сохраняет прежний агрегированный расчёт.
+    let location_graph = RouteGraph::from_project(&visible);
+    assert_eq!(
+        location_graph.nodes,
+        vec![loc_node("loc-a"), loc_node("loc-b")]
+    );
+    assert_eq!(
+        location_graph.edges.len(),
+        3,
+        "same-location путь не ребро локаций; p-fast + p-slow (+reverse)"
+    );
+    let location_matrix = CostMatrix::from_project(&visible);
+    assert_eq!(location_matrix.size(), 2);
+    assert_eq!(
+        location_matrix.cost(&loc_node("loc-a"), &loc_node("loc-b")),
+        Some(4.0)
+    );
+    assert_eq!(
+        location_matrix.cost(&loc_node("loc-b"), &loc_node("loc-a")),
+        Some(10.0)
+    );
+    assert_eq!(
+        location_matrix.cost(&loc_node("loc-a"), &loc_node("loc-a")),
+        Some(0.0)
+    );
+    let location_alt = alternative_routes(&location_graph, &loc_node("loc-a"), &loc_node("loc-b"))
+        .expect("location alternatives");
+    assert_eq!(location_alt.len(), 2);
+    assert_eq!(location_alt[0].path_ids(), vec![PathId::from("p-fast")]);
+    assert_eq!(location_alt[1].path_ids(), vec![PathId::from("p-slow")]);
+
+    // Скрытие локации B убирает её точки и инцидентные пути из point-графа.
+    let mut hide_b = loaded.project.clone();
+    hide_b
+        .locations
+        .iter_mut()
+        .find(|location| location.id == LocationId::from("loc-b"))
+        .unwrap()
+        .hidden = true;
+    let visible_hidden_b = visible_project(&hide_b);
+    let graph_hidden_b = RouteGraph::from_project_points(&visible_hidden_b);
+    assert_eq!(graph_hidden_b.nodes, vec![node("a1"), node("a2")]);
+    assert_eq!(graph_hidden_b.edges.len(), 1, "остаётся только p-same");
+    assert_eq!(graph_hidden_b.edges[0].path_id, PathId::from("p-same"));
+    let matrix_hidden_b = CostMatrix::from_project_points(&visible_hidden_b);
+    assert_eq!(matrix_hidden_b.size(), 2);
+    assert_eq!(matrix_hidden_b.cost(&node("a1"), &node("b1")), None);
+}
+
+fn project_with_anchors_per_location(counts: &[usize]) -> Project {
+    let locations = counts
+        .iter()
+        .enumerate()
+        .map(|(location_index, &count)| {
+            let anchors = (0..count)
+                .map(|anchor_index| {
+                    anchor(
+                        &format!("a-{location_index}-{anchor_index}"),
+                        ((anchor_index % 64) as f32 + 0.5) / 64.0,
+                        0.5,
+                    )
+                })
+                .collect();
+            make_location(
+                &format!("loc-{location_index}"),
+                &format!("Локация {location_index}"),
+                location_index as f32 * 300.0,
+                0.0,
+                200.0,
+                1.0,
+                anchors,
+            )
+        })
+        .collect();
+    make_project("Матрица", locations, Vec::new(), Vec::new(), Vec::new())
+}
+
+fn visible_anchor_count(project: &Project) -> usize {
+    visible_project(project)
+        .locations
+        .iter()
+        .map(|location| location.anchors.len())
+        .sum()
+}
+
+#[test]
+fn point_matrix_limit_200_respects_visible_project_and_routes_keep_working() {
+    assert_eq!(MAX_POINT_MATRIX_NODES, 200);
+    // Ровно 200 видимых точек — в пределах лимита.
+    let at_limit = project_with_anchors_per_location(&[50, 50, 50, 50]);
+    assert_eq!(
+        visible_anchor_count(&at_limit),
+        MAX_POINT_MATRIX_NODES,
+        "4×50 видимых точек ровно на границе"
+    );
+    let visible = visible_project(&at_limit);
+    let matrix = CostMatrix::from_project_points(&visible);
+    assert_eq!(matrix.size(), MAX_POINT_MATRIX_NODES);
+    assert!(
+        matrix
+            .nodes
+            .iter()
+            .all(|node| matches!(node, RouteNodeId::Anchor(_)))
+    );
+    assert_eq!(matrix.cost_at(0, 0), Some(0.0));
+
+    // 201 видимая точка — больше лимита; маршруты при этом продолжают считаться.
+    let mut over = project_with_anchors_per_location(&[50, 50, 50, 51]);
+    over.paths
+        .push(make_path("p-cross", "Через все", "a-0-0", "a-3-0", 5.0));
+    let visible_over = visible_project(&over);
+    assert_eq!(visible_anchor_count(&over), MAX_POINT_MATRIX_NODES + 1);
+    assert!(visible_anchor_count(&over) > MAX_POINT_MATRIX_NODES);
+    let graph = RouteGraph::from_project_points(&visible_over);
+    assert_eq!(graph.nodes.len(), MAX_POINT_MATRIX_NODES + 1);
+    let shortest = shortest_route(
+        &graph,
+        &RouteNodeId::Anchor(AnchorId::from("a-0-0")),
+        &RouteNodeId::Anchor(AnchorId::from("a-3-0")),
+    )
+    .expect("routes keep working over the point matrix limit");
+    approx(shortest.total_hours, 5.0, 1e-3, "route over matrix limit");
+    assert_eq!(shortest.path_ids(), vec![PathId::from("p-cross")]);
+
+    // Скрытие локации уменьшает число видимых точек и исключает её якоря из матрицы.
+    let mut reduced = project_with_anchors_per_location(&[64, 64, 64, 64]);
+    reduced
+        .paths
+        .push(make_path("p-visible", "Видимый", "a-0-0", "a-1-0", 2.0));
+    reduced
+        .paths
+        .push(make_path("p-hidden-loc", "Скрытый", "a-0-0", "a-3-0", 1.0));
+    assert_eq!(visible_anchor_count(&reduced), 256);
+    assert!(visible_anchor_count(&reduced) > MAX_POINT_MATRIX_NODES);
+    reduced.locations[3].hidden = true;
+    let visible_reduced = visible_project(&reduced);
+    assert_eq!(visible_anchor_count(&reduced), 192);
+    assert!(visible_anchor_count(&reduced) <= MAX_POINT_MATRIX_NODES);
+    let matrix_reduced = CostMatrix::from_project_points(&visible_reduced);
+    assert_eq!(matrix_reduced.size(), 192);
+    assert!(matrix_reduced.nodes.iter().all(|node| {
+        matches!(node, RouteNodeId::Anchor(id) if !id.as_str().starts_with("a-3-"))
+    }));
+    assert_eq!(
+        matrix_reduced.cost(
+            &RouteNodeId::Anchor(AnchorId::from("a-0-0")),
+            &RouteNodeId::Anchor(AnchorId::from("a-1-0"))
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        matrix_reduced.cost(
+            &RouteNodeId::Anchor(AnchorId::from("a-0-0")),
+            &RouteNodeId::Anchor(AnchorId::from("a-3-0"))
+        ),
+        None,
+        "скрытая локация исключена из матрицы и маршрутов"
+    );
+}
+
+// ----------------------------------------------------------------------
+// Anchor.size: roundtrip/JSON/валидация, set_anchor_size и ResizeAnchor drag
+// ----------------------------------------------------------------------
+
+#[test]
+fn anchor_size_roundtrip_json_and_validation() {
+    let mut assets = AssetStore::default();
+    let asset_id = add_png_asset(&mut assets, &solid_png(16, 16, [90, 120, 150, 255]));
+    let mut location = make_location(
+        "loc-1",
+        "Точки",
+        0.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![
+            anchor("pin-default", 0.1, 0.1),
+            anchor("pin-custom", 0.2, 0.2),
+            anchor("pin-min", 0.3, 0.3),
+            anchor("pin-max", 0.4, 0.4),
+        ],
+    );
+    location.image = asset_id;
+    location.anchors[1].size = Some(12.5);
+    location.anchors[2].size = Some(MIN_ANCHOR_SIZE);
+    location.anchors[3].size = Some(MAX_ANCHOR_SIZE);
+    let project = make_project(
+        "Размеры",
+        vec![location],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let root = tempdir().unwrap();
+    let file = root.path().join("anchor-sizes.gridmap");
+    write_project_file(&file, &project, &assets, None).expect("anchor sizes save");
+    let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let anchors = raw["project"]["nodes"][0]["anchors"].as_array().unwrap();
+    let json_anchor = |id: &str| anchors.iter().find(|anchor| anchor["id"] == id).unwrap();
+    assert!(
+        json_anchor("pin-default").get("size").is_none(),
+        "None size опускается в JSON"
+    );
+    assert_eq!(json_anchor("pin-custom")["size"].as_f64(), Some(12.5));
+    assert_eq!(json_anchor("pin-min")["size"].as_f64(), Some(4.0));
+    assert_eq!(json_anchor("pin-max")["size"].as_f64(), Some(32.0));
+    let loaded = read_project_file(&file).expect("anchor sizes load");
+    assert_eq!(loaded.project, project);
+    assert_eq!(anchor_in(&loaded.project, "pin-default").size, None);
+    assert_eq!(anchor_in(&loaded.project, "pin-custom").size, Some(12.5));
+
+    // Старые файлы без size открываются со стандартным размером (None).
+    let mut legacy = raw.clone();
+    for anchor_json in legacy["project"]["nodes"][0]["anchors"]
+        .as_array_mut()
+        .unwrap()
+    {
+        anchor_json.as_object_mut().unwrap().remove("size");
+    }
+    let legacy_file = root.path().join("legacy-no-size.gridmap");
+    fs::write(&legacy_file, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+    let legacy_loaded = read_project_file(&legacy_file).expect("legacy anchors without size load");
+    assert!(
+        legacy_loaded.project.locations[0]
+            .anchors
+            .iter()
+            .all(|anchor| anchor.size.is_none())
+    );
+
+    // Валидация диапазона 4..=32 при записи.
+    for (index, bad_size) in [MIN_ANCHOR_SIZE - 0.01, MAX_ANCHOR_SIZE + 0.01, 0.0, -5.0]
+        .into_iter()
+        .enumerate()
+    {
+        let mut bad = project.clone();
+        bad.locations[0].anchors[0].size = Some(bad_size);
+        let error = write_project_file(
+            root.path().join(format!("bad-{index}.gridmap")),
+            &bad,
+            &assets,
+            None,
+        )
+        .expect_err("out-of-range anchor size rejected");
+        assert!(
+            matches!(&error, LoadError::OutOfRange { field, .. } if field == "anchors.size"),
+            "size {bad_size}: {error:?}"
+        );
+    }
+    let mut nan = project.clone();
+    nan.locations[0].anchors[0].size = Some(f32::NAN);
+    let error = write_project_file(root.path().join("nan-size.gridmap"), &nan, &assets, None)
+        .expect_err("NaN anchor size rejected");
+    assert!(
+        matches!(&error, LoadError::InvalidNumber { field, .. } if field == "anchors.size"),
+        "{error:?}"
+    );
+    // Валидация при чтении JSON с size вне диапазона.
+    let mut bad_json = raw.clone();
+    bad_json["project"]["nodes"][0]["anchors"][1]["size"] = json!(40.0);
+    let bad_json_file = root.path().join("bad-json-size.gridmap");
+    fs::write(
+        &bad_json_file,
+        serde_json::to_string_pretty(&bad_json).unwrap(),
+    )
+    .unwrap();
+    let error = read_project_file(&bad_json_file).expect_err("bad size in JSON rejected");
+    assert!(
+        matches!(&error, LoadError::OutOfRange { field, .. } if field == "anchors.size"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn anchor_size_actions_drag_guards_and_locked_note_guard() {
+    let mut tab = tab_with(
+        1,
+        make_project(
+            "ResizeAnchor",
+            vec![
+                make_location(
+                    "loc-a",
+                    "A",
+                    0.0,
+                    0.0,
+                    200.0,
+                    1.0,
+                    vec![anchor("pin-a", 0.5, 0.5), anchor("pin-b", 0.5, 0.5)],
+                ),
+                make_location(
+                    "loc-b",
+                    "B",
+                    400.0,
+                    0.0,
+                    200.0,
+                    1.0,
+                    vec![anchor("pin-c", 0.5, 0.5)],
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        AssetStore::default(),
+    );
+    let pin_a = AnchorId::from("pin-a");
+    let pin_b = AnchorId::from("pin-b");
+    let loc_a = LocationId::from("loc-a");
+
+    // set_anchor_size: clamp, reset, no-op, NaN/Inf, missing, история.
+    assert!(actions::set_anchor_size(&mut tab, &pin_a, Some(10.0)));
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, Some(10.0));
+    let undo_after_set = tab.history.undo_len();
+    assert!(
+        !actions::set_anchor_size(&mut tab, &pin_a, Some(10.0)),
+        "no-op"
+    );
+    assert_eq!(tab.history.undo_len(), undo_after_set);
+    assert!(actions::set_anchor_size(&mut tab, &pin_a, Some(1.0)));
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, Some(MIN_ANCHOR_SIZE));
+    assert!(actions::set_anchor_size(&mut tab, &pin_a, Some(999.0)));
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, Some(MAX_ANCHOR_SIZE));
+    assert!(actions::set_anchor_size(&mut tab, &pin_a, None));
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, None);
+    assert!(!actions::set_anchor_size(&mut tab, &pin_a, Some(f32::NAN)));
+    assert!(!actions::set_anchor_size(
+        &mut tab,
+        &pin_a,
+        Some(f32::INFINITY)
+    ));
+    assert!(!actions::set_anchor_size(
+        &mut tab,
+        &AnchorId::from("missing"),
+        Some(10.0)
+    ));
+    assert!(actions::set_location_locked(&mut tab, &loc_a, true));
+    assert!(!actions::set_anchor_size(&mut tab, &pin_a, Some(15.0)));
+    assert!(actions::set_location_locked(&mut tab, &loc_a, false));
+    assert!(actions::set_location_hidden(&mut tab, &loc_a, true));
+    assert!(!actions::set_anchor_size(&mut tab, &pin_a, Some(15.0)));
+    assert!(actions::set_location_hidden(&mut tab, &loc_a, false));
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, None);
+
+    // Drag ResizeAnchor от стандартного размера: start_size = ANCHOR_RADIUS, live update, undo.
+    let undo_before_drag = tab.history.undo_len();
+    assert!(actions::begin_drag(
+        &mut tab,
+        DragKind::ResizeAnchor {
+            anchor_id: pin_a.clone(),
+            location_id: loc_a.clone(),
+        }
+    ));
+    assert_eq!(
+        tab.drag.as_ref().unwrap().start_size,
+        palette::ANCHOR_RADIUS,
+        "старт от стандартного радиуса темы"
+    );
+    assert!(actions::update_drag(&mut tab, 10.0, 10.0));
+    approx(
+        anchor_in(&tab.project, "pin-a").size.unwrap(),
+        palette::ANCHOR_RADIUS + 20.0 / 2.0_f32.sqrt(),
+        1e-3,
+        "drag radius",
+    );
+    assert!(actions::end_drag(&mut tab));
+    assert_eq!(
+        tab.history.undo_len(),
+        undo_before_drag + 1,
+        "drag resize — одна запись истории"
+    );
+    assert!(tab.undo());
+    assert_eq!(
+        anchor_in(&tab.project, "pin-a").size,
+        None,
+        "undo возвращает стандартный размер"
+    );
+
+    // Clamp при drag и отмена (Esc/cancel) без записи истории.
+    assert!(actions::begin_drag(
+        &mut tab,
+        DragKind::ResizeAnchor {
+            anchor_id: pin_a.clone(),
+            location_id: loc_a.clone(),
+        }
+    ));
+    assert!(actions::update_drag(&mut tab, 1000.0, 1000.0));
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, Some(MAX_ANCHOR_SIZE));
+    assert!(actions::update_drag(&mut tab, -1000.0, -1000.0));
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, Some(MIN_ANCHOR_SIZE));
+    let undo_before_cancel = tab.history.undo_len();
+    assert!(actions::cancel_drag(&mut tab));
+    assert_eq!(
+        anchor_in(&tab.project, "pin-a").size,
+        None,
+        "cancel откатывает размер к исходному"
+    );
+    assert_eq!(
+        tab.history.undo_len(),
+        undo_before_cancel,
+        "cancel не пишет историю"
+    );
+
+    // Drag от явного Some(12.0).
+    assert!(actions::set_anchor_size(&mut tab, &pin_b, Some(12.0)));
+    assert!(actions::begin_drag(
+        &mut tab,
+        DragKind::ResizeAnchor {
+            anchor_id: pin_b.clone(),
+            location_id: loc_a.clone(),
+        }
+    ));
+    assert_eq!(tab.drag.as_ref().unwrap().start_size, 12.0);
+    assert!(actions::update_drag(&mut tab, 5.0, 5.0));
+    approx(
+        anchor_in(&tab.project, "pin-b").size.unwrap(),
+        12.0 + 10.0 / 2.0_f32.sqrt(),
+        1e-3,
+        "drag radius from explicit size",
+    );
+    assert!(actions::end_drag(&mut tab));
+    assert!(tab.undo());
+    assert_eq!(anchor_in(&tab.project, "pin-b").size, Some(12.0));
+
+    // Locked Anchor-заметка блокирует перемещение/resize локации и drag якоря.
+    let note_id = actions::add_note(&mut tab, 130.0, 90.0).expect("note added");
+    assert!(actions::attach_note_to(
+        &mut tab,
+        &note_id,
+        &actions::NoteTarget::Anchor(pin_a.clone())
+    ));
+    assert!(actions::set_note_locked(&mut tab, &note_id, true));
+    assert!(
+        !actions::set_anchor_size(&mut tab, &pin_a, Some(10.0)),
+        "locked Anchor-заметка блокирует set_anchor_size"
+    );
+    let before_guarded = tab.project.clone();
+    let undo_guarded = tab.history.undo_len();
+    assert!(
+        !actions::begin_drag(
+            &mut tab,
+            DragKind::Anchor {
+                anchor_id: pin_a.clone(),
+                location_id: loc_a.clone(),
+            }
+        ),
+        "locked Anchor-заметка блокирует перемещение якоря"
+    );
+    assert!(
+        !actions::begin_drag(
+            &mut tab,
+            DragKind::ResizeAnchor {
+                anchor_id: pin_a.clone(),
+                location_id: loc_a.clone(),
+            }
+        ),
+        "locked Anchor-заметка блокирует resize-ручку"
+    );
+    assert!(!actions::move_location(&mut tab, &loc_a, 10.0, 0.0));
+    assert!(!actions::resize_location(&mut tab, &loc_a, 260.0));
+    assert!(!actions::set_location_position(&mut tab, &loc_a, 5.0, 6.0));
+    tab.selection = Selection::Location(loc_a.clone());
+    assert!(!actions::move_selection(&mut tab, 10.0, 0.0));
+    assert!(!actions::begin_drag(&mut tab, DragKind::Move));
+    assert!(tab.drag.is_none());
+    assert_eq!(tab.project, before_guarded);
+    assert_eq!(tab.history.undo_len(), undo_guarded);
+    assert!(actions::set_note_locked(&mut tab, &note_id, false));
+    assert!(actions::begin_drag(
+        &mut tab,
+        DragKind::ResizeAnchor {
+            anchor_id: pin_a.clone(),
+            location_id: loc_a,
+        }
+    ));
+    assert!(
+        !actions::cancel_drag(&mut tab),
+        "cancel без изменений возвращает false"
+    );
+    assert!(tab.drag.is_none());
+    assert_eq!(anchor_in(&tab.project, "pin-a").size, None);
+}
+
+// ----------------------------------------------------------------------
+// NoteAttachment: цели Location/Anchor/Path/Group, legacy, follow, cleanup
+// ----------------------------------------------------------------------
+
+fn note_in<'a>(project: &'a Project, id: &NoteId) -> &'a Note {
+    project
+        .notes
+        .iter()
+        .find(|note| &note.id == id)
+        .unwrap_or_else(|| panic!("note {id} must exist"))
+}
+
+#[test]
+fn note_attachment_targets_roundtrip_legacy_location_and_validation() {
+    let mut assets = AssetStore::default();
+    let asset_id = add_png_asset(&mut assets, &solid_png(16, 16, [200, 80, 120, 255]));
+    let mut loc1 = make_location(
+        "loc-1",
+        "Локация A",
+        0.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![
+            {
+                let mut value = anchor("pin-a", 0.5, 0.5);
+                value.name = "Маяк".to_owned();
+                value
+            },
+            anchor("pin-b", 0.25, 0.75),
+        ],
+    );
+    loc1.image = asset_id.clone();
+    let mut loc2 = make_location(
+        "loc-2",
+        "Локация B",
+        300.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![anchor("pin-c", 0.5, 0.5)],
+    );
+    loc2.image = asset_id;
+    loc2.group_id = Some(GroupId::from("g-1"));
+    let mut path = make_path("way-1", "Тракт", "pin-a", "pin-c", 4.0);
+    path.duration = "4 часа".to_owned();
+    let groups = vec![make_group("g-1", "Гильдия", GroupColor::Gold, None)];
+    let mut n_loc = make_note("n-loc", "К локации", "Текст", 50.0, 150.0);
+    n_loc.attachment = Some(NoteAttachment::Location {
+        location_id: LocationId::from("loc-1"),
+        u: 0.25,
+        v: 0.75,
+    });
+    let mut n_anchor = make_note("n-anchor", "К точке", "Текст", 130.5, 87.75);
+    n_anchor.attachment = Some(NoteAttachment::Anchor {
+        anchor_id: AnchorId::from("pin-a"),
+        offset_x: 30.5,
+        offset_y: -12.25,
+    });
+    let mut n_path = make_note("n-path", "К пути", "Текст", 500.0, 500.0);
+    n_path.attachment = Some(NoteAttachment::Path {
+        path_id: PathId::from("way-1"),
+    });
+    let mut n_group = make_note("n-group", "К группе", "Текст", 700.0, 500.0);
+    n_group.attachment = Some(NoteAttachment::Group {
+        group_id: GroupId::from("g-1"),
+    });
+    let project = make_project(
+        "Цели",
+        vec![loc1, loc2],
+        vec![path],
+        vec![n_loc, n_anchor, n_path, n_group],
+        groups,
+    );
+    let root = tempdir().unwrap();
+    let file = root.path().join("attachments.gridmap");
+    write_project_file(&file, &project, &assets, None).expect("attachments save");
+    let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let notes_json = raw["project"]["notes"].as_array().unwrap();
+    let json_note = |id: &str| notes_json.iter().find(|note| note["id"] == id).unwrap();
+    let loc_json = json_note("n-loc");
+    assert_eq!(loc_json["attachedTo"].as_str(), Some("loc-1"));
+    assert_eq!(loc_json["attachU"].as_f64(), Some(0.25));
+    assert_eq!(loc_json["attachV"].as_f64(), Some(0.75));
+    assert!(
+        loc_json.get("offsetX").is_none() && loc_json.get("offsetY").is_none(),
+        "Location-цель не пишет offsetX/offsetY"
+    );
+    let anchor_json = json_note("n-anchor");
+    assert_eq!(anchor_json["attachedTo"].as_str(), Some("pin-a"));
+    assert_eq!(anchor_json["offsetX"].as_f64(), Some(30.5));
+    assert_eq!(anchor_json["offsetY"].as_f64(), Some(-12.25));
+    assert!(
+        anchor_json.get("attachU").is_none() && anchor_json.get("attachV").is_none(),
+        "Anchor-цель не пишет attachU/attachV"
+    );
+    assert_eq!(json_note("n-path")["attachedTo"].as_str(), Some("way-1"));
+    assert_eq!(json_note("n-group")["attachedTo"].as_str(), Some("g-1"));
+    let loaded = read_project_file(&file).expect("attachments load");
+    assert_eq!(loaded.project, project);
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            loaded.project.notes[0].attachment.as_ref().unwrap()
+        ),
+        "Локация A"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            loaded.project.notes[1].attachment.as_ref().unwrap()
+        ),
+        "Локация A · Маяк"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            loaded.project.notes[2].attachment.as_ref().unwrap()
+        ),
+        "Путь · Тракт"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            loaded.project.notes[3].attachment.as_ref().unwrap()
+        ),
+        "Группа · Гильдия"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            &NoteAttachment::Location {
+                location_id: LocationId::from("missing"),
+                u: 0.0,
+                v: 0.0,
+            }
+        ),
+        "Локация"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            &NoteAttachment::Anchor {
+                anchor_id: AnchorId::from("missing"),
+                offset_x: 0.0,
+                offset_y: 0.0,
+            }
+        ),
+        "Точка"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            &NoteAttachment::Path {
+                path_id: PathId::from("missing"),
+            }
+        ),
+        "Путь"
+    );
+    assert_eq!(
+        note_attachment_label(
+            &loaded.project,
+            &NoteAttachment::Group {
+                group_id: GroupId::from("missing"),
+            }
+        ),
+        "Группа"
+    );
+
+    // Legacy .gridmap: только attachedTo/attachU/attachV и без size у якорей.
+    let mut legacy = raw.clone();
+    for node in legacy["project"]["nodes"].as_array_mut().unwrap() {
+        for anchor_json in node["anchors"].as_array_mut().unwrap() {
+            anchor_json.as_object_mut().unwrap().remove("size");
+        }
+    }
+    for note_json in legacy["project"]["notes"].as_array_mut().unwrap() {
+        let map = note_json.as_object_mut().unwrap();
+        map.remove("offsetX");
+        map.remove("offsetY");
+    }
+    let legacy_file = root.path().join("legacy-location-attachment.gridmap");
+    fs::write(&legacy_file, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+    let legacy_loaded = read_project_file(&legacy_file).expect("legacy Location attachment loads");
+    let legacy_loc_note = note_in(&legacy_loaded.project, &NoteId::from("n-loc"));
+    assert_eq!(
+        legacy_loc_note.attachment,
+        Some(NoteAttachment::Location {
+            location_id: LocationId::from("loc-1"),
+            u: 0.25,
+            v: 0.75,
+        }),
+        "старый attachedTo локации читается как Location-привязка"
+    );
+    assert_eq!(
+        note_in(&legacy_loaded.project, &NoteId::from("n-anchor")).attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-a"),
+            offset_x: 0.0,
+            offset_y: 0.0,
+        }),
+        "без offsetX/offsetY Anchor-цель получает нулевой offset"
+    );
+    assert!(
+        legacy_loaded
+            .project
+            .locations
+            .iter()
+            .all(|location| { location.anchors.iter().all(|anchor| anchor.size.is_none()) }),
+        "старые якоря без size открываются со стандартным размером"
+    );
+
+    // Валидация: неизвестная цель и диапазоны attachU/attachV.
+    let write_json = |name: &str, value: &Value| {
+        let path = root.path().join(name);
+        fs::write(&path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+        path
+    };
+    let mut unknown = raw.clone();
+    unknown["project"]["notes"][0]["attachedTo"] = json!("missing");
+    let error = read_project_file(write_json("unknown-target.gridmap", &unknown))
+        .expect_err("unknown note target rejected");
+    assert!(
+        matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == "missing"),
+        "{error:?}"
+    );
+    let mut bad_u = raw.clone();
+    bad_u["project"]["notes"][0]["attachU"] = json!(5.0);
+    let error = read_project_file(write_json("bad-attach-u.gridmap", &bad_u))
+        .expect_err("attachU out of range rejected");
+    assert!(
+        matches!(&error, LoadError::OutOfRange { field, .. } if field == "notes.attachU"),
+        "{error:?}"
+    );
+    let mut bad_v = raw.clone();
+    bad_v["project"]["notes"][0]["attachV"] = json!(-2.5);
+    let error = read_project_file(write_json("bad-attach-v.gridmap", &bad_v))
+        .expect_err("attachV out of range rejected");
+    assert!(
+        matches!(&error, LoadError::OutOfRange { field, .. } if field == "notes.attachV"),
+        "{error:?}"
+    );
+    let mut bad_offset = project.clone();
+    if let Some(NoteAttachment::Anchor { offset_x, .. }) = bad_offset.notes[1].attachment.as_mut() {
+        *offset_x = f32::NAN;
+    }
+    let error = write_project_file(
+        root.path().join("bad-offset.gridmap"),
+        &bad_offset,
+        &assets,
+        None,
+    )
+    .expect_err("NaN anchor offset rejected");
+    assert!(
+        matches!(&error, LoadError::InvalidNumber { field, .. } if field == "notes.offsetX"),
+        "{error:?}"
+    );
+}
+
+fn note_targets_tab(id: u64) -> (AtlasTab, NoteId, NoteId, NoteId, NoteId) {
+    let mut loc_a = make_location(
+        "loc-a",
+        "A",
+        0.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![anchor("pin-a", 0.5, 0.5), anchor("pin-b", 0.25, 0.25)],
+    );
+    loc_a.group_id = Some(GroupId::from("g-1"));
+    let mut loc_b = make_location(
+        "loc-b",
+        "B",
+        300.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![anchor("pin-c", 0.5, 0.5)],
+    );
+    loc_b.group_id = Some(GroupId::from("g-1"));
+    let mut path = make_path("way-1", "Тракт", "pin-a", "pin-b", 3.0);
+    path.duration = "3 часа".to_owned();
+    let groups = vec![make_group("g-1", "Гильдия", GroupColor::Gold, None)];
+    let project = make_project(
+        "Цели заметок",
+        vec![loc_a, loc_b],
+        vec![path],
+        Vec::new(),
+        groups,
+    );
+    let mut tab = tab_with(id, project, AssetStore::default());
+    let add_and_attach = |tab: &mut AtlasTab, x: f32, y: f32, target: actions::NoteTarget| {
+        let note_id = actions::add_note(tab, x, y).expect("note added");
+        assert!(actions::attach_note_to(tab, &note_id, &target));
+        note_id
+    };
+    let n_loc = add_and_attach(
+        &mut tab,
+        50.0,
+        50.0,
+        actions::NoteTarget::Location(LocationId::from("loc-a")),
+    );
+    let n_anchor = add_and_attach(
+        &mut tab,
+        130.0,
+        80.0,
+        actions::NoteTarget::Anchor(AnchorId::from("pin-a")),
+    );
+    let n_path = add_and_attach(
+        &mut tab,
+        500.0,
+        500.0,
+        actions::NoteTarget::Path(PathId::from("way-1")),
+    );
+    let n_group = add_and_attach(
+        &mut tab,
+        700.0,
+        500.0,
+        actions::NoteTarget::Group(GroupId::from("g-1")),
+    );
+    (tab, n_loc, n_anchor, n_path, n_group)
+}
+
+#[test]
+fn note_attachment_follow_move_resize_anchor_drag_locks_and_delete_cleanup() {
+    let loc_a = LocationId::from("loc-a");
+    let pin_a = AnchorId::from("pin-a");
+    let way = PathId::from("way-1");
+    let group = GroupId::from("g-1");
+    let (mut tab, n_loc, n_anchor, n_path, n_group) = note_targets_tab(2);
+    assert_eq!(
+        note_in(&tab.project, &n_loc).attachment,
+        Some(NoteAttachment::Location {
+            location_id: loc_a.clone(),
+            u: 0.25,
+            v: 0.25,
+        })
+    );
+    assert_eq!(
+        note_in(&tab.project, &n_anchor).attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: pin_a.clone(),
+            offset_x: 30.0,
+            offset_y: -20.0,
+        })
+    );
+    assert_eq!(
+        note_in(&tab.project, &n_path).attachment,
+        Some(NoteAttachment::Path {
+            path_id: way.clone()
+        })
+    );
+    assert_eq!(
+        note_in(&tab.project, &n_group).attachment,
+        Some(NoteAttachment::Group {
+            group_id: group.clone()
+        })
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_loc).x,
+            note_in(&tab.project, &n_loc).y
+        ),
+        (50.0, 50.0)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (130.0, 80.0)
+    );
+
+    // Перемещение локации: Location/Anchor-заметки следуют, Path/Group — остаются на месте.
+    assert!(actions::move_location(&mut tab, &loc_a, 20.0, 30.0));
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_loc).x,
+            note_in(&tab.project, &n_loc).y
+        ),
+        (70.0, 80.0)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (150.0, 110.0)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_path).x,
+            note_in(&tab.project, &n_path).y
+        ),
+        (500.0, 500.0)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_group).x,
+            note_in(&tab.project, &n_group).y
+        ),
+        (700.0, 500.0)
+    );
+    // Ресайз локации: заметки пересчитываются в новых пропорциях.
+    assert!(actions::resize_location(&mut tab, &loc_a, 300.0));
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_loc).x,
+            note_in(&tab.project, &n_loc).y
+        ),
+        (95.0, 105.0)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (200.0, 160.0)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_path).x,
+            note_in(&tab.project, &n_path).y
+        ),
+        (500.0, 500.0)
+    );
+    // Drag якоря: Anchor-заметка следует вживую; одна транзакция Undo; redo.
+    let undo_before_drag = tab.history.undo_len();
+    assert!(actions::begin_drag(
+        &mut tab,
+        DragKind::Anchor {
+            anchor_id: pin_a.clone(),
+            location_id: loc_a.clone(),
+        }
+    ));
+    assert!(actions::update_drag(&mut tab, 30.0, -30.0));
+    assert_eq!(
+        (
+            anchor_in(&tab.project, "pin-a").u,
+            anchor_in(&tab.project, "pin-a").v
+        ),
+        (0.6, 0.4)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_loc).x,
+            note_in(&tab.project, &n_loc).y
+        ),
+        (95.0, 105.0),
+        "Location-заметка не двигается от drag якоря"
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (230.0, 130.0),
+        "Anchor-заметка следует за якорем вживую"
+    );
+    assert!(actions::end_drag(&mut tab));
+    assert_eq!(
+        tab.history.undo_len(),
+        undo_before_drag + 1,
+        "anchor drag — одна транзакция Undo"
+    );
+    assert!(tab.undo());
+    assert_eq!(
+        (
+            anchor_in(&tab.project, "pin-a").u,
+            anchor_in(&tab.project, "pin-a").v
+        ),
+        (0.5, 0.5)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (200.0, 160.0),
+        "undo возвращает и Anchor-заметку"
+    );
+    assert!(tab.redo());
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (230.0, 130.0)
+    );
+
+    // Перемещение самой заметки пересчитывает offset для Anchor, сохраняет Path/Group-цели.
+    assert!(actions::move_note(&mut tab, &n_anchor, 15.0, -10.0));
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (245.0, 120.0)
+    );
+    assert_eq!(
+        note_in(&tab.project, &n_anchor).attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: pin_a.clone(),
+            offset_x: 45.0,
+            offset_y: -30.0,
+        })
+    );
+    assert!(actions::move_note(&mut tab, &n_path, 10.0, 10.0));
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_path).x,
+            note_in(&tab.project, &n_path).y
+        ),
+        (510.0, 510.0)
+    );
+    assert_eq!(
+        note_in(&tab.project, &n_path).attachment,
+        Some(NoteAttachment::Path {
+            path_id: way.clone()
+        })
+    );
+    assert!(actions::move_note(&mut tab, &n_group, 5.0, 5.0));
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_group).x,
+            note_in(&tab.project, &n_group).y
+        ),
+        (705.0, 505.0)
+    );
+    assert_eq!(
+        note_in(&tab.project, &n_group).attachment,
+        Some(NoteAttachment::Group {
+            group_id: group.clone()
+        })
+    );
+
+    // Locked Anchor-заметка блокирует все затрагивающие её мутации.
+    assert!(actions::set_note_locked(&mut tab, &n_anchor, true));
+    let before_guard = tab.project.clone();
+    let undo_guard = tab.history.undo_len();
+    assert!(!actions::detach_note(&mut tab, &n_anchor));
+    assert!(!actions::attach_note_to(
+        &mut tab,
+        &n_anchor,
+        &actions::NoteTarget::Location(loc_a.clone())
+    ));
+    assert!(!actions::move_location(&mut tab, &loc_a, 5.0, 0.0));
+    assert!(!actions::resize_location(&mut tab, &loc_a, 260.0));
+    assert!(!actions::set_location_position(&mut tab, &loc_a, 1.0, 2.0));
+    assert!(!actions::begin_drag(
+        &mut tab,
+        DragKind::Anchor {
+            anchor_id: pin_a.clone(),
+            location_id: loc_a.clone(),
+        }
+    ));
+    assert!(!actions::begin_drag(
+        &mut tab,
+        DragKind::ResizeAnchor {
+            anchor_id: pin_a.clone(),
+            location_id: loc_a.clone(),
+        }
+    ));
+    tab.selection = Selection::Location(loc_a.clone());
+    assert!(!actions::move_selection(&mut tab, 5.0, 0.0));
+    assert!(!actions::move_group(&mut tab, &group, 5.0, 0.0));
+    assert!(!actions::delete_location(&mut tab, &loc_a));
+    assert!(!actions::delete_anchor(&mut tab, &pin_a));
+    assert_eq!(tab.project, before_guard);
+    assert_eq!(tab.history.undo_len(), undo_guard);
+    assert!(actions::set_note_locked(&mut tab, &n_anchor, false));
+    // Location-цель: locked-заметка блокирует операции над локацией.
+    assert!(actions::set_note_locked(&mut tab, &n_loc, true));
+    assert!(!actions::move_location(&mut tab, &loc_a, 5.0, 0.0));
+    assert!(!actions::resize_location(&mut tab, &loc_a, 260.0));
+    assert!(!actions::delete_location(&mut tab, &loc_a));
+    assert!(actions::set_note_locked(&mut tab, &n_loc, false));
+    // Path/Group-цели блокируют только удаление своего объекта, не перемещение локаций.
+    assert!(actions::set_note_locked(&mut tab, &n_path, true));
+    assert!(!actions::delete_path(&mut tab, &way));
+    assert!(actions::move_location(&mut tab, &loc_a, 1.0, 0.0));
+    assert!(actions::move_location(&mut tab, &loc_a, -1.0, 0.0));
+    assert!(actions::set_note_locked(&mut tab, &n_path, false));
+    assert!(actions::set_note_locked(&mut tab, &n_group, true));
+    assert!(!actions::delete_group(&mut tab, &group));
+    assert!(actions::set_note_locked(&mut tab, &n_group, false));
+
+    // Удаление пути очищает Path-привязку, заметка остаётся на месте.
+    let (mut tab, _n_loc, _n_anchor, n_path, _n_group) = note_targets_tab(3);
+    assert!(actions::delete_path(&mut tab, &way));
+    assert_eq!(note_in(&tab.project, &n_path).attachment, None);
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_path).x,
+            note_in(&tab.project, &n_path).y
+        ),
+        (500.0, 500.0)
+    );
+    // Удаление якоря (и его пути) очищает Anchor/Path-привязки.
+    let (mut tab, n_loc, n_anchor, n_path, n_group) = note_targets_tab(4);
+    assert!(actions::delete_anchor(&mut tab, &pin_a));
+    assert_eq!(note_in(&tab.project, &n_anchor).attachment, None);
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_anchor).x,
+            note_in(&tab.project, &n_anchor).y
+        ),
+        (130.0, 80.0)
+    );
+    assert_eq!(note_in(&tab.project, &n_path).attachment, None);
+    assert!(matches!(
+        note_in(&tab.project, &n_loc).attachment,
+        Some(NoteAttachment::Location { .. })
+    ));
+    assert!(matches!(
+        note_in(&tab.project, &n_group).attachment,
+        Some(NoteAttachment::Group { .. })
+    ));
+    // Удаление локации очищает Location/Anchor/Path-привязки; группа жива через loc-b.
+    let (mut tab, n_loc, n_anchor, n_path, n_group) = note_targets_tab(5);
+    assert!(actions::delete_location(&mut tab, &loc_a));
+    assert_eq!(note_in(&tab.project, &n_loc).attachment, None);
+    assert_eq!(note_in(&tab.project, &n_anchor).attachment, None);
+    assert_eq!(note_in(&tab.project, &n_path).attachment, None);
+    assert!(matches!(
+        note_in(&tab.project, &n_group).attachment.as_ref(),
+        Some(NoteAttachment::Group { group_id }) if *group_id == group
+    ));
+    assert_eq!(tab.project.notes.len(), 4);
+    // Удаление группы очищает все четыре цели, заметки остаются.
+    let (mut tab, n_loc, n_anchor, n_path, n_group) = note_targets_tab(6);
+    assert!(actions::delete_group(&mut tab, &group));
+    assert!(tab.project.groups.is_empty());
+    assert!(tab.project.locations.is_empty());
+    assert!(tab.project.paths.is_empty());
+    assert_eq!(tab.project.notes.len(), 4);
+    for note_id in [&n_loc, &n_anchor, &n_path, &n_group] {
+        assert_eq!(
+            note_in(&tab.project, note_id).attachment,
+            None,
+            "удаление цели снимает привязку"
+        );
+    }
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_loc).x,
+            note_in(&tab.project, &n_loc).y
+        ),
+        (50.0, 50.0)
+    );
+    assert_eq!(
+        (
+            note_in(&tab.project, &n_group).x,
+            note_in(&tab.project, &n_group).y
+        ),
+        (700.0, 500.0)
+    );
+}
+
+// ----------------------------------------------------------------------
+// Clipboard: ремап всех NoteAttachment-целей, size якорей и одиночные заметки
+// ----------------------------------------------------------------------
+
+#[test]
+fn clipboard_remaps_note_attachment_targets_and_preserves_anchor_sizes() {
+    let mut assets = AssetStore::default();
+    let red_id = add_png_asset(&mut assets, &solid_png(16, 16, [220, 40, 40, 255]));
+    let green_id = add_png_asset(&mut assets, &solid_png(16, 16, [0, 200, 0, 255]));
+    let mut loc_a = make_location(
+        "loc-a",
+        "Локация A",
+        0.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![
+            {
+                let mut value = anchor("pin-a", 0.5, 0.5);
+                value.name = "Маяк".to_owned();
+                value.size = Some(18.0);
+                value
+            },
+            anchor("pin-a2", 0.25, 0.25),
+        ],
+    );
+    loc_a.image = red_id;
+    loc_a.group_id = Some(GroupId::from("g-child"));
+    let mut loc_b = make_location(
+        "loc-b",
+        "Локация B",
+        400.0,
+        0.0,
+        200.0,
+        1.0,
+        vec![{
+            let mut value = anchor("pin-b", 0.5, 0.5);
+            value.name = "Флаг".to_owned();
+            value.size = Some(6.0);
+            value
+        }],
+    );
+    loc_b.image = green_id;
+    loc_b.group_id = Some(GroupId::from("g-root"));
+    let path = make_path("way-1", "Тракт", "pin-a", "pin-b", 4.0);
+    let mut n_loc = make_note("note-loc", "К локации", "Текст", 40.0, 60.0);
+    n_loc.group_id = Some(GroupId::from("g-child"));
+    n_loc.attachment = Some(NoteAttachment::Location {
+        location_id: LocationId::from("loc-a"),
+        u: 0.2,
+        v: 0.3,
+    });
+    let mut n_anchor = make_note("note-anchor", "К точке", "Текст", 125.0, 85.0);
+    n_anchor.group_id = Some(GroupId::from("g-child"));
+    n_anchor.attachment = Some(NoteAttachment::Anchor {
+        anchor_id: AnchorId::from("pin-a"),
+        offset_x: 25.0,
+        offset_y: -15.0,
+    });
+    let mut n_path = make_note("note-path", "К пути", "Текст", 500.0, 500.0);
+    n_path.group_id = Some(GroupId::from("g-root"));
+    n_path.attachment = Some(NoteAttachment::Path {
+        path_id: PathId::from("way-1"),
+    });
+    let mut n_group = make_note("note-group", "К группе", "Текст", 700.0, 500.0);
+    n_group.group_id = Some(GroupId::from("g-root"));
+    n_group.attachment = Some(NoteAttachment::Group {
+        group_id: GroupId::from("g-root"),
+    });
+    let groups = vec![
+        make_group("g-root", "Гильдия", GroupColor::Gold, None),
+        make_group("g-child", "Север", GroupColor::Mint, Some("g-root")),
+    ];
+    let project = make_project(
+        "Копирование целей",
+        vec![loc_a, loc_b],
+        vec![path],
+        vec![n_loc, n_anchor, n_path, n_group],
+        groups,
+    );
+    let clipboard = actions::copy_selection(
+        &project,
+        &assets,
+        &Selection::Group(GroupId::from("g-root")),
+    )
+    .expect("group with note targets copied");
+    let mut target = AtlasTab::new(TabId(2));
+    let selection =
+        actions::paste_clipboard(&mut target, &clipboard, (10.0, 20.0)).expect("group pasted");
+    let Selection::Group(new_root) = selection else {
+        panic!("group paste must select the new group");
+    };
+    let new_child = target
+        .project
+        .groups
+        .iter()
+        .find(|group| group.name == "Север (копия)")
+        .expect("child group copy");
+    assert_eq!(new_child.parent_id.as_ref(), Some(&new_root));
+    assert_eq!(target.project.notes.len(), 4);
+    assert_eq!(target.assets.len(), 2);
+    let new_l1 = target
+        .project
+        .locations
+        .iter()
+        .find(|location| location.title == "Локация A (копия)")
+        .expect("location A copy");
+    let new_l2 = target
+        .project
+        .locations
+        .iter()
+        .find(|location| location.title == "Локация B (копия)")
+        .expect("location B copy");
+    let new_pin_a = new_l1
+        .anchors
+        .iter()
+        .find(|anchor| anchor.name == "Маяк")
+        .expect("copied anchor Маяк");
+    assert_ne!(new_pin_a.id, AnchorId::from("pin-a"));
+    assert_eq!(new_pin_a.size, Some(18.0), "size якоря копируется");
+    assert_eq!(
+        new_l1
+            .anchors
+            .iter()
+            .find(|anchor| anchor.name == "pin-a2")
+            .unwrap()
+            .size,
+        None
+    );
+    assert_eq!(
+        new_l2
+            .anchors
+            .iter()
+            .find(|anchor| anchor.name == "Флаг")
+            .unwrap()
+            .size,
+        Some(6.0)
+    );
+    assert_eq!(new_l1.group_id.as_ref(), Some(&new_child.id));
+    let new_note_by_title = |title: &str| {
+        target
+            .project
+            .notes
+            .iter()
+            .find(|note| note.title == title)
+            .unwrap_or_else(|| panic!("note {title} must be copied"))
+    };
+    let copied_loc_note = new_note_by_title("К локации (копия)");
+    assert_eq!(
+        copied_loc_note.attachment,
+        Some(NoteAttachment::Location {
+            location_id: new_l1.id.clone(),
+            u: 0.2,
+            v: 0.3,
+        })
+    );
+    approx(
+        copied_loc_note.x,
+        10.0 + 0.2 * 200.0,
+        1e-3,
+        "copied Location note x",
+    );
+    approx(
+        copied_loc_note.y,
+        20.0 + 0.3 * 200.0,
+        1e-3,
+        "copied Location note y",
+    );
+    let copied_anchor_note = new_note_by_title("К точке (копия)");
+    assert_eq!(
+        copied_anchor_note.attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: new_pin_a.id.clone(),
+            offset_x: 25.0,
+            offset_y: -15.0,
+        })
+    );
+    approx(
+        copied_anchor_note.x,
+        10.0 + 0.5 * 200.0 + 25.0,
+        1e-3,
+        "copied Anchor note x",
+    );
+    approx(
+        copied_anchor_note.y,
+        20.0 + 0.5 * 200.0 - 15.0,
+        1e-3,
+        "copied Anchor note y",
+    );
+    let copied_path_note = new_note_by_title("К пути (копия)");
+    assert_eq!(
+        copied_path_note.attachment, None,
+        "Path-цель не входит в групповой буфер -> привязка снимается"
+    );
+    approx(copied_path_note.x, 510.0, 1e-3, "copied Path note x");
+    approx(copied_path_note.y, 520.0, 1e-3, "copied Path note y");
+    let copied_group_note = new_note_by_title("К группе (копия)");
+    assert_eq!(
+        copied_group_note.attachment,
+        Some(NoteAttachment::Group {
+            group_id: new_root.clone(),
+        })
+    );
+    approx(copied_group_note.x, 710.0, 1e-3, "copied Group note x");
+    approx(copied_group_note.y, 520.0, 1e-3, "copied Group note y");
+
+    // Сохранение/чтение целевой вкладки с ремапленными привязками.
+    let root = tempdir().unwrap();
+    let file = root.path().join("clipboard-targets.gridmap");
+    write_project_file(&file, &target.project, &target.assets, None)
+        .expect("target with remapped attachments saves");
+    let loaded = read_project_file(&file).expect("target with remapped attachments loads");
+    assert_eq!(loaded.project.notes.len(), 4);
+    assert_eq!(loaded.project.groups.len(), 2);
+    assert_eq!(loaded.project.paths.len(), 0);
+    let loaded_note_by_title = |title: &str| {
+        loaded
+            .project
+            .notes
+            .iter()
+            .find(|note| note.title == title)
+            .unwrap_or_else(|| panic!("loaded note {title} must exist"))
+    };
+    assert_eq!(
+        loaded_note_by_title("К точке (копия)").attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: new_pin_a.id.clone(),
+            offset_x: 25.0,
+            offset_y: -15.0,
+        })
+    );
+    assert_eq!(
+        loaded_note_by_title("К группе (копия)").attachment,
+        Some(NoteAttachment::Group {
+            group_id: new_root.clone(),
+        })
+    );
+    assert_eq!(loaded_note_by_title("К пути (копия)").attachment, None);
+
+    // Копирование только локации сохраняет size якорей.
+    let location_clip = actions::copy_selection(
+        &project,
+        &assets,
+        &Selection::Location(LocationId::from("loc-a")),
+    )
+    .expect("location copied");
+    let mut solo = AtlasTab::new(TabId(9));
+    let selection =
+        actions::paste_clipboard(&mut solo, &location_clip, (24.0, 24.0)).expect("location pasted");
+    assert!(matches!(selection, Selection::Location(_)));
+    assert_eq!(solo.project.locations.len(), 1);
+    let solo_location = &solo.project.locations[0];
+    assert_eq!(solo_location.title, "Локация A (копия)");
+    assert_eq!(
+        solo_location
+            .anchors
+            .iter()
+            .find(|anchor| anchor.name == "Маяк")
+            .unwrap()
+            .size,
+        Some(18.0)
+    );
+    assert_eq!(
+        solo_location
+            .anchors
+            .iter()
+            .find(|anchor| anchor.name == "pin-a2")
+            .unwrap()
+            .size,
+        None
+    );
+
+    // Копирование одиночной заметки без цели в буфере снимает привязку.
+    for note_id in ["note-anchor", "note-group"] {
+        let note_clip =
+            actions::copy_selection(&project, &assets, &Selection::Note(NoteId::from(note_id)))
+                .expect("note copied");
+        let mut solo = AtlasTab::new(TabId(10));
+        let selection =
+            actions::paste_clipboard(&mut solo, &note_clip, (24.0, 24.0)).expect("note pasted");
+        assert!(matches!(selection, Selection::Note(_)));
+        assert_eq!(solo.project.notes.len(), 1);
+        assert_eq!(
+            solo.project.notes[0].attachment, None,
+            "одиночная заметка теряет цель, которой нет в буфере ({note_id})"
+        );
+    }
+}
+
+// ----------------------------------------------------------------------
+// PNG-экспорт: подписи целей заметок и отсутствие якорей/линий/имён
+// ----------------------------------------------------------------------
+
+fn note_export_project(
+    attachment: Option<NoteAttachment>,
+    location_title: &str,
+    anchor_name: &str,
+    path_title: &str,
+    group_title: &str,
+) -> Project {
+    let mut note = make_note("note-1", "Заметка-цель", "Текст заметки", 0.0, 0.0);
+    note.attachment = attachment;
+    let mut loc = make_location(
+        "loc-h",
+        location_title,
+        5000.0,
+        5000.0,
+        200.0,
+        1.0,
+        vec![{
+            let mut value = anchor("pin-h", 0.5, 0.5);
+            value.name = anchor_name.to_owned();
+            value
+        }],
+    );
+    loc.hidden = true;
+    let mut loc2 = make_location(
+        "loc-h2",
+        "Скрытая вторая",
+        5400.0,
+        5000.0,
+        200.0,
+        1.0,
+        vec![anchor("pin-h2", 0.5, 0.5)],
+    );
+    loc2.hidden = true;
+    let mut path = make_path("way-h", path_title, "pin-h", "pin-h2", 2.0);
+    path.duration = "2 часа".to_owned();
+    path.hidden = true;
+    let mut group = make_group("g-h", group_title, GroupColor::Gold, None);
+    group.hidden = true;
+    make_project(
+        "Экспорт подписей",
+        vec![loc, loc2],
+        vec![path],
+        vec![note],
+        vec![group],
+    )
+}
+
+fn hidden_path_note_export_project(offset_x: f32) -> Project {
+    let mut loc1 = make_location(
+        "loc-0",
+        "Скрытая 1",
+        offset_x,
+        5000.0,
+        200.0,
+        1.0,
+        vec![anchor("pin-0", 0.5, 0.5)],
+    );
+    loc1.hidden = true;
+    let mut loc2 = make_location(
+        "loc-1",
+        "Скрытая 2",
+        offset_x + 200.0,
+        5000.0,
+        200.0,
+        1.0,
+        vec![anchor("pin-1", 0.5, 0.5)],
+    );
+    loc2.hidden = true;
+    let mut path = make_path("path-hidden", "Тракт", "pin-0", "pin-1", 2.0);
+    path.duration = "2 часа".to_owned();
+    path.hidden = true;
+    let mut note = make_note("note-1", "К пути", "Текст", 0.0, 0.0);
+    note.attachment = Some(NoteAttachment::Path {
+        path_id: PathId::from("path-hidden"),
+    });
+    make_project(
+        "Экспорт линии",
+        vec![loc1, loc2],
+        vec![path],
+        vec![note],
+        Vec::new(),
+    )
+}
+
+#[test]
+fn export_png_draws_note_target_labels_for_all_attachment_kinds_without_anchors_or_lines() {
+    let opts = ExportOptions {
+        scale: ExportScale::X1,
+    };
+    let assets = AssetStore::default();
+    let base_project = note_export_project(None, "Старая башня", "Маяк", "Тайная тропа", "Гильдия");
+    let baseline =
+        decode_png(&export_png(&base_project, &assets, opts).expect("baseline note export"));
+    let variants: [(&str, NoteAttachment); 4] = [
+        (
+            "location",
+            NoteAttachment::Location {
+                location_id: LocationId::from("loc-h"),
+                u: 0.5,
+                v: 0.5,
+            },
+        ),
+        (
+            "anchor",
+            NoteAttachment::Anchor {
+                anchor_id: AnchorId::from("pin-h"),
+                offset_x: 10.0,
+                offset_y: 10.0,
+            },
+        ),
+        (
+            "path",
+            NoteAttachment::Path {
+                path_id: PathId::from("way-h"),
+            },
+        ),
+        (
+            "group",
+            NoteAttachment::Group {
+                group_id: GroupId::from("g-h"),
+            },
+        ),
+    ];
+    let mut images = Vec::new();
+    for (kind, attachment) in &variants {
+        let project = note_export_project(
+            Some(attachment.clone()),
+            "Старая башня",
+            "Маяк",
+            "Тайная тропа",
+            "Гильдия",
+        );
+        let image = decode_png(&export_png(&project, &assets, opts).expect("note target export"));
+        assert_ne!(
+            image, baseline,
+            "{kind}: подпись цели должна отличаться от заметки без привязки"
+        );
+        images.push(image.clone());
+        // Скрытая цель резолвится по исходному проекту: смена имени меняет подпись.
+        let changed = match *kind {
+            "location" => note_export_project(
+                Some(attachment.clone()),
+                "Другая башня",
+                "Маяк",
+                "Тайная тропа",
+                "Гильдия",
+            ),
+            "anchor" => note_export_project(
+                Some(attachment.clone()),
+                "Старая башня",
+                "Флаг",
+                "Тайная тропа",
+                "Гильдия",
+            ),
+            "path" => note_export_project(
+                Some(attachment.clone()),
+                "Старая башня",
+                "Маяк",
+                "Другая тропа",
+                "Гильдия",
+            ),
+            "group" => note_export_project(
+                Some(attachment.clone()),
+                "Старая башня",
+                "Маяк",
+                "Тайная тропа",
+                "Другой отряд",
+            ),
+            other => panic!("unknown target kind {other}"),
+        };
+        let changed_image =
+            decode_png(&export_png(&changed, &assets, opts).expect("changed target export"));
+        assert_ne!(
+            changed_image, image,
+            "{kind}: скрытая цель должна резолвиться по исходному проекту"
+        );
+    }
+    for i in 0..images.len() {
+        for j in (i + 1)..images.len() {
+            assert_ne!(
+                images[i], images[j],
+                "подписи разных типов целей должны различаться: {} vs {}",
+                variants[i].0, variants[j].0
+            );
+        }
+    }
+
+    // Линия-указатель к скрытой цели и якоря не рисуются: перенос скрытого пути не меняет PNG.
+    let line_a = decode_png(
+        &export_png(&hidden_path_note_export_project(0.0), &assets, opts)
+            .expect("hidden path note export A"),
+    );
+    let line_b = decode_png(
+        &export_png(&hidden_path_note_export_project(5000.0), &assets, opts)
+            .expect("hidden path note export B"),
+    );
+    assert_eq!(
+        line_a, line_b,
+        "линия-указатель к скрытой цели и якоря не рисуются в PNG"
+    );
+
+    // Якоря, их имена и размеры не попадают в PNG.
+    let mut red_assets = AssetStore::default();
+    let asset_id = add_png_asset(&mut red_assets, &solid_png(16, 16, [220, 40, 40, 255]));
+    let mut location = make_location("loc-1", "Форт", 0.0, 0.0, 200.0, 1.0, Vec::new());
+    location.image = asset_id;
+    let plain = make_project(
+        "Экспорт якорей",
+        vec![location.clone()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut with_anchors = plain.clone();
+    with_anchors.locations[0].anchors = vec![
+        {
+            let mut value = anchor("pin-big", 0.25, 0.25);
+            value.name = "Очень длинное имя точки".to_owned();
+            value.size = Some(MAX_ANCHOR_SIZE);
+            value
+        },
+        {
+            let mut value = anchor("pin-small", 0.75, 0.75);
+            value.name = "Точка".to_owned();
+            value.size = Some(MIN_ANCHOR_SIZE);
+            value
+        },
+    ];
+    let plain_image = decode_png(&export_png(&plain, &red_assets, opts).expect("plain export"));
+    let anchors_image =
+        decode_png(&export_png(&with_anchors, &red_assets, opts).expect("anchors export"));
+    assert_eq!(
+        plain_image, anchors_image,
+        "якоря, их имена и размеры не попадают в PNG"
+    );
+}
+
+// ----------------------------------------------------------------------
+// 6. Пустой старт, welcome, «Тест» через GridMapApp и recovery поверх пустого старта
+// ----------------------------------------------------------------------
+
+fn full_app_frame(ctx: &Context, app: &mut GridMapApp) {
+    let raw = RawInput {
+        screen_rect: Some(EguiRect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw, |ui| {
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::ui(app, ui, &mut frame);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn empty_startup_welcome_open_test_and_recovery_over_empty_start() {
+    assert!(
+        GridMapApp::new_headless().tabs.is_empty(),
+        "new_headless стартует без вкладок и без демо"
+    );
+    assert!(
+        GridMapApp::default().tabs.is_empty(),
+        "Default стартует пустым"
+    );
+    let ctx = Context::default();
+    gridmap_helper::theme::apply(&ctx);
+    let mut app = GridMapApp::new_headless();
+    full_app_frame(&ctx, &mut app);
+    full_app_frame(&ctx, &mut app);
+    assert!(
+        app.tabs.is_empty(),
+        "экран приветствия сам не создаёт вкладок"
+    );
+    assert!(
+        app.ui.show_anchor_names,
+        "имена точек включены по умолчанию"
+    );
+    app.apply_chrome_action(&ctx, ChromeAction::ToggleAnchorNames);
+    assert!(!app.ui.show_anchor_names);
+    app.apply_chrome_action(&ctx, ChromeAction::ToggleAnchorNames);
+    assert!(app.ui.show_anchor_names);
+    // «Новый атлас» (NewProject) на пустом старте создаёт пустую вкладку.
+    app.apply_chrome_action(&ctx, ChromeAction::NewProject);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs.active().unwrap().display_title(), "Новый атлас");
+    // «Тест» (OpenTest) через GridMapApp: open_demo_tab открывает демо в новой вкладке.
+    let mut app = GridMapApp::new_headless();
+    let demo_id = app.open_demo_tab();
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs.active_id(), Some(demo_id));
+    {
+        let demo = app.tabs.active().unwrap();
+        assert_eq!(demo.project.locations.len(), 3);
+        assert_eq!(demo.project.notes.len(), 2);
+        assert!(!demo.assets.is_empty());
+        assert!(demo.display_title().contains("Земли Семи Ветров"));
+    }
+    full_app_frame(&ctx, &mut app);
+    assert_eq!(app.tabs.len(), 1);
+    // new_headless_with_demo сохраняет прежний старт с демо-вкладкой.
+    let with_demo = GridMapApp::new_headless_with_demo();
+    assert_eq!(with_demo.tabs.len(), 1);
+    assert_eq!(with_demo.tabs.active().unwrap().project.locations.len(), 3);
+
+    // Recovery поверх пустого старта: приветствие + диалог, затем Restore.
+    let root = tempdir().unwrap();
+    let dir = root.path().join("recovery");
+    let user_file = root.path().join("atlas.gridmap");
+    fs::write(&user_file, b"USER-FILE").unwrap();
+    let mut saved = rich_tab(31, "Восстановленный поверх пустого старта");
+    saved.current_path = Some(user_file.clone());
+    let expected = saved.project.clone();
+    let _entry = write_recovery_snapshot(&dir, TabId(31), &saved).unwrap();
+    let mut app = GridMapApp::new_headless();
+    app.recovery = RecoveryManager::new(&dir);
+    app.recovery_prompt = Some(list_recovery_entries(&dir));
+    full_app_frame(&ctx, &mut app);
+    assert!(
+        app.tabs.is_empty(),
+        "приветственный экран не создаёт вкладку под модалкой recovery"
+    );
+    assert!(
+        app.recovery_prompt.is_some(),
+        "диалог восстановления остаётся открытым"
+    );
+    app.resolve_recovery_choice(&ctx, RecoveryChoice::Restore);
+    assert_eq!(app.tabs.len(), 1);
+    {
+        let restored = app.tabs.active().unwrap();
+        assert!(restored.dirty());
+        assert_eq!(restored.current_path, Some(user_file.clone()));
+        assert_eq!(restored.project, expected);
+    }
+    assert_eq!(fs::read(&user_file).unwrap(), b"USER-FILE");
+    assert!(list_recovery_entries(&dir).is_empty());
+    full_app_frame(&ctx, &mut app);
+
+    // Discard поверх пустого старта оставляет пустой TabSet.
+    let rejected = rich_tab(32, "Отклонённый");
+    write_recovery_snapshot(&dir, TabId(32), &rejected).unwrap();
+    let mut app = GridMapApp::new_headless();
+    app.recovery = RecoveryManager::new(&dir);
+    app.recovery_prompt = Some(app.recovery.list());
+    full_app_frame(&ctx, &mut app);
+    app.resolve_recovery_choice(&ctx, RecoveryChoice::Discard);
+    assert!(app.tabs.is_empty());
+    assert!(list_recovery_entries(&dir).is_empty());
+    assert_eq!(fs::read(&user_file).unwrap(), b"USER-FILE");
 }

@@ -8,6 +8,7 @@ use crate::assets::{DecodeError, decode_data_url, sniff_image_media_type};
 use crate::model::GroupId;
 use crate::model::limits::LOCATION_WIDTH_MIN;
 use crate::model::limits::{LOCATION_ASPECT_MAX, LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX};
+use crate::model::limits::{MAX_ANCHOR_SIZE, MIN_ANCHOR_SIZE};
 use crate::model::limits::{MAX_ANCHORS_PER_LOCATION, MAX_GROUP_NAME_CHARS, MAX_GROUPS};
 use crate::model::limits::{MAX_ATTACH, MAX_ID_CHARS, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS};
 use crate::model::limits::{MAX_NOTE_HEIGHT, MAX_NOTE_WIDTH, MIN_NOTE_HEIGHT, MIN_NOTE_WIDTH};
@@ -109,11 +110,16 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
             check_text_len("anchors.name", &anchor.name, MAX_TITLE_CHARS)?;
             check_range("anchors.u", anchor.u, 0.0, 1.0)?;
             check_range("anchors.v", anchor.v, 0.0, 1.0)?;
+            if let Some(size) = anchor.size {
+                check_range("anchors.size", size, MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE)?;
+            }
         }
     }
 
+    let mut path_ids: HashSet<&str> = HashSet::with_capacity(project.roads.len());
     for road in &project.roads {
         validate_road(road, &mut ids, &anchor_ids)?;
+        path_ids.insert(road.id.as_str());
     }
 
     for note in &project.notes {
@@ -136,16 +142,30 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
                 id: group_id.to_string(),
             });
         }
-        if let Some(location_id) = &note.attached_to
-            && !location_ids.contains(location_id.as_str())
-        {
-            return Err(LoadError::UnknownReference {
-                field: "notes.attachedTo",
-                id: location_id.to_string(),
-            });
+        if let Some(target_id) = note.attached_to.as_deref() {
+            let in_location = location_ids.contains(target_id);
+            let in_anchor = anchor_ids.contains(target_id);
+            let in_path = path_ids.contains(target_id);
+            let in_group = group_ids.contains(target_id);
+            let matches = usize::from(in_location)
+                + usize::from(in_anchor)
+                + usize::from(in_path)
+                + usize::from(in_group);
+            if matches == 0 {
+                return Err(LoadError::UnknownReference {
+                    field: "notes.attachedTo",
+                    id: target_id.to_owned(),
+                });
+            }
+            debug_assert_eq!(
+                matches, 1,
+                "глобальная уникальность ID должна оставлять ровно одну цель"
+            );
         }
         check_range("notes.attachU", note.attach_u, MIN_ATTACH, MAX_ATTACH)?;
         check_range("notes.attachV", note.attach_v, MIN_ATTACH, MAX_ATTACH)?;
+        check_finite("notes.offsetX", note.offset_x)?;
+        check_finite("notes.offsetY", note.offset_y)?;
     }
 
     Ok(())

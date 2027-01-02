@@ -5,13 +5,17 @@ use std::collections::{BinaryHeap, HashSet};
 
 use crate::model::{LocationId, MAX_ROUTE_ALTERNATIVES, PathId};
 
-use super::graph::RouteGraph;
+use super::graph::{RouteGraph, RouteNodeId};
 
-/// Шаг маршрута — одно ребро-путь между локациями.
+/// Шаг маршрута — одно ребро-путь между узлами.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteLeg {
     /// Путь, по которому идёт переход.
     pub path_id: PathId,
+    /// Узел, из которого выходит переход.
+    pub from: RouteNodeId,
+    /// Узел, в который приходит переход.
+    pub to: RouteNodeId,
     /// Локация, из которой выходит переход.
     pub from_location: LocationId,
     /// Локация, в которую приходит переход.
@@ -23,10 +27,10 @@ pub struct RouteLeg {
 /// Маршрут: суммарные часы и последовательность шагов.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
-    /// Локация-источник.
-    pub from: LocationId,
-    /// Локация-назначение.
-    pub to: LocationId,
+    /// Узел-источник.
+    pub from: RouteNodeId,
+    /// Узел-назначение.
+    pub to: RouteNodeId,
     /// Суммарное время в пути, часы (сумма часов шагов).
     pub total_hours: f32,
     /// Шаги маршрута по порядку.
@@ -43,10 +47,10 @@ impl Route {
 /// Ошибка запроса маршрутов.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteError {
-    /// Локация-источник отсутствует в графе.
-    UnknownSource(LocationId),
-    /// Локация-назначение отсутствует в графе.
-    UnknownTarget(LocationId),
+    /// Узел-источник отсутствует в графе.
+    UnknownSource(RouteNodeId),
+    /// Узел-назначение отсутствует в графе.
+    UnknownTarget(RouteNodeId),
     /// Запрошено больше `MAX_ROUTE_ALTERNATIVES` маршрутов.
     TooManyAlternatives {
         /// Запрошенное число маршрутов.
@@ -60,10 +64,10 @@ impl std::fmt::Display for RouteError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RouteError::UnknownSource(id) => {
-                write!(formatter, "Локация-источник «{id}» не найдена")
+                write!(formatter, "Источник маршрута «{id}» не найден")
             }
             RouteError::UnknownTarget(id) => {
-                write!(formatter, "Локация-назначение «{id}» не найдена")
+                write!(formatter, "Назначение маршрута «{id}» не найдено")
             }
             RouteError::TooManyAlternatives { requested, max } => write!(
                 formatter,
@@ -142,7 +146,7 @@ fn dijkstra(
     banned_nodes: &[bool],
     banned_edges: &HashSet<usize>,
 ) -> Option<(f64, Vec<usize>)> {
-    let count = graph.locations.len();
+    let count = graph.nodes.len();
     if source >= count || target >= count {
         return None;
     }
@@ -265,7 +269,7 @@ fn dijkstra(
     Some((total, edges))
 }
 
-fn build_route(graph: &RouteGraph, from: &LocationId, to: &LocationId, edges: &[usize]) -> Route {
+fn build_route(graph: &RouteGraph, from: &RouteNodeId, to: &RouteNodeId, edges: &[usize]) -> Route {
     let mut legs = Vec::with_capacity(edges.len());
     let mut total_hours = 0.0f32;
     for &edge_index in edges {
@@ -275,8 +279,10 @@ fn build_route(graph: &RouteGraph, from: &LocationId, to: &LocationId, edges: &[
         total_hours += edge.hours;
         legs.push(RouteLeg {
             path_id: edge.path_id.clone(),
-            from_location: edge.from.clone(),
-            to_location: edge.to.clone(),
+            from: edge.from.clone(),
+            to: edge.to.clone(),
+            from_location: edge.from_location.clone(),
+            to_location: edge.to_location.clone(),
             hours: edge.hours,
         });
     }
@@ -296,27 +302,27 @@ fn edges_cost(graph: &RouteGraph, edges: &[usize]) -> f64 {
         .sum()
 }
 
-/// Кратчайший маршрут между локациями (Дейкстра).
+/// Кратчайший маршрут между узлами (Дейкстра).
 ///
-/// Возвращает `None`, если локация отсутствует в графе, маршрут недостижим или
+/// Возвращает `None`, если узел отсутствует в графе, маршрут недостижим или
 /// `from == to` (перемещение не требуется; для расчёта списка используйте
 /// [`k_shortest_routes`], которая вернёт пустой список).
-pub fn shortest_route(graph: &RouteGraph, from: &LocationId, to: &LocationId) -> Option<Route> {
-    let source = graph.location_index(from)?;
-    let target = graph.location_index(to)?;
+pub fn shortest_route(graph: &RouteGraph, from: &RouteNodeId, to: &RouteNodeId) -> Option<Route> {
+    let source = graph.node_index(from)?;
+    let target = graph.node_index(to)?;
     if source == target {
         return None;
     }
-    let banned_nodes = vec![false; graph.locations.len()];
+    let banned_nodes = vec![false; graph.nodes.len()];
     let banned_edges = HashSet::new();
     let (_, edges) = dijkstra(graph, source, target, &banned_nodes, &banned_edges)?;
     Some(build_route(graph, from, to, &edges))
 }
 
-/// До `k` кратчайших простых маршрутов от `from` до `to` (Дейкстра + Йен).
+/// До `k` кратчайших простых маршрутов между узлами `from` и `to` (Дейкстра + Йен).
 ///
 /// `k` не может превышать `MAX_ROUTE_ALTERNATIVES = 5` (иначе
-/// [`RouteError::TooManyAlternatives`]). Неизвестные локации дают
+/// [`RouteError::TooManyAlternatives`]). Неизвестные узлы дают
 /// [`RouteError::UnknownSource`]/[`RouteError::UnknownTarget`]. Недостижимость,
 /// `from == to` и `k == 0` дают `Ok(Vec::new())`.
 ///
@@ -325,14 +331,14 @@ pub fn shortest_route(graph: &RouteGraph, from: &LocationId, to: &LocationId) ->
 /// дубликатов последовательностей рёбер в результате нет.
 pub fn k_shortest_routes(
     graph: &RouteGraph,
-    from: &LocationId,
-    to: &LocationId,
+    from: &RouteNodeId,
+    to: &RouteNodeId,
     k: usize,
 ) -> Result<Vec<Route>, RouteError> {
-    let Some(source) = graph.location_index(from) else {
+    let Some(source) = graph.node_index(from) else {
         return Err(RouteError::UnknownSource(from.clone()));
     };
-    let Some(target) = graph.location_index(to) else {
+    let Some(target) = graph.node_index(to) else {
         return Err(RouteError::UnknownTarget(to.clone()));
     };
     if k > MAX_ROUTE_ALTERNATIVES {
@@ -344,7 +350,7 @@ pub fn k_shortest_routes(
     if k == 0 || source == target {
         return Ok(Vec::new());
     }
-    let count = graph.locations.len();
+    let count = graph.nodes.len();
     let no_banned_nodes = vec![false; count];
     let no_banned_edges = HashSet::new();
     let Some((_, first_edges)) =
@@ -431,8 +437,8 @@ pub fn k_shortest_routes(
 /// До `MAX_ROUTE_ALTERNATIVES` (5) кратчайших простых маршрутов от `from` до `to`.
 pub fn alternative_routes(
     graph: &RouteGraph,
-    from: &LocationId,
-    to: &LocationId,
+    from: &RouteNodeId,
+    to: &RouteNodeId,
 ) -> Result<Vec<Route>, RouteError> {
     k_shortest_routes(graph, from, to, MAX_ROUTE_ALTERNATIVES)
 }

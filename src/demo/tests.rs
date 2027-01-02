@@ -234,14 +234,17 @@ fn demo_project_has_expected_composition() {
         .attachment
         .as_ref()
         .expect("заметка note-rumor должна быть прикреплена к локации");
-    assert_eq!(attachment.location_id, pass.id);
-    assert_eq!(attachment.location_id.as_str(), DEMO_PASS_ID);
-    assert!(attachment.u.is_finite() && attachment.v.is_finite());
-    assert!((MIN_ATTACH..=MAX_ATTACH).contains(&attachment.u));
-    assert!((MIN_ATTACH..=MAX_ATTACH).contains(&attachment.v));
+    let NoteAttachment::Location { location_id, u, v } = attachment else {
+        panic!("демо-заметка note-rumor должна иметь Location-привязку, получено {attachment:?}");
+    };
+    assert_eq!(location_id, &pass.id);
+    assert_eq!(location_id.as_str(), DEMO_PASS_ID);
+    assert!(u.is_finite() && v.is_finite());
+    assert!((MIN_ATTACH..=MAX_ATTACH).contains(u));
+    assert!((MIN_ATTACH..=MAX_ATTACH).contains(v));
     let pass_height = pass.width / pass.aspect;
-    assert_close(rumor.x, pass.x + attachment.u * pass.width);
-    assert_close(rumor.y, pass.y + attachment.v * pass_height);
+    assert_close(rumor.x, pass.x + u * pass.width);
+    assert_close(rumor.y, pass.y + v * pass_height);
 
     let secret = &project.notes[1];
     assert_eq!(secret.id.as_str(), DEMO_SECRET_NOTE_ID);
@@ -285,6 +288,13 @@ fn demo_project_has_expected_composition() {
             "демо-локация {} не должна быть заблокирована",
             location.id
         );
+        for anchor in &location.anchors {
+            assert_eq!(
+                anchor.size, None,
+                "демо-якорь {} должен использовать стандартный размер",
+                anchor.id
+            );
+        }
     }
     for path in &project.paths {
         assert!(!path.hidden, "демо-путь {} не должен быть скрыт", path.id);
@@ -538,6 +548,9 @@ fn demo_project_is_a_valid_gridmap_v1_document() {
         assert_eq!(node.src, asset.original_data_url);
         assert_eq!(node.group_id, location.group_id);
         assert_eq!(node.anchors.len(), 2);
+        for anchor in &node.anchors {
+            assert_eq!(anchor.size, None);
+        }
     }
 
     // Новые поля путей и привязка заметок попадают в wire-формат.
@@ -549,11 +562,29 @@ fn demo_project_is_a_valid_gridmap_v1_document() {
     assert_eq!(file.project.roads[2].shape, PathShape::Angular);
     assert_eq!(file.project.roads[2].routing, PathRouting::Around);
     let rumor_note = &file.project.notes[0];
-    let rumor_attached_to = rumor_note.attached_to.as_ref().map(LocationId::as_str);
+    let rumor_attached_to = rumor_note.attached_to.as_deref();
     assert_eq!(rumor_attached_to, Some(DEMO_PASS_ID));
+    let rumor = project
+        .notes
+        .iter()
+        .find(|note| note.id.as_str() == DEMO_RUMOR_NOTE_ID)
+        .expect("демо-заметка note-rumor должна существовать");
+    let NoteAttachment::Location { u, v, .. } = rumor
+        .attachment
+        .as_ref()
+        .expect("демо-заметка должна иметь привязку к локации")
+    else {
+        panic!("демо-заметка должна иметь Location-привязку");
+    };
+    assert_eq!(rumor_note.attach_u, *u);
+    assert_eq!(rumor_note.attach_v, *v);
+    assert_eq!(rumor_note.offset_x, 0.0);
+    assert_eq!(rumor_note.offset_y, 0.0);
     assert_eq!(file.project.notes[1].attached_to, None);
     assert_eq!(file.project.notes[1].attach_u, 0.0);
     assert_eq!(file.project.notes[1].attach_v, 0.0);
+    assert_eq!(file.project.notes[1].offset_x, 0.0);
+    assert_eq!(file.project.notes[1].offset_y, 0.0);
     assert_eq!(file.project.groups[0].id.as_str(), DEMO_GROUP_ID);
     assert_eq!(file.project.groups[0].color, GroupColor::Gold);
     assert_eq!(file.project.groups[0].parent_id, None);
@@ -612,6 +643,15 @@ fn demo_new_fields_are_default_and_omitted_from_wire_json() {
         assert!(!group.locked, "{}", group.id);
         assert_eq!(group.parent_id, None, "{}", group.id);
     }
+    for location in &project.locations {
+        for anchor in &location.anchors {
+            assert_eq!(
+                anchor.size, None,
+                "демо-якорь {} должен быть стандартного размера",
+                anchor.id
+            );
+        }
+    }
 
     let file = ProjectFile::from_domain(&project, &demo_assets(), Some(demo_viewport()))
         .expect("демо-проект должен преобразовываться в DTO");
@@ -636,6 +676,50 @@ fn demo_new_fields_are_default_and_omitted_from_wire_json() {
             );
         }
     }
+    for node in value["project"]["nodes"]
+        .as_array()
+        .expect("демо-узлы должны быть массивом")
+    {
+        for anchor in node["anchors"]
+            .as_array()
+            .expect("демо-якоря должны быть массивом")
+        {
+            assert!(
+                anchor.get("size").is_none(),
+                "size=null не должен писаться в JSON якоря демо: {anchor}"
+            );
+        }
+    }
+    let notes = value["project"]["notes"]
+        .as_array()
+        .expect("демо-заметки должны быть массивом");
+    let rumor_json = notes
+        .iter()
+        .find(|note| note["id"] == serde_json::json!(DEMO_RUMOR_NOTE_ID))
+        .expect("note-rumor должен быть в JSON");
+    assert_eq!(rumor_json["attachedTo"], serde_json::json!(DEMO_PASS_ID));
+    let NoteAttachment::Location { u, v, .. } = project.notes[0]
+        .attachment
+        .as_ref()
+        .expect("note-rumor должна иметь Location-привязку")
+    else {
+        panic!("note-rumor должна иметь Location-привязку");
+    };
+    assert_eq!(rumor_json["attachU"], serde_json::json!(u.to_owned()));
+    assert_eq!(rumor_json["attachV"], serde_json::json!(v.to_owned()));
+    assert!(rumor_json.get("offsetX").is_none());
+    assert!(rumor_json.get("offsetY").is_none());
+    let secret_json = notes
+        .iter()
+        .find(|note| note["id"] == serde_json::json!(DEMO_SECRET_NOTE_ID))
+        .expect("note-secret должен быть в JSON");
+    assert_eq!(secret_json["attachedTo"], serde_json::Value::Null);
+    for key in ["attachU", "attachV", "offsetX", "offsetY"] {
+        assert!(
+            secret_json.get(key).is_none(),
+            "свободная заметка демо не должна писать {key}: {secret_json}"
+        );
+    }
 
     let parsed: ProjectFile =
         serde_json::from_value(value).expect("JSON демо-проекта должен разбираться обратно");
@@ -651,6 +735,11 @@ fn demo_new_fields_are_default_and_omitted_from_wire_json() {
     }
     for note in &loaded.project.notes {
         assert!(!note.hidden && !note.locked);
+    }
+    for location in &loaded.project.locations {
+        for anchor in &location.anchors {
+            assert_eq!(anchor.size, None);
+        }
     }
     for group in &loaded.project.groups {
         assert!(!group.hidden && !group.locked);

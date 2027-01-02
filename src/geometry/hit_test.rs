@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use crate::model::{
-    AnchorId, LayerKind, Location, LocationId, Note, NoteId, Path, PathId, PathRouting, PathShape,
-    Project, effective_location_hidden, effective_note_hidden, effective_path_hidden,
+    Anchor, AnchorId, LayerKind, Location, LocationId, Note, NoteId, Path, PathId, PathRouting,
+    PathShape, Project, effective_location_hidden, effective_note_hidden, effective_path_hidden,
     layer_sort_key,
 };
 
@@ -96,10 +96,19 @@ pub fn hit_test_anchor(project: &Project, point: [f32; 2]) -> Option<(AnchorId, 
     hit_test_anchor_with_hidden(project, point, false)
 }
 
+/// Радиус попадания в маркер якоря с учётом `Anchor.size`:
+/// `ANCHOR_HIT_RADIUS.max(size + 4.0)` при `Some(size)`, иначе `ANCHOR_HIT_RADIUS`.
+pub fn anchor_hit_radius(anchor: &Anchor) -> f32 {
+    anchor
+        .size
+        .map_or(ANCHOR_HIT_RADIUS, |size| ANCHOR_HIT_RADIUS.max(size + 4.0))
+}
+
 /// Попадание в якорь с выбором, учитывать ли эффективно скрытые локации.
 ///
 /// `include_hidden = false` пропускает якоря эффективно скрытых локаций
-/// (для ghost-режима передайте `true`).
+/// (для ghost-режима передайте `true`). Радиус попадания учитывает
+/// индивидуальный `Anchor.size` (см. [`anchor_hit_radius`]).
 pub fn hit_test_anchor_with_hidden(
     project: &Project,
     point: [f32; 2],
@@ -111,7 +120,7 @@ pub fn hit_test_anchor_with_hidden(
             continue;
         }
         for anchor in location.anchors.iter().rev() {
-            if distance(point, anchor_world_pos(location, anchor)) <= ANCHOR_HIT_RADIUS {
+            if distance(point, anchor_world_pos(location, anchor)) <= anchor_hit_radius(anchor) {
                 return Some((anchor.id.clone(), location.id.clone()));
             }
         }

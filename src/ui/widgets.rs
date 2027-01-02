@@ -6,6 +6,7 @@ use egui::{
     Shape, Stroke, StrokeKind, TextStyle, Ui, vec2,
 };
 
+use crate::model::{Anchor, Location};
 use crate::theme::{BODY_SIZE_MIN, CONTROL_RADIUS, FontRole, palette};
 
 /// Заголовок сущности для отображения: пустая строка превращается в «Без названия».
@@ -16,6 +17,34 @@ pub(crate) fn display_title(title: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// Название локации для подписи узла/цели: пустое → «Без названия».
+pub(crate) fn location_display_name(location: &Location) -> String {
+    display_title(&location.title)
+}
+
+/// Название точки: пустое имя → «Точка N» (N — позиция в списке якорей локации, с 1).
+pub(crate) fn anchor_display_name(anchor: &Anchor, index: usize) -> String {
+    let trimmed = anchor.name.trim();
+    if trimmed.is_empty() {
+        format!("Точка {}", index + 1)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Полная подпись точки для выбора, матрицы и шагов маршрута: «Локация · Точка».
+pub(crate) fn anchor_full_label(
+    location: &Location,
+    anchor_index: usize,
+    anchor: &Anchor,
+) -> String {
+    format!(
+        "{} · {}",
+        location_display_name(location),
+        anchor_display_name(anchor, anchor_index)
+    )
 }
 
 /// Подпись поля ввода инспектора/калькулятора.

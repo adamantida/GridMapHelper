@@ -18,13 +18,51 @@ pub fn assert_close(actual: f32, expected: f32, eps: f32, context: &str) {
     );
 }
 
-/// Точка привязки с заданными нормализованными координатами.
+/// Точка привязки стандартного размера (`size: None`) с заданными координатами.
 pub fn anchor(id: &str, u: f32, v: f32) -> Anchor {
+    anchor_with_size(id, u, v, None)
+}
+
+/// Точка привязки с индивидуальным радиусом маркера (`size` в мировых px).
+pub fn anchor_with_size(id: &str, u: f32, v: f32, size: Option<f32>) -> Anchor {
     Anchor {
         id: AnchorId::from(id),
         name: id.to_owned(),
         u,
         v,
+        size,
+    }
+}
+
+/// Привязка заметки к локации (нормализованные координаты `u`, `v`).
+pub fn attachment_location(location_id: &str, u: f32, v: f32) -> NoteAttachment {
+    NoteAttachment::Location {
+        location_id: LocationId::from(location_id),
+        u,
+        v,
+    }
+}
+
+/// Привязка заметки к точке (мировой offset от якоря).
+pub fn attachment_anchor(anchor_id: &str, offset_x: f32, offset_y: f32) -> NoteAttachment {
+    NoteAttachment::Anchor {
+        anchor_id: AnchorId::from(anchor_id),
+        offset_x,
+        offset_y,
+    }
+}
+
+/// Привязка-ссылка заметки к пути.
+pub fn attachment_path(path_id: &str) -> NoteAttachment {
+    NoteAttachment::Path {
+        path_id: PathId::from(path_id),
+    }
+}
+
+/// Привязка-ссылка заметки к группе.
+pub fn attachment_group(group_id: &str) -> NoteAttachment {
+    NoteAttachment::Group {
+        group_id: GroupId::from(group_id),
     }
 }
 

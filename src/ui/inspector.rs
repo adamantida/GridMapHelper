@@ -26,13 +26,14 @@ use egui::{
 };
 
 use crate::app::{
-    AtlasTab, BlockRef, LayerRef, SelectModifiers, Selection, TabId, Tool, ZOrderCommand,
-    add_waypoint, apply_z_order, attach_note, detach_note, group_blocks, layer_order,
-    remove_from_group, remove_last_waypoint, rename_group, reset_waypoints, resize_location,
-    set_anchor_name, set_group_color, set_location_description, set_location_position,
-    set_location_title, set_note_text, set_note_title, set_note_tone, set_path_bend,
-    set_path_bidirectional, set_path_description, set_path_kind, set_path_name, set_path_routing,
-    set_path_shape, set_path_time, swap_path_direction, ungroup,
+    AtlasTab, BlockRef, LayerRef, NoteTarget, SelectModifiers, Selection, TabId, Tool,
+    ZOrderCommand, add_waypoint, anchor_has_locked_attached_note, apply_z_order, attach_note_to,
+    detach_note, group_blocks, layer_order, remove_from_group, remove_last_waypoint, rename_group,
+    reset_waypoints, resize_location, set_anchor_name, set_anchor_size, set_group_color,
+    set_location_description, set_location_position, set_location_title, set_note_text,
+    set_note_title, set_note_tone, set_path_bend, set_path_bidirectional, set_path_description,
+    set_path_kind, set_path_name, set_path_routing, set_path_shape, set_path_time,
+    swap_path_direction, ungroup,
 };
 use crate::app::{
     path_hidden_endpoint, set_group_hidden_effective, set_group_locked_effective, set_group_parent,
@@ -42,21 +43,24 @@ use crate::app::{
 use crate::assets::DecodedImage;
 use crate::geometry::{MAX_BEND, MIN_BEND, anchor_world_pos_by_id};
 use crate::model::{
-    Anchor, AnchorId, AssetId, GroupColor, GroupId, Location, LocationId, MAX_GROUP_NAME_CHARS,
-    MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS, NoteId, NoteTone, Path, PathId, PathKind,
-    PathRouting, PathShape, Project, TimeUnit, effective_group_hidden, effective_group_locked,
-    effective_location_hidden, effective_location_locked, effective_note_hidden,
-    effective_note_locked, effective_path_hidden, effective_path_locked, group_ancestor_ids,
-    group_descendant_ids, parse_duration_to_unit,
+    Anchor, AnchorId, AssetId, GroupColor, GroupId, Location, LocationId, MAX_ANCHOR_SIZE,
+    MAX_GROUP_NAME_CHARS, MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS, MIN_ANCHOR_SIZE, Note,
+    NoteAttachment, NoteId, NoteTone, Path, PathId, PathKind, PathRouting, PathShape, Project,
+    TimeUnit, effective_group_hidden, effective_group_locked, effective_location_hidden,
+    effective_location_locked, effective_note_hidden, effective_note_locked, effective_path_hidden,
+    effective_path_locked, group_ancestor_ids, group_descendant_ids, note_attachment_label,
+    parse_duration_to_unit,
 };
 use crate::theme::{
-    BODY_SIZE_MAX, BODY_SIZE_MIN, BUTTON_HEIGHT, CONTROL_RADIUS, DENSE_ROW_HEIGHT, FIELD_HEIGHT,
-    FontRole, GROUP_COLORS, InspectorDensity, LEDGER_HEIGHT, PANEL_RADIUS, group_base,
-    group_bright, note_colors, note_meta, palette, path_colors,
+    ANCHOR_RADIUS, BODY_SIZE_MAX, BODY_SIZE_MIN, BUTTON_HEIGHT, CONTROL_RADIUS, DENSE_ROW_HEIGHT,
+    FIELD_HEIGHT, FontRole, GROUP_COLORS, InspectorDensity, LEDGER_HEIGHT, PANEL_RADIUS,
+    group_base, group_bright, note_colors, note_meta, palette, path_colors,
 };
 
 use super::plural_ru;
-use super::widgets::{display_title, field_label, flat_combo_scope, truncate_text};
+use super::widgets::{
+    anchor_full_label, display_title, field_label, flat_combo_scope, truncate_text,
+};
 
 /// Высота собственной шапки правой панели инспектора (px).
 const INSPECTOR_HEADER_HEIGHT: f32 = 40.0;
@@ -132,6 +136,7 @@ impl InspectorState {
             return false;
         };
         state.bend_draft = None;
+        state.anchor_size_draft = None;
         state.commit_requested = false;
         commit_draft(tab, state)
     }
@@ -143,6 +148,8 @@ impl InspectorState {
             state.error = None;
             state.bend_draft = None;
             state.time_unit = None;
+            state.note_target_kind = None;
+            state.anchor_size_draft = None;
             state.commit_requested = false;
         }
     }
@@ -164,6 +171,8 @@ struct TabUiState {
     error: Option<(FieldKey, &'static str)>,
     bend_draft: Option<(PathId, f32)>,
     time_unit: Option<(PathId, TimeUnit)>,
+    note_target_kind: Option<(NoteId, NoteTargetKind)>,
+    anchor_size_draft: Option<(AnchorId, f32)>,
     action_error: Option<&'static str>,
     last_selection: Option<Selection>,
     thumbnails: HashMap<AssetId, egui::TextureHandle>,
@@ -179,6 +188,8 @@ impl std::fmt::Debug for TabUiState {
             .field("error", &self.error)
             .field("bend_draft", &self.bend_draft)
             .field("time_unit", &self.time_unit)
+            .field("note_target_kind", &self.note_target_kind)
+            .field("anchor_size_draft", &self.anchor_size_draft)
             .field("action_error", &self.action_error)
             .field("last_selection", &self.last_selection)
             .field("thumbnails", &self.thumbnails.len())
@@ -216,6 +227,46 @@ enum FieldKind {
     Multiline { hint: &'static str, rows: usize },
 }
 
+/// Тип цели заметки в инспекторе (локация, точка, путь или группа).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteTargetKind {
+    Location,
+    Anchor,
+    Path,
+    Group,
+}
+
+impl NoteTargetKind {
+    const ALL: [Self; 4] = [Self::Location, Self::Anchor, Self::Path, Self::Group];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Location => "Локация",
+            Self::Anchor => "Точка",
+            Self::Path => "Путь",
+            Self::Group => "Группа",
+        }
+    }
+
+    const fn selection_hint(self) -> &'static str {
+        match self {
+            Self::Location => "Выберите локацию",
+            Self::Anchor => "Выберите точку",
+            Self::Path => "Выберите путь",
+            Self::Group => "Выберите группу",
+        }
+    }
+
+    fn from_attachment(attachment: &NoteAttachment) -> Self {
+        match attachment {
+            NoteAttachment::Location { .. } => Self::Location,
+            NoteAttachment::Anchor { .. } => Self::Anchor,
+            NoteAttachment::Path { .. } => Self::Path,
+            NoteAttachment::Group { .. } => Self::Group,
+        }
+    }
+}
+
 /// Рисует содержимое инспектора в текущем `Ui` (обычно внутри `Panel::right`).
 ///
 /// Возвращает [`InspectorResponse`] с запросом удаления, если пользователь нажал
@@ -234,6 +285,8 @@ pub fn show_inspector(
             previous_state.error = None;
             previous_state.bend_draft = None;
             previous_state.time_unit = None;
+            previous_state.note_target_kind = None;
+            previous_state.anchor_size_draft = None;
         }
         state.active_tab = Some(tab.tab_id);
     }
@@ -391,6 +444,8 @@ fn sync_selection(tab: &mut AtlasTab, state: &mut TabUiState) {
     state.action_error = None;
     state.bend_draft = None;
     state.time_unit = None;
+    state.note_target_kind = None;
+    state.anchor_size_draft = None;
     state.error = None;
     state.commit_requested = false;
     let _ = commit_draft(tab, state);
@@ -1131,6 +1186,86 @@ fn render_anchor(
         });
     }
 
+    if section_header(ui, state, density, "anchor.size", "Размер точки", None) {
+        ui.push_id("anchor.size", |ui| {
+            let locked_attached_note = anchor_has_locked_attached_note(&tab.project, id);
+            let enabled = !(locked || hidden || locked_attached_note);
+            let current_size = anchor.size.unwrap_or(ANCHOR_RADIUS);
+            field_label(ui, "Радиус маркера");
+            ui.add_space(4.0);
+            if enabled {
+                let value = state
+                    .anchor_size_draft
+                    .as_ref()
+                    .filter(|(anchor_id, _)| anchor_id == id)
+                    .map(|(_, value)| *value)
+                    .unwrap_or(current_size);
+                let (new_value, released, changed) = anchor_size_slider(ui, value);
+                if changed {
+                    state.anchor_size_draft = Some((id.clone(), new_value));
+                }
+                if released {
+                    let committed = state
+                        .anchor_size_draft
+                        .take()
+                        .map_or(new_value, |(_, value)| value);
+                    let _ = set_anchor_size(tab, id, Some(committed));
+                }
+            } else {
+                state.anchor_size_draft = None;
+                readonly_value(ui, &format!("{} px", format_number(current_size)));
+            }
+            ui.add_space(6.0);
+            let size_text = match anchor.size {
+                Some(size) => format!(
+                    "Текущий размер: {} px",
+                    format_number(size)
+                ),
+                None => format!(
+                    "Текущий размер: стандартный ({} px)",
+                    format_number(ANCHOR_RADIUS)
+                ),
+            };
+            ui.add(
+                Label::new(
+                    RichText::new(size_text)
+                        .font(FontId::new(10.5, FontRole::Mono.family()))
+                        .color(palette().muted),
+                )
+                .wrap(),
+            );
+            if !enabled {
+                ui.add_space(6.0);
+                field_note(
+                    ui,
+                    if locked {
+                        "Точка заблокирована — размер нельзя менять до снятия замка."
+                    } else if hidden {
+                        "Точка скрыта — размер нельзя менять, пока она скрыта."
+                    } else {
+                        "К точке привязана заблокированная заметка — разблокируйте её в заметке."
+                    },
+                );
+            }
+            ui.add_space(8.0);
+            let can_reset = enabled && anchor.size.is_some();
+            if full_button(ui, density, "Сбросить", InspButton::Secondary, can_reset).clicked() {
+                state.anchor_size_draft = None;
+                let _ = set_anchor_size(tab, id, None);
+            }
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                &format!(
+                    "Радиус маркера в мировых пикселях: от {} до {} px. Стандартный размер — {} px; «Сбросить» возвращает его.",
+                    format_number(MIN_ANCHOR_SIZE),
+                    format_number(MAX_ANCHOR_SIZE),
+                    format_number(ANCHOR_RADIUS)
+                ),
+            );
+        });
+    }
+
     if section_header(
         ui,
         state,
@@ -1813,103 +1948,9 @@ fn render_note(
         });
     }
 
-    if section_header(ui, state, density, "note.attachment", "Привязка", None) {
+    if section_header(ui, state, density, "note.attachment", "Цель заметки", None) {
         ui.push_id("note.attachment", |ui| {
-            let locations: Vec<(LocationId, String)> = tab
-                .project
-                .locations
-                .iter()
-                .map(|location| (location.id.clone(), display_title(&location.title)))
-                .collect();
-            let current_location = note
-                .attachment
-                .as_ref()
-                .map(|attachment| attachment.location_id.clone());
-            let selected_text = current_location
-                .as_ref()
-                .and_then(|location_id| {
-                    locations
-                        .iter()
-                        .find(|(candidate, _)| candidate == location_id)
-                        .map(|(_, title)| title.clone())
-                })
-                .unwrap_or_else(|| "Свободная".to_owned());
-            field_label(ui, "Привязка заметки");
-            ui.add_space(4.0);
-            let width = ui.available_width();
-            let mut choice: Option<Option<LocationId>> = None;
-            if locked {
-                readonly_value(ui, &selected_text);
-            } else {
-                flat_combo_scope(ui, FIELD_HEIGHT, |ui| {
-                    egui::ComboBox::from_id_salt("gridmap_inspector_note_attachment")
-                        .selected_text(selected_text)
-                        .width(width)
-                        .show_ui(ui, |ui| {
-                            let free_selected = current_location.is_none();
-                            if ui
-                                .selectable_label(free_selected, "Свободная")
-                                .clicked()
-                                && !free_selected
-                            {
-                                choice = Some(None);
-                            }
-                            for (location_id, title) in &locations {
-                                let is_current =
-                                    current_location.as_ref() == Some(location_id);
-                                if ui.selectable_label(is_current, title).clicked() && !is_current {
-                                    choice = Some(Some(location_id.clone()));
-                                }
-                            }
-                        });
-                });
-                match choice {
-                    Some(None) => {
-                        detach_note(tab, id);
-                    }
-                    Some(Some(location_id)) => {
-                        attach_note(tab, id, &location_id);
-                    }
-                    None => {}
-                }
-            }
-            ui.add_space(8.0);
-            if let Some(attachment) = &note.attachment {
-                ui.add(
-                    Label::new(
-                        RichText::new(format!(
-                            "Локальные координаты: {}% по X · {}% по Y",
-                            (attachment.u * 100.0).round() as i32,
-                            (attachment.v * 100.0).round() as i32
-                        ))
-                        .font(FontId::new(10.5, FontRole::Mono.family()))
-                        .color(palette().muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(8.0);
-                if full_button(
-                    ui,
-                    density,
-                    "Открепить",
-                    InspButton::Secondary,
-                    !locked,
-                )
-                .clicked()
-                {
-                    detach_note(tab, id);
-                }
-                ui.add_space(6.0);
-                field_note(
-                    ui,
-                    "Заметка следует за локацией при перемещении и ресайзе. «Открепить» сохранит её текущую позицию на полотне.",
-                );
-            } else {
-                field_note(
-                    ui,
-                    "Свободная заметка. Выберите локацию, чтобы прикрепить её к картинке: заметка будет двигаться вместе с ней.",
-                );
-            }
+            note_attachment_section(ui, tab, state, density, id, &note, locked);
         });
     }
 
@@ -1925,6 +1966,243 @@ fn render_note(
     if full_button(ui, density, "Удалить заметку", InspButton::Danger, !locked).clicked()
     {
         response.delete_request = Some(InspectorDeleteRequest::Note(id.clone()));
+    }
+}
+
+fn attachment_target(attachment: &NoteAttachment) -> NoteTarget {
+    match attachment {
+        NoteAttachment::Location { location_id, .. } => NoteTarget::Location(location_id.clone()),
+        NoteAttachment::Anchor { anchor_id, .. } => NoteTarget::Anchor(anchor_id.clone()),
+        NoteAttachment::Path { path_id } => NoteTarget::Path(path_id.clone()),
+        NoteAttachment::Group { group_id } => NoteTarget::Group(group_id.clone()),
+    }
+}
+
+fn target_kind(target: &NoteTarget) -> NoteTargetKind {
+    match target {
+        NoteTarget::Location(_) => NoteTargetKind::Location,
+        NoteTarget::Anchor(_) => NoteTargetKind::Anchor,
+        NoteTarget::Path(_) => NoteTargetKind::Path,
+        NoteTarget::Group(_) => NoteTargetKind::Group,
+    }
+}
+
+fn note_target_choices(project: &Project, kind: NoteTargetKind) -> Vec<(NoteTarget, String)> {
+    let mut choices = Vec::new();
+    match kind {
+        NoteTargetKind::Location => {
+            for location in &project.locations {
+                choices.push((
+                    NoteTarget::Location(location.id.clone()),
+                    display_title(&location.title),
+                ));
+            }
+        }
+        NoteTargetKind::Anchor => {
+            for location in &project.locations {
+                for (index, anchor) in location.anchors.iter().enumerate() {
+                    choices.push((
+                        NoteTarget::Anchor(anchor.id.clone()),
+                        anchor_full_label(location, index, anchor),
+                    ));
+                }
+            }
+        }
+        NoteTargetKind::Path => {
+            for path in &project.paths {
+                choices.push((
+                    NoteTarget::Path(path.id.clone()),
+                    format!("Путь · {}", display_title(&path.name)),
+                ));
+            }
+        }
+        NoteTargetKind::Group => {
+            for group in &project.groups {
+                choices.push((
+                    NoteTarget::Group(group.id.clone()),
+                    format!("Группа · {}", display_title(&group.name)),
+                ));
+            }
+        }
+    }
+    choices
+}
+
+fn note_attachment_section(
+    ui: &mut Ui,
+    tab: &mut AtlasTab,
+    state: &mut TabUiState,
+    density: InspectorDensity,
+    id: &NoteId,
+    note: &Note,
+    locked: bool,
+) {
+    let p = palette();
+    let attachment = note.attachment.as_ref();
+    let current_target = attachment.map(attachment_target);
+    let attachment_kind = attachment.map(NoteTargetKind::from_attachment);
+    let stored_kind = state
+        .note_target_kind
+        .as_ref()
+        .filter(|(note_id, _)| note_id == id)
+        .map(|(_, kind)| *kind);
+    if locked {
+        state.note_target_kind = None;
+    }
+    let mut kind = if locked {
+        attachment_kind.unwrap_or(NoteTargetKind::Location)
+    } else {
+        match (stored_kind, attachment_kind) {
+            (Some(stored), _) => stored,
+            (None, Some(attached)) => attached,
+            (None, None) => NoteTargetKind::Location,
+        }
+    };
+
+    field_label(ui, "Тип цели");
+    ui.add_space(4.0);
+    if locked {
+        readonly_value(ui, kind.label());
+    } else {
+        let items: Vec<SegItem<'_>> = NoteTargetKind::ALL
+            .iter()
+            .map(|candidate| SegItem {
+                label: candidate.label(),
+                color: None,
+                diamond: false,
+            })
+            .collect();
+        let selected = NoteTargetKind::ALL
+            .iter()
+            .position(|candidate| *candidate == kind)
+            .unwrap_or(0);
+        if let Some(index) = segmented(ui, &items, selected, true) {
+            let next_kind = NoteTargetKind::ALL[index];
+            if next_kind != kind {
+                kind = next_kind;
+                state.note_target_kind = Some((id.clone(), kind));
+            }
+        }
+    }
+    ui.add_space(8.0);
+    let choices = note_target_choices(&tab.project, kind);
+    let current_for_kind = current_target
+        .as_ref()
+        .filter(|target| target_kind(target) == kind);
+    let selected_text = current_for_kind
+        .and_then(|target| {
+            choices
+                .iter()
+                .find(|(candidate, _)| candidate == target)
+                .map(|(_, label)| label.clone())
+        })
+        .unwrap_or_else(|| {
+            if locked {
+                "Не привязана".to_owned()
+            } else {
+                kind.selection_hint().to_owned()
+            }
+        });
+    field_label(ui, "Объект");
+    ui.add_space(4.0);
+    let width = ui.available_width();
+    if locked {
+        readonly_value(ui, &selected_text);
+    } else if choices.is_empty() {
+        readonly_value(ui, "Нет объектов этого типа");
+    } else {
+        let mut chosen: Option<NoteTarget> = None;
+        flat_combo_scope(ui, FIELD_HEIGHT, |ui| {
+            egui::ComboBox::from_id_salt("gridmap_inspector_note_target")
+                .selected_text(selected_text)
+                .width(width)
+                .show_ui(ui, |ui| {
+                    for (target, label) in &choices {
+                        let is_current = current_for_kind == Some(target);
+                        if ui.selectable_label(is_current, label).clicked() && !is_current {
+                            chosen = Some(target.clone());
+                        }
+                    }
+                });
+        });
+        if let Some(target) = chosen {
+            let _ = attach_note_to(tab, id, &target);
+            state.note_target_kind = Some((id.clone(), kind));
+        }
+    }
+    ui.add_space(8.0);
+    if let Some(attachment) = attachment {
+        ui.add(
+            Label::new(
+                RichText::new(format!(
+                    "Текущая цель: {}",
+                    note_attachment_label(&tab.project, attachment)
+                ))
+                .font(FontId::new(10.5, FontRole::MonoBold.family()))
+                .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(4.0);
+        let detail = match attachment {
+            NoteAttachment::Location { u, v, .. } => format!(
+                "Локальные координаты: {}% по X · {}% по Y",
+                (*u * 100.0).round() as i32,
+                (*v * 100.0).round() as i32
+            ),
+            NoteAttachment::Anchor {
+                offset_x, offset_y, ..
+            } => format!(
+                "Смещение от точки: X {} · Y {} px",
+                format_number(*offset_x),
+                format_number(*offset_y)
+            ),
+            NoteAttachment::Path { .. } | NoteAttachment::Group { .. } => {
+                "Заметка остаётся на месте; связь показана указателем на полотне.".to_owned()
+            }
+        };
+        ui.add(
+            Label::new(
+                RichText::new(detail)
+                    .font(FontId::new(10.5, FontRole::Mono.family()))
+                    .color(p.muted),
+            )
+            .wrap(),
+        );
+        ui.add_space(8.0);
+        if full_button(ui, density, "Отвязать", InspButton::Secondary, !locked).clicked() {
+            detach_note(tab, id);
+        }
+        ui.add_space(6.0);
+        let hint = match attachment {
+            NoteAttachment::Location { .. } => {
+                "Заметка следует за локацией при перемещении и ресайзе. «Отвязать» сохранит её текущую позицию на полотне."
+            }
+            NoteAttachment::Anchor { .. } => {
+                "Заметка следует за точкой при её перемещении и движении локации. «Отвязать» сохранит её текущую позицию на полотне."
+            }
+            NoteAttachment::Path { .. } | NoteAttachment::Group { .. } => {
+                "Заметка не перемещается вместе с целью; ссылка показана указателем на полотне. «Отвязать» уберёт связь."
+            }
+        };
+        field_note(ui, hint);
+        if locked {
+            ui.add_space(6.0);
+            field_note(
+                ui,
+                "Заметка заблокирована — цель нельзя изменить до снятия замка.",
+            );
+        }
+    } else if locked {
+        field_note(
+            ui,
+            "Свободная заметка. Заметка заблокирована — привязка недоступна до снятия замка.",
+        );
+    } else {
+        field_note(
+            ui,
+            "Свободная заметка. Выберите тип и объект, чтобы привязать её к локации, точке, пути или группе.",
+        );
     }
 }
 
@@ -3575,6 +3853,8 @@ fn flags_section(
         commit_draft(tab, state);
         state.bend_draft = None;
         state.time_unit = None;
+        state.note_target_kind = None;
+        state.anchor_size_draft = None;
         state.error = None;
         target.set_hidden_effective(tab, !info.effective_hidden);
     }
@@ -3582,6 +3862,8 @@ fn flags_section(
         commit_draft(tab, state);
         state.bend_draft = None;
         state.time_unit = None;
+        state.note_target_kind = None;
+        state.anchor_size_draft = None;
         let next_locked = !info.effective_locked;
         target.set_locked_effective(tab, next_locked);
         if next_locked {
@@ -4211,6 +4493,83 @@ fn color_swatches(ui: &mut Ui, current: GroupColor, enabled: bool) -> Option<Gro
         }
     });
     clicked
+}
+
+fn anchor_size_slider(ui: &mut Ui, value: f32) -> (f32, bool, bool) {
+    let p = palette();
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
+    let response = response.on_hover_text("Размер точки: радиус маркера в мировых px (4–32)");
+    let value_width = 54.0;
+    let track_left = rect.left() + 4.0;
+    let track_right = (rect.right() - value_width - 10.0).max(track_left + 40.0);
+    let center_y = rect.center().y;
+    let range = MAX_ANCHOR_SIZE - MIN_ANCHOR_SIZE;
+    let mut new_value = value.clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE);
+    let mut changed = false;
+    let mut key_changed = false;
+    if response.clicked() {
+        response.request_focus();
+    }
+    if (response.dragged() || response.clicked())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = ((pos.x - track_left) / (track_right - track_left).max(1.0)).clamp(0.0, 1.0);
+        let raw = MIN_ANCHOR_SIZE + t * range;
+        let snapped = ((raw * 2.0).round() / 2.0).clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE);
+        if (snapped - new_value).abs() > f32::EPSILON {
+            changed = true;
+        }
+        new_value = snapped;
+    }
+    if response.has_focus() {
+        let (left, right) = ui.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if left || right {
+            let step = if right { 0.5 } else { -0.5 };
+            let raw = (new_value + step).clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE);
+            let snapped = ((raw * 2.0).round() / 2.0).clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE);
+            if (snapped - new_value).abs() > f32::EPSILON {
+                changed = true;
+                key_changed = true;
+            }
+            new_value = snapped;
+        }
+    }
+    let released = response.drag_stopped() || response.clicked() || key_changed;
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    painter.line_segment(
+        [pos2(track_left, center_y), pos2(track_right, center_y)],
+        Stroke::new(4.0, p.line_strong),
+    );
+    let t = ((new_value - MIN_ANCHOR_SIZE) / range).clamp(0.0, 1.0);
+    let thumb_x = track_left + (track_right - track_left) * t;
+    painter.line_segment(
+        [pos2(track_left, center_y), pos2(thumb_x, center_y)],
+        Stroke::new(4.0, p.accent),
+    );
+    painter.circle_filled(pos2(thumb_x, center_y), 6.0, p.accent);
+    painter.circle_stroke(pos2(thumb_x, center_y), 6.0, Stroke::new(1.5, p.bg));
+    let text = format!("{} px", format_number(new_value));
+    let font = FontId::new(10.5, FontRole::MonoBold.family());
+    let galley = painter.layout_no_wrap(text, font, p.text_2);
+    painter.galley(
+        pos2(
+            rect.right() - galley.size().x,
+            center_y - galley.size().y * 0.5,
+        ),
+        galley,
+        p.text_2,
+    );
+    if response.has_focus() {
+        painter.circle_stroke(pos2(thumb_x, center_y), 9.0, Stroke::new(2.0, p.focus_ring));
+    }
+    response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(new_value), "Размер точки"));
+    (new_value, released, changed)
 }
 
 fn bend_slider(ui: &mut Ui, value: f32, enabled: bool) -> (f32, bool, bool) {

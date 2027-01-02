@@ -38,6 +38,9 @@ pub struct Anchor {
     pub name: String,
     pub u: f32,
     pub v: f32,
+    /// Индивидуальный радиус маркера в мировых px; `None` — стандартный радиус темы.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
 }
 
 fn default_block_z() -> i32 {

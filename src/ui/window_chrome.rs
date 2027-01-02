@@ -86,6 +86,8 @@ pub enum ChromeAction {
     OpenSettings,
     /// «Вид → Показать скрытые»: показать скрытые объекты полупрозрачно и разрешить их выбор.
     ToggleShowHidden,
+    /// «Вид → Имена точек»: показывать подписи имён рядом с маркерами точек.
+    ToggleAnchorNames,
 }
 
 impl ChromeAction {
@@ -355,6 +357,13 @@ pub fn window_chrome(ui: &mut Ui, tabs: &TabSet, state: &AppUiState) -> ChromeAc
                         .clicked()
                     {
                         action = ChromeAction::ToggleShowHidden;
+                        ui.close();
+                    }
+                    if ui
+                        .add(egui::Button::new("Имена точек").selected(state.show_anchor_names))
+                        .clicked()
+                    {
+                        action = ChromeAction::ToggleAnchorNames;
                         ui.close();
                     }
                 });

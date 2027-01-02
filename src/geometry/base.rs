@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::model::{
     Anchor, AnchorId, Location, MAX_NOTE_HEIGHT, MAX_NOTE_WIDTH, MIN_NOTE_HEIGHT, MIN_NOTE_WIDTH,
-    NOTE_DEFAULT_WIDTH, NOTE_PAD_X, Note, NoteId, Project,
+    NOTE_DEFAULT_WIDTH, NOTE_PAD_X, Note, NoteAttachment, NoteId, Project, group_descendant_ids,
 };
 
 /// Отступ декоративной рамки локации от края изображения (мировые px).
@@ -362,6 +362,89 @@ pub(crate) fn note_rect_measured(note: &Note, note_heights: Option<&HashMap<Note
             || note_rect(note),
             |height| Rect::new(note.x, note.y, note_width(note), *height),
         )
+}
+
+/// Мировая точка-цель заметки для линии-указателя.
+///
+/// `None`, если у заметки нет привязки или цель/якорь/путь не найдены. Для
+/// скрытой цели точка всё равно вычисляется: решение о скрытии принимает canvas.
+/// - `Location` — центр полной карточки локации ([`location_card_rect`]);
+/// - `Anchor` — мировая позиция точки ([`anchor_world_pos`]);
+/// - `Path` — середина геометрии пути ([`super::path::PathGeometry::midpoint`]);
+/// - `Group` — центр объединённых прямоугольников участников поддерева группы
+///   (локации — карточки, заметки — оценка [`note_rect`]).
+pub fn note_link_target_point(project: &Project, note: &Note) -> Option<[f32; 2]> {
+    match note.attachment.as_ref()? {
+        NoteAttachment::Location { location_id, .. } => {
+            let location = project
+                .locations
+                .iter()
+                .find(|location| &location.id == location_id)?;
+            Some(location_card_rect(location).center())
+        }
+        NoteAttachment::Anchor { anchor_id, .. } => {
+            let (location, anchor) = find_anchor(project, anchor_id)?;
+            Some(anchor_world_pos(location, anchor))
+        }
+        NoteAttachment::Path { path_id } => {
+            let path = project.paths.iter().find(|path| &path.id == path_id)?;
+            Some(super::path::path_geometry(project, path)?.midpoint())
+        }
+        NoteAttachment::Group { group_id } => {
+            let group_ids = group_descendant_ids(project, group_id);
+            if group_ids.is_empty() {
+                return None;
+            }
+            let mut bounds: Option<Rect> = None;
+            for location in &project.locations {
+                if location
+                    .group_id
+                    .as_ref()
+                    .is_some_and(|id| group_ids.contains(id))
+                {
+                    let rect = location_card_rect(location);
+                    bounds = Some(bounds.map_or(rect, |current| current.union(&rect)));
+                }
+            }
+            for other in &project.notes {
+                if other
+                    .group_id
+                    .as_ref()
+                    .is_some_and(|id| group_ids.contains(id))
+                {
+                    let rect = note_rect(other);
+                    bounds = Some(bounds.map_or(rect, |current| current.union(&rect)));
+                }
+            }
+            Some(bounds?.center())
+        }
+    }
+}
+
+/// Отрезок линии-указателя от границы прямоугольника заметки к точке-цели.
+///
+/// `note_rect` — мировой прямоугольник заметки (с учётом измеренной высоты).
+/// Возвращает `Some((start, target_point))`, где `start` — ближайшая к
+/// `target_point` точка на границе прямоугольника. `None`, если цель внутри
+/// прямоугольника (линия не нужна) или входные координаты вырождены/неконечны.
+pub fn note_leader_line(note_rect: Rect, target_point: [f32; 2]) -> Option<([f32; 2], [f32; 2])> {
+    if !note_rect.x.is_finite()
+        || !note_rect.y.is_finite()
+        || !note_rect.width.is_finite()
+        || !note_rect.height.is_finite()
+        || note_rect.width <= 0.0
+        || note_rect.height <= 0.0
+        || !target_point[0].is_finite()
+        || !target_point[1].is_finite()
+        || note_rect.contains(target_point)
+    {
+        return None;
+    }
+    let start = [
+        target_point[0].clamp(note_rect.x, note_rect.right()),
+        target_point[1].clamp(note_rect.y, note_rect.bottom()),
+    ];
+    Some((start, target_point))
 }
 
 /// Точка на кубической кривой Безье (формула из `cubicGeo` макета).

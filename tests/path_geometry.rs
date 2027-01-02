@@ -861,3 +861,108 @@ fn geometry_on_sixty_locations_completes_quickly_and_stays_consistent() {
         "geometry on 60 locations took {elapsed:?}"
     );
 }
+
+#[test]
+fn note_link_target_point_and_leader_line_use_canonical_geometry() {
+    let mut atlas = project(
+        "Связи заметок",
+        vec![
+            location(
+                "loc-a",
+                100.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-a", 0.5, 0.5)],
+            ),
+            location(
+                "loc-b",
+                500.0,
+                100.0,
+                200.0,
+                2.0,
+                vec![anchor("pin-b", 0.25, 0.75)],
+            ),
+        ],
+        vec![path("way-ab", "pin-a", "pin-b", 24.0)],
+        vec![note_fixture("note-member", 700.0, 300.0, "Участник", "")],
+    );
+    atlas.locations[0].group_id = Some(GroupId::from("grp-link"));
+    atlas.notes[0].group_id = Some(GroupId::from("grp-link"));
+    atlas.groups.push(Group {
+        id: GroupId::from("grp-link"),
+        name: "Связи".to_owned(),
+        color: GroupColor::Gold,
+        parent_id: None,
+        hidden: false,
+        locked: false,
+    });
+    let target_note = |attachment: Option<NoteAttachment>| {
+        let mut target = note_fixture("note-target", 20.0, 30.0, "Цель", "");
+        target.attachment = attachment;
+        target
+    };
+
+    let pin_b = AnchorId::from("pin-b");
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Anchor {
+                anchor_id: pin_b.clone(),
+                offset_x: 10.0,
+                offset_y: -5.0,
+            }))
+        ),
+        Some([550.0, 175.0]),
+        "anchor target point"
+    );
+    assert_eq!(note_link_target_point(&atlas, &target_note(None)), None);
+    let way_ab = PathId::from("way-ab");
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Path {
+                path_id: way_ab.clone(),
+            }))
+        ),
+        path_geometry(&atlas, &atlas.paths[0]).map(|geometry| geometry.midpoint())
+    );
+    let expected_bounds = location_card_rect(&atlas.locations[0])
+        .union(&location_card_rect(&atlas.locations[1]))
+        .union(&note_rect(&atlas.notes[0]));
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Group {
+                group_id: GroupId::from("grp-link"),
+            }))
+        ),
+        Some(expected_bounds.center())
+    );
+    assert_eq!(
+        note_link_target_point(
+            &atlas,
+            &target_note(Some(NoteAttachment::Location {
+                location_id: LocationId::from("loc-missing"),
+                u: 0.5,
+                v: 0.5,
+            }))
+        ),
+        None
+    );
+
+    let rect = note_rect(&atlas.notes[0]);
+    assert_eq!(note_leader_line(rect, rect.center()), None);
+    for boundary in [
+        [rect.x, rect.y],
+        [rect.right(), rect.center()[1]],
+        [rect.x, rect.bottom()],
+    ] {
+        assert_eq!(note_leader_line(rect, boundary), None);
+    }
+    let target = [rect.right() + 50.0, rect.center()[1]];
+    assert_eq!(
+        note_leader_line(rect, target),
+        Some(([rect.right(), rect.center()[1]], target))
+    );
+}

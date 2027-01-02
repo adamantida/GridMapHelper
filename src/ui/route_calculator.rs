@@ -7,13 +7,13 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use egui::{
-    CornerRadius, CursorIcon, FontId, Frame, Id, Label, Margin, Pos2, Rect, Response, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Label, Margin, Pos2, Rect, Response,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::app::AtlasTab;
-use crate::model::{LocationId, MAX_ROUTE_ALTERNATIVES, PathId, Project, visible_project};
-use crate::routes::{CostMatrix, Route, RouteError, RouteGraph, alternative_routes};
+use crate::model::{MAX_ROUTE_ALTERNATIVES, PathId, Project, visible_project};
+use crate::routes::{CostMatrix, Route, RouteError, RouteGraph, RouteNodeId, alternative_routes};
 use crate::theme::{
     BUTTON_HEIGHT, CONTROL_RADIUS, FLOATING_RADIUS, FontRole, PANEL_RADIUS, palette,
 };
@@ -22,8 +22,8 @@ use super::modals::{FlatButtonKind, activated, flat_button, floating_shadow, pai
 use super::plural_ru;
 use super::top_bar::{UiIcon, paint_ui_icon};
 use super::widgets::{
-    display_title, field_label, flat_combo_scope, keyboard_activated, paint_focus_ring,
-    truncate_text,
+    anchor_full_label, field_label, flat_combo_scope, keyboard_activated, location_display_name,
+    paint_focus_ring, truncate_text,
 };
 
 /// Высота шапки плавающего окна калькулятора (px).
@@ -36,6 +36,8 @@ pub(crate) const ROUTE_CALCULATOR_DEFAULT_HEIGHT: f32 = 420.0;
 pub(crate) const ROUTE_CALCULATOR_MIN_WIDTH: f32 = 420.0;
 /// Минимальная высота окна калькулятора (px).
 pub(crate) const ROUTE_CALCULATOR_MIN_HEIGHT: f32 = 340.0;
+/// Максимальное число видимых точек, для которого строится матрица в режиме «Точки».
+pub const MAX_POINT_MATRIX_NODES: usize = 200;
 
 /// Активная вкладка калькулятора.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -45,6 +47,36 @@ pub enum RouteTab {
     Routes,
     /// Матрица минимальных затрат времени между всеми локациями.
     Matrix,
+}
+
+/// Режим узлов калькулятора: точки привязки или агрегированные локации.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RouteNodeMode {
+    /// Узлы графа — точки привязки (якоря); подписи «Локация · Точка».
+    #[default]
+    Points,
+    /// Узлы графа — локации (агрегированный расчёт по локациям).
+    Locations,
+}
+
+impl RouteNodeMode {
+    /// Все режимы в порядке переключателя.
+    pub const ALL: [Self; 2] = [Self::Points, Self::Locations];
+
+    /// Короткая подпись режима для переключателя.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Points => "Точки",
+            Self::Locations => "Локации",
+        }
+    }
+
+    const fn selection_hint(self) -> &'static str {
+        match self {
+            Self::Points => "Выберите точку",
+            Self::Locations => "Выберите локацию",
+        }
+    }
 }
 
 /// Состояние окна калькулятора маршрутов (хранится в `App`).
@@ -57,10 +89,12 @@ pub struct RouteDialogState {
     pub open: bool,
     /// Активная вкладка.
     pub tab: RouteTab,
-    /// Выбранная локация «Откуда».
-    pub from: Option<LocationId>,
-    /// Выбранная локация «Куда».
-    pub to: Option<LocationId>,
+    /// Режим узлов: точки (по умолчанию) или локации.
+    pub mode: RouteNodeMode,
+    /// Выбранный узел «Откуда» (локация или точка).
+    pub from: Option<RouteNodeId>,
+    /// Выбранный узел «Куда» (локация или точка).
+    pub to: Option<RouteNodeId>,
     /// До 5 альтернативных маршрутов в порядке `routes`.
     pub routes: Vec<Route>,
     /// Индекс выбранного (подсвеченного) маршрута.
@@ -76,7 +110,7 @@ pub struct RouteDialogState {
     /// Фактический прямоугольник окна в последнем кадре (для сохранения в настройки).
     pub last_rect: Option<egui::Rect>,
     fingerprint: Option<u64>,
-    matrix_cache: Option<(u64, CostMatrix)>,
+    matrix_cache: Option<(u64, RouteNodeMode, CostMatrix)>,
     matrix_scroll: Vec2,
     matrix_selected_row: Option<usize>,
 }
@@ -86,6 +120,7 @@ impl Default for RouteDialogState {
         Self {
             open: true,
             tab: RouteTab::Routes,
+            mode: RouteNodeMode::Points,
             from: None,
             to: None,
             routes: Vec::new(),
@@ -108,14 +143,24 @@ impl Default for RouteDialogState {
 pub enum RoutesEmptyState {
     /// В атласе нет ни одной локации.
     NoLocations,
+    /// В видимых локациях нет ни одной точки привязки (режим «Точки»).
+    NoPoints,
     /// Выбраны не обе локации (или выбранной локации больше нет в проекте).
     IncompleteSelection,
+    /// Выбраны не обе точки (или выбранной точки больше нет в проекте).
+    IncompletePointSelection,
     /// «Откуда» и «Куда» совпадают.
     SameLocation,
+    /// Выбранные точки «Откуда» и «Куда» совпадают.
+    SamePoint,
     /// Расчёт ещё не запускался для текущей пары.
     NotCalculated,
+    /// Расчёт по точкам ещё не запускался для текущей пары.
+    NotCalculatedPoints,
     /// Расчёт выполнен, но маршрутов в нужном направлении нет.
     NoRoute,
+    /// Расчёт по точкам выполнен, но маршрутов в нужном направлении нет.
+    NoPointRoute,
     /// `routes` вернул ошибку.
     Error(RouteError),
 }
@@ -128,17 +173,35 @@ impl RoutesEmptyState {
                 "В атласе пока нет локаций. Добавьте локации и пути — тогда калькулятор построит маршруты."
                     .to_owned()
             }
+            Self::NoPoints => {
+                "В видимых локациях нет точек привязки. Добавьте точки на локации — тогда калькулятор построит маршруты между ними."
+                    .to_owned()
+            }
             Self::IncompleteSelection => {
                 "Выберите, откуда и куда построить маршрут: нужны две разные локации.".to_owned()
+            }
+            Self::IncompletePointSelection => {
+                "Выберите, откуда и куда построить маршрут: нужны две разные точки привязки."
+                    .to_owned()
             }
             Self::SameLocation => {
                 "Откуда и куда совпадают. Выберите разные локации.".to_owned()
             }
+            Self::SamePoint => {
+                "Откуда и куда совпадают. Выберите разные точки.".to_owned()
+            }
             Self::NotCalculated => {
                 "Выберите локации и нажмите «Рассчитать» — покажем до 5 вариантов пути.".to_owned()
             }
+            Self::NotCalculatedPoints => {
+                "Выберите точки и нажмите «Рассчитать» — покажем до 5 вариантов пути.".to_owned()
+            }
             Self::NoRoute => {
                 "Маршрут не найден: из выбранной локации нет пути в нужном направлении. Проверьте направление стрелок или выберите другую пару."
+                    .to_owned()
+            }
+            Self::NoPointRoute => {
+                "Маршрут не найден: из выбранной точки нет пути в нужном направлении. Проверьте направление стрелок или выберите другую пару точек."
                     .to_owned()
             }
             Self::Error(error) => format!("Не удалось рассчитать маршрут: {error}."),
@@ -208,13 +271,23 @@ pub fn format_hours_days(hours: f32) -> String {
 
 /// Пустое состояние вкладки «Маршруты» или `None`, если есть что показать.
 pub fn routes_empty_state(project: &Project, state: &RouteDialogState) -> Option<RoutesEmptyState> {
+    match state.mode {
+        RouteNodeMode::Locations => routes_empty_state_locations(project, state),
+        RouteNodeMode::Points => routes_empty_state_points(project, state),
+    }
+}
+
+fn routes_empty_state_locations(
+    project: &Project,
+    state: &RouteDialogState,
+) -> Option<RoutesEmptyState> {
     if project.locations.is_empty() {
         return Some(RoutesEmptyState::NoLocations);
     }
     if project.locations.len() < 2 {
         return Some(RoutesEmptyState::IncompleteSelection);
     }
-    let exists = |id: &LocationId| project.locations.iter().any(|location| &location.id == id);
+    let exists = |node: &RouteNodeId| matches!(node, RouteNodeId::Location(id) if project.locations.iter().any(|location| &location.id == id));
     let (Some(from), Some(to)) = (&state.from, &state.to) else {
         return Some(RoutesEmptyState::IncompleteSelection);
     };
@@ -232,6 +305,41 @@ pub fn routes_empty_state(project: &Project, state: &RouteDialogState) -> Option
     }
     if state.routes.is_empty() {
         return Some(RoutesEmptyState::NoRoute);
+    }
+    None
+}
+
+fn routes_empty_state_points(
+    project: &Project,
+    state: &RouteDialogState,
+) -> Option<RoutesEmptyState> {
+    if project.locations.is_empty() {
+        return Some(RoutesEmptyState::NoLocations);
+    }
+    let nodes = route_nodes(project, RouteNodeMode::Points);
+    if nodes.is_empty() {
+        return Some(RoutesEmptyState::NoPoints);
+    }
+    if nodes.len() < 2 {
+        return Some(RoutesEmptyState::IncompletePointSelection);
+    }
+    let (Some(from), Some(to)) = (&state.from, &state.to) else {
+        return Some(RoutesEmptyState::IncompletePointSelection);
+    };
+    if !nodes.contains(from) || !nodes.contains(to) {
+        return Some(RoutesEmptyState::IncompletePointSelection);
+    }
+    if from == to {
+        return Some(RoutesEmptyState::SamePoint);
+    }
+    if let Some(error) = &state.error {
+        return Some(RoutesEmptyState::Error(error.clone()));
+    }
+    if !state.calculated {
+        return Some(RoutesEmptyState::NotCalculatedPoints);
+    }
+    if state.routes.is_empty() {
+        return Some(RoutesEmptyState::NoPointRoute);
     }
     None
 }
@@ -255,17 +363,8 @@ pub fn show_route_calculator(
     sync_with_project(state, tab);
     // Расчёты, подсветка и кэш матрицы строятся только по видимому проекту:
     // эффективно скрытые локации/пути не участвуют в маршрутах и матрице.
-    let visible = visible_project(&tab.project);
-    let fingerprint = state
-        .fingerprint
-        .unwrap_or_else(|| project_fingerprint(&visible));
-    if state
-        .matrix_cache
-        .as_ref()
-        .is_none_or(|(cached, _)| *cached != fingerprint)
-    {
-        state.matrix_cache = Some((fingerprint, CostMatrix::from_project(&visible)));
-    }
+    let mut visible = visible_project(&tab.project);
+    ensure_matrix_cache(state, &visible);
 
     let p = palette();
     let window_id = Id::unique("gridmap_route_calculator");
@@ -351,6 +450,15 @@ pub fn show_route_calculator(
             })
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                if let Some(new_mode) = mode_switch(ui, state.mode)
+                    && new_mode != state.mode
+                {
+                    switch_mode(state, tab, new_mode);
+                    sync_with_project(state, tab);
+                    visible = visible_project(&tab.project);
+                    ensure_matrix_cache(state, &visible);
+                }
+                ui.add_space(10.0);
                 route_tabs(ui, state);
                 ui.add_space(10.0);
                 match state.tab {
@@ -459,15 +567,17 @@ fn window_header(
 }
 
 fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab, visible: &Project) {
-    let locations: Vec<(LocationId, String)> = visible
-        .locations
-        .iter()
-        .map(|location| (location.id.clone(), display_title(&location.title)))
-        .collect();
+    let mode = state.mode;
+    let choices = node_choices(visible, mode);
     let mut selection_changed = false;
 
-    if locations.is_empty() {
-        empty_box(ui, &RoutesEmptyState::NoLocations.message());
+    if choices.is_empty() {
+        let empty = if mode == RouteNodeMode::Points && !visible.locations.is_empty() {
+            RoutesEmptyState::NoPoints
+        } else {
+            RoutesEmptyState::NoLocations
+        };
+        empty_box(ui, &empty.message());
         return;
     }
 
@@ -477,20 +587,21 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab, vis
     let combo_w = ((width - swap_w - gap * 2.0) / 2.0).max(100.0);
     let mut new_from = state.from.clone();
     let mut new_to = state.to.clone();
-    let from_title = selected_title(&locations, state.from.as_ref());
-    let to_title = selected_title(&locations, state.to.as_ref());
+    let from_title = selected_title(&choices, state.from.as_ref(), mode);
+    let to_title = selected_title(&choices, state.to.as_ref(), mode);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         ui.vertical(|ui| {
             field_label(ui, "Откуда");
             ui.add_space(4.0);
-            location_combo(
+            node_combo(
                 ui,
                 "gridmap_route_from",
                 from_title,
                 combo_w,
-                &locations,
+                &choices,
                 &mut new_from,
+                mode,
             );
         });
         ui.vertical(|ui| {
@@ -505,13 +616,14 @@ fn routes_tab(ui: &mut Ui, state: &mut RouteDialogState, tab: &mut AtlasTab, vis
         ui.vertical(|ui| {
             field_label(ui, "Куда");
             ui.add_space(4.0);
-            location_combo(
+            node_combo(
                 ui,
                 "gridmap_route_to",
                 to_title,
                 combo_w,
-                &locations,
+                &choices,
                 &mut new_to,
+                mode,
             );
         });
     });
@@ -595,24 +707,40 @@ fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, visible: &Project) {
         empty_box(ui, &RoutesEmptyState::NoLocations.message());
         return;
     }
+    if state.mode == RouteNodeMode::Points {
+        let points = visible_anchor_count(visible);
+        if points == 0 {
+            empty_box(ui, &RoutesEmptyState::NoPoints.message());
+            return;
+        }
+        if points > MAX_POINT_MATRIX_NODES {
+            let message = format!(
+                "В видимых локациях {points} {} — это больше лимита матрицы по точкам ({MAX_POINT_MATRIX_NODES}). Переключитесь на режим «Локации» или скройте часть локаций; маршруты по точкам при этом продолжают считаться.",
+                plural_ru(points as u64, "точка", "точки", "точек")
+            );
+            empty_box(ui, &message);
+            return;
+        }
+    }
     let titles: Vec<String> = match &state.matrix_cache {
-        Some((_, matrix)) => matrix
-            .locations
+        Some((_, cached_mode, matrix)) if *cached_mode == state.mode => matrix
+            .nodes
             .iter()
-            .map(|id| {
-                visible
-                    .locations
-                    .iter()
-                    .find(|location| &location.id == id)
-                    .map(|location| display_title(&location.title))
-                    .unwrap_or_else(|| "?".to_owned())
-            })
+            .map(|node| route_node_display(visible, node))
             .collect(),
-        None => Vec::new(),
+        _ => Vec::new(),
+    };
+    let intro = match state.mode {
+        RouteNodeMode::Locations => {
+            "Минимальное время в пути, часы. Строки — откуда, столбцы — куда; «—» — маршрута в этом направлении нет."
+        }
+        RouteNodeMode::Points => {
+            "Минимальное время в пути между точками, часы. Строки — откуда, столбцы — куда; «—» — маршрута в этом направлении нет."
+        }
     };
     ui.add(
         Label::new(
-            RichText::new("Минимальное время в пути, часы. Строки — откуда, столбцы — куда; «—» — маршрута в этом направлении нет.")
+            RichText::new(intro)
                 .font(FontId::new(11.0, FontRole::Sans.family()))
                 .color(p.muted),
         )
@@ -633,7 +761,9 @@ fn matrix_tab(ui: &mut Ui, state: &mut RouteDialogState, visible: &Project) {
         .y;
     let max_body_h =
         (ui.available_height() - footnote_height - 6.0 - MATRIX_HEADER_H).max(MATRIX_MIN_BODY_H);
-    if let Some((_, matrix)) = &state.matrix_cache {
+    if let Some((_, cached_mode, matrix)) = &state.matrix_cache
+        && *cached_mode == state.mode
+    {
         draw_matrix(
             ui,
             matrix,
@@ -849,8 +979,8 @@ fn route_card(
         );
         let route_line = format!(
             "{} — {}",
-            location_display_title(project, &leg.from_location),
-            location_display_title(project, &leg.to_location)
+            route_node_display(project, &leg.from),
+            route_node_display(project, &leg.to)
         );
         let sub_font = FontId::new(10.5, FontRole::Sans.family());
         let sub_max = (rect.right() - pad - name_x).max(30.0);
@@ -870,20 +1000,17 @@ fn route_card(
 
 fn sync_with_project(state: &mut RouteDialogState, tab: &mut AtlasTab) {
     let visible = visible_project(&tab.project);
-    let fingerprint = project_fingerprint(&visible);
+    let fingerprint = project_fingerprint(&visible, state.mode);
     let project_changed = state.fingerprint != Some(fingerprint);
-    let ids: Vec<LocationId> = visible
-        .locations
-        .iter()
-        .map(|location| location.id.clone())
-        .collect();
+    let nodes = route_nodes(&visible, state.mode);
+    let exists = |node: &RouteNodeId| nodes.contains(node);
     let mut selection_changed = false;
-    if state.from.as_ref().is_none_or(|id| !ids.contains(id)) {
-        state.from = ids.first().cloned();
+    if state.from.as_ref().is_none_or(|node| !exists(node)) {
+        state.from = nodes.first().cloned();
         selection_changed = true;
     }
-    if state.to.as_ref().is_none_or(|id| !ids.contains(id)) {
-        state.to = ids.get(1).or_else(|| ids.first()).cloned();
+    if state.to.as_ref().is_none_or(|node| !exists(node)) {
+        state.to = nodes.get(1).or_else(|| nodes.first()).cloned();
         selection_changed = true;
     }
     if project_changed {
@@ -901,8 +1028,9 @@ fn sync_with_project(state: &mut RouteDialogState, tab: &mut AtlasTab) {
     }
 }
 
-fn project_fingerprint(project: &Project) -> u64 {
+fn project_fingerprint(project: &Project, mode: RouteNodeMode) -> u64 {
     let mut hasher = DefaultHasher::new();
+    mode.hash(&mut hasher);
     project.locations.len().hash(&mut hasher);
     for location in &project.locations {
         location.id.hash(&mut hasher);
@@ -944,13 +1072,15 @@ fn recalculate(state: &mut RouteDialogState, tab: &mut AtlasTab) {
         return;
     }
     let visible = visible_project(&tab.project);
-    if !visible.locations.iter().any(|l| l.id == from)
-        || !visible.locations.iter().any(|l| l.id == to)
-    {
+    let nodes = route_nodes(&visible, state.mode);
+    if !nodes.contains(&from) || !nodes.contains(&to) {
         tab.clear_route_highlight();
         return;
     }
-    let graph = RouteGraph::from_project(&visible);
+    let graph = match state.mode {
+        RouteNodeMode::Points => RouteGraph::from_project_points(&visible),
+        RouteNodeMode::Locations => RouteGraph::from_project(&visible),
+    };
     match alternative_routes(&graph, &from, &to) {
         Ok(routes) => {
             state.routes = routes;
@@ -976,24 +1106,235 @@ fn select_route(state: &mut RouteDialogState, tab: &mut AtlasTab, index: usize) 
     tab.set_route_highlight(path_ids);
 }
 
-fn selected_title(locations: &[(LocationId, String)], selected: Option<&LocationId>) -> String {
-    selected
-        .and_then(|id| {
-            locations
-                .iter()
-                .find(|(candidate, _)| candidate == id)
-                .map(|(_, title)| title.clone())
-        })
-        .unwrap_or_else(|| "Выберите локацию".to_owned())
+/// Вариант выбора узла в ComboBox «Откуда/Куда».
+#[derive(Debug, Clone)]
+struct NodeChoice {
+    node: RouteNodeId,
+    label: String,
+    group: Option<String>,
 }
 
-fn location_display_title(project: &Project, id: &LocationId) -> String {
+/// Узлы видимого проекта в порядке режима: локации или все их якоря.
+fn route_nodes(project: &Project, mode: RouteNodeMode) -> Vec<RouteNodeId> {
+    let mut nodes = Vec::new();
+    match mode {
+        RouteNodeMode::Locations => {
+            for location in &project.locations {
+                nodes.push(RouteNodeId::Location(location.id.clone()));
+            }
+        }
+        RouteNodeMode::Points => {
+            for location in &project.locations {
+                for anchor in &location.anchors {
+                    nodes.push(RouteNodeId::Anchor(anchor.id.clone()));
+                }
+            }
+        }
+    }
+    nodes
+}
+
+fn visible_anchor_count(project: &Project) -> usize {
     project
         .locations
         .iter()
-        .find(|location| &location.id == id)
-        .map(|location| display_title(&location.title))
-        .unwrap_or_else(|| "?".to_owned())
+        .map(|location| location.anchors.len())
+        .sum()
+}
+
+/// Подпись узла: название локации или «Локация · Точка».
+fn route_node_display(project: &Project, node: &RouteNodeId) -> String {
+    match node {
+        RouteNodeId::Location(id) => project
+            .locations
+            .iter()
+            .find(|location| &location.id == id)
+            .map(location_display_name)
+            .unwrap_or_else(|| "?".to_owned()),
+        RouteNodeId::Anchor(id) => project
+            .locations
+            .iter()
+            .find_map(|location| {
+                location
+                    .anchors
+                    .iter()
+                    .position(|anchor| &anchor.id == id)
+                    .map(|index| anchor_full_label(location, index, &location.anchors[index]))
+            })
+            .unwrap_or_else(|| "?".to_owned()),
+    }
+}
+
+fn node_choices(project: &Project, mode: RouteNodeMode) -> Vec<NodeChoice> {
+    let mut choices = Vec::new();
+    match mode {
+        RouteNodeMode::Locations => {
+            for location in &project.locations {
+                choices.push(NodeChoice {
+                    node: RouteNodeId::Location(location.id.clone()),
+                    label: location_display_name(location),
+                    group: None,
+                });
+            }
+        }
+        RouteNodeMode::Points => {
+            for location in &project.locations {
+                let group = location_display_name(location);
+                for (index, anchor) in location.anchors.iter().enumerate() {
+                    choices.push(NodeChoice {
+                        node: RouteNodeId::Anchor(anchor.id.clone()),
+                        label: anchor_full_label(location, index, anchor),
+                        group: (index == 0).then(|| group.clone()),
+                    });
+                }
+            }
+        }
+    }
+    choices
+}
+
+fn selected_title(
+    choices: &[NodeChoice],
+    selected: Option<&RouteNodeId>,
+    mode: RouteNodeMode,
+) -> String {
+    selected
+        .and_then(|node| {
+            choices
+                .iter()
+                .find(|choice| &choice.node == node)
+                .map(|choice| choice.label.clone())
+        })
+        .unwrap_or_else(|| mode.selection_hint().to_owned())
+}
+
+/// Пересобирает кэш матрицы при смене отпечатка/режима; при превышении лимита
+/// точек матрица не строится.
+fn ensure_matrix_cache(state: &mut RouteDialogState, visible: &Project) {
+    let fingerprint = project_fingerprint(visible, state.mode);
+    let cache_fresh = state
+        .matrix_cache
+        .as_ref()
+        .is_some_and(|(cached_fp, cached_mode, _)| {
+            *cached_fp == fingerprint && *cached_mode == state.mode
+        });
+    if cache_fresh {
+        return;
+    }
+    state.matrix_scroll = Vec2::ZERO;
+    state.matrix_selected_row = None;
+    if state.mode == RouteNodeMode::Points && visible_anchor_count(visible) > MAX_POINT_MATRIX_NODES
+    {
+        state.matrix_cache = None;
+        return;
+    }
+    let matrix = match state.mode {
+        RouteNodeMode::Points => CostMatrix::from_project_points(visible),
+        RouteNodeMode::Locations => CostMatrix::from_project(visible),
+    };
+    state.matrix_cache = Some((fingerprint, state.mode, matrix));
+}
+
+/// Переключает режим узлов, сбрасывает выбор, результаты, подсветку и кэш матрицы.
+fn switch_mode(state: &mut RouteDialogState, tab: &mut AtlasTab, mode: RouteNodeMode) {
+    if state.mode == mode {
+        return;
+    }
+    state.mode = mode;
+    state.from = None;
+    state.to = None;
+    state.routes.clear();
+    state.selected = None;
+    state.error = None;
+    state.calculated = false;
+    state.fingerprint = None;
+    state.matrix_cache = None;
+    state.matrix_scroll = Vec2::ZERO;
+    state.matrix_selected_row = None;
+    tab.clear_route_highlight();
+}
+
+/// Сегментированный переключатель «Точки / Локации» с клавиатурой, фокусом и AccessKit.
+fn mode_switch(ui: &mut Ui, current: RouteNodeMode) -> Option<RouteNodeMode> {
+    let p = palette();
+    let width = ui.available_width();
+    let height = 30.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let outer_radius = CornerRadius::same(CONTROL_RADIUS as u8);
+    let painter = ui.painter().with_clip_rect(rect.expand(3.0));
+    painter.rect_filled(rect, outer_radius, p.segmented_bg);
+    painter.rect_stroke(
+        rect,
+        outer_radius,
+        Stroke::new(1.0, p.line),
+        StrokeKind::Inside,
+    );
+    let padding = 2.0;
+    let gap = 2.0;
+    let count = RouteNodeMode::ALL.len() as f32;
+    let seg_width = ((width - padding * 2.0 - gap * (count - 1.0)) / count).max(10.0);
+    let seg_radius = CornerRadius::same((CONTROL_RADIUS - 1.0).max(0.0) as u8);
+    let mut clicked = None;
+    for (index, mode) in RouteNodeMode::ALL.into_iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            pos2(
+                rect.left() + padding + index as f32 * (seg_width + gap),
+                rect.top() + padding,
+            ),
+            vec2(seg_width, height - padding * 2.0),
+        );
+        let response = ui
+            .interact(
+                seg_rect,
+                ui.scope_id().with(("route_node_mode", index)),
+                Sense::click(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Узлы расчёта: точки привязки или локации");
+        let active = mode == current;
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let focused = response.has_focus();
+        let activated_click = response.clicked() || keyboard_activated(ui, &response);
+        if response.clicked() {
+            response.request_focus();
+        }
+        let fill = if active {
+            p.segmented_active
+        } else if pressed {
+            p.panel_3
+        } else if hovered {
+            p.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(seg_rect, seg_radius, fill);
+        }
+        if focused {
+            paint_focus_ring(&painter, seg_rect, CONTROL_RADIUS);
+        }
+        let color = if active {
+            p.segmented_active_text
+        } else if hovered || pressed {
+            p.text
+        } else {
+            p.segmented_text
+        };
+        let galley = painter.layout_no_wrap(
+            mode.label().to_owned(),
+            FontId::new(11.5, FontRole::SansMedium.family()),
+            color,
+        );
+        painter.galley(seg_rect.center() - galley.size() * 0.5, galley, color);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, mode.label())
+        });
+        if activated_click {
+            clicked = Some(mode);
+        }
+    }
+    clicked
 }
 
 fn path_display_name(project: &Project, id: &PathId) -> String {
@@ -1032,15 +1373,17 @@ fn empty_box(ui: &mut Ui, message: &str) {
         });
 }
 
-/// ComboBox выбора локации с линейным шевроном вместо треугольного глифа.
-fn location_combo(
+/// ComboBox выбора узла (локации или точки, с группировкой точек по локациям).
+fn node_combo(
     ui: &mut Ui,
     id_salt: &str,
     selected: String,
     width: f32,
-    locations: &[(LocationId, String)],
-    selection: &mut Option<LocationId>,
+    choices: &[NodeChoice],
+    selection: &mut Option<RouteNodeId>,
+    mode: RouteNodeMode,
 ) {
+    let p = palette();
     flat_combo_scope(ui, BUTTON_HEIGHT, |ui| {
         egui::ComboBox::from_id_salt(id_salt)
             .selected_text(selected)
@@ -1065,8 +1408,30 @@ fn location_combo(
                 );
             })
             .show_ui(ui, |ui| {
-                for (id, title) in locations {
-                    ui.selectable_value(selection, Some(id.clone()), title);
+                if choices.is_empty() {
+                    ui.label(RichText::new("Нет доступных узлов").color(p.muted));
+                    return;
+                }
+                if mode == RouteNodeMode::Points {
+                    let mut current_group: Option<&str> = None;
+                    for choice in choices {
+                        if let Some(group) = choice.group.as_deref()
+                            && current_group != Some(group)
+                        {
+                            current_group = Some(group);
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(group)
+                                    .font(FontId::new(10.5, FontRole::SansMedium.family()))
+                                    .color(p.muted),
+                            );
+                        }
+                        ui.selectable_value(selection, Some(choice.node.clone()), &choice.label);
+                    }
+                } else {
+                    for choice in choices {
+                        ui.selectable_value(selection, Some(choice.node.clone()), &choice.label);
+                    }
                 }
             });
     })

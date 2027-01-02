@@ -95,6 +95,8 @@ pub struct AnchorDto {
     pub name: String,
     pub u: f32,
     pub v: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
 }
 
 /// DTO пути в wire-формате (`from`/`to`, `travelHours`, `waypoints`).
@@ -142,7 +144,9 @@ impl RoadDto {
     }
 }
 
-/// DTO заметки с плоскими полями привязки `attachedTo`/`attachU`/`attachV`.
+/// DTO заметки с плоскими полями привязки: `attachedTo` — ID цели среди
+/// локаций/якорей/путей/групп; координаты `attachU`/`attachV` (Location) или
+/// `offsetX`/`offsetY` (Anchor) пишутся только при ненулевом значении.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteDto {
@@ -161,11 +165,15 @@ pub struct NoteDto {
     #[serde(default)]
     pub group_id: Option<GroupId>,
     #[serde(default)]
-    pub attached_to: Option<LocationId>,
-    #[serde(default)]
+    pub attached_to: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub attach_u: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub attach_v: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset_x: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset_y: f32,
     #[serde(default, skip_serializing_if = "crate::model::is_false")]
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "crate::model::is_false")]
@@ -174,6 +182,10 @@ pub struct NoteDto {
 
 fn default_block_z() -> i32 {
     DEFAULT_BLOCK_Z
+}
+
+fn is_zero(value: &f32) -> bool {
+    *value == 0.0
 }
 
 fn default_path_z() -> i32 {
@@ -219,6 +231,7 @@ impl ProjectFile {
                     name: anchor.name.clone(),
                     u: anchor.u,
                     v: anchor.v,
+                    size: anchor.size,
                 })
                 .collect();
             nodes.push(NodeDto {
@@ -265,13 +278,22 @@ impl ProjectFile {
             .notes
             .iter()
             .map(|note| {
-                let (attached_to, attach_u, attach_v) = match &note.attachment {
-                    Some(attachment) => (
-                        Some(attachment.location_id.clone()),
-                        attachment.u,
-                        attachment.v,
-                    ),
-                    None => (None, 0.0, 0.0),
+                let (attached_to, attach_u, attach_v, offset_x, offset_y) = match &note.attachment {
+                    None => (None, 0.0, 0.0, 0.0, 0.0),
+                    Some(NoteAttachment::Location { location_id, u, v }) => {
+                        (Some(location_id.to_string()), *u, *v, 0.0, 0.0)
+                    }
+                    Some(NoteAttachment::Anchor {
+                        anchor_id,
+                        offset_x,
+                        offset_y,
+                    }) => (Some(anchor_id.to_string()), 0.0, 0.0, *offset_x, *offset_y),
+                    Some(NoteAttachment::Path { path_id }) => {
+                        (Some(path_id.to_string()), 0.0, 0.0, 0.0, 0.0)
+                    }
+                    Some(NoteAttachment::Group { group_id }) => {
+                        (Some(group_id.to_string()), 0.0, 0.0, 0.0, 0.0)
+                    }
                 };
                 NoteDto {
                     id: note.id.clone(),
@@ -291,6 +313,8 @@ impl ProjectFile {
                     attached_to,
                     attach_u,
                     attach_v,
+                    offset_x,
+                    offset_y,
                     hidden: note.hidden,
                     locked: note.locked,
                 }
@@ -340,6 +364,7 @@ impl ProjectFile {
                     name: anchor.name.clone(),
                     u: anchor.u,
                     v: anchor.v,
+                    size: anchor.size,
                 })
                 .collect();
             locations.push(Location {
@@ -387,26 +412,25 @@ impl ProjectFile {
             .project
             .notes
             .iter()
-            .map(|note| Note {
-                id: note.id.clone(),
-                x: note.x,
-                y: note.y,
-                width: note.width.unwrap_or(NOTE_DEFAULT_WIDTH),
-                height: note.height,
-                tone: note.tone,
-                title: note.title.clone(),
-                text: note.text.clone(),
-                z_index: note.z_index,
-                group_id: note.group_id.clone(),
-                attachment: note.attached_to.as_ref().map(|location_id| NoteAttachment {
-                    location_id: location_id.clone(),
-                    u: note.attach_u,
-                    v: note.attach_v,
-                }),
-                hidden: note.hidden,
-                locked: note.locked,
+            .map(|note| -> Result<Note, LoadError> {
+                let attachment = resolve_note_attachment(&self.project, note)?;
+                Ok(Note {
+                    id: note.id.clone(),
+                    x: note.x,
+                    y: note.y,
+                    width: note.width.unwrap_or(NOTE_DEFAULT_WIDTH),
+                    height: note.height,
+                    tone: note.tone,
+                    title: note.title.clone(),
+                    text: note.text.clone(),
+                    z_index: note.z_index,
+                    group_id: note.group_id.clone(),
+                    attachment,
+                    hidden: note.hidden,
+                    locked: note.locked,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, LoadError>>()?;
 
         Ok(LoadedProject {
             project: Project {
@@ -421,6 +445,62 @@ impl ProjectFile {
             saved_at: self.saved_at.clone(),
         })
     }
+}
+
+/// Восстанавливает цель привязки заметки по `attachedTo`: тип определяется по
+/// коллекции, в которой найден глобально уникальный ID.
+fn resolve_note_attachment(
+    project: &ProjectDto,
+    note: &NoteDto,
+) -> Result<Option<NoteAttachment>, LoadError> {
+    let Some(target_id) = note.attached_to.as_deref() else {
+        return Ok(None);
+    };
+    if let Some(location) = project
+        .nodes
+        .iter()
+        .find(|node| node.id.as_str() == target_id)
+    {
+        return Ok(Some(NoteAttachment::Location {
+            location_id: location.id.clone(),
+            u: note.attach_u,
+            v: note.attach_v,
+        }));
+    }
+    if let Some(anchor) = project
+        .nodes
+        .iter()
+        .flat_map(|node| node.anchors.iter())
+        .find(|anchor| anchor.id.as_str() == target_id)
+    {
+        return Ok(Some(NoteAttachment::Anchor {
+            anchor_id: anchor.id.clone(),
+            offset_x: note.offset_x,
+            offset_y: note.offset_y,
+        }));
+    }
+    if let Some(path) = project
+        .roads
+        .iter()
+        .find(|road| road.id.as_str() == target_id)
+    {
+        return Ok(Some(NoteAttachment::Path {
+            path_id: path.id.clone(),
+        }));
+    }
+    if let Some(group) = project
+        .groups
+        .iter()
+        .find(|group| group.id.as_str() == target_id)
+    {
+        return Ok(Some(NoteAttachment::Group {
+            group_id: group.id.clone(),
+        }));
+    }
+    Err(LoadError::UnknownReference {
+        field: "notes.attachedTo",
+        id: target_id.to_owned(),
+    })
 }
 
 /// Читает и валидирует файл `.gridmap`, регистрируя ассеты в `AssetStore` с лёгким

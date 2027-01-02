@@ -17,7 +17,10 @@ use crate::geometry::labels::{
     LABEL_PADDING,
 };
 pub(crate) use crate::model::NOTE_PAD_X;
-use crate::model::{Location, MAX_NOTE_HEIGHT, MIN_NOTE_HEIGHT, Note, Path, PathId};
+use crate::model::{
+    Anchor, Location, MAX_NOTE_HEIGHT, MIN_NOTE_HEIGHT, Note, Path, PathId, Project,
+};
+use crate::theme::palette::ANCHOR_RADIUS;
 
 use super::text::{self, TextRole, TextWrap};
 
@@ -47,6 +50,67 @@ pub(crate) const NOTE_BODY_PAD_Y: f32 = 3.0;
 pub(crate) const NOTE_FOOTER_MARGIN_TOP: f32 = 8.0;
 pub(crate) const NOTE_FOOTER_PAD_TOP: f32 = 7.0;
 pub(crate) const NOTE_FOOTER_BORDER: f32 = 1.0;
+
+/// Подпись цели заметки в подвале карточки (общая для полотна и PNG-экспорта).
+///
+/// Делегирует каноническому `model::note_attachment_label`: `None` — заметка
+/// не привязана (подвал показывает «правится здесь»), иначе готовая строка
+/// «Локация» / «Локация · Точка» / «Путь · Имя» / «Группа · Имя».
+#[must_use]
+pub fn note_target_footer(project: &Project, note: &Note) -> Option<String> {
+    note.attachment
+        .as_ref()
+        .map(|attachment| crate::model::note_attachment_label(project, attachment))
+}
+
+/// Радиус маркера якоря в мировых px: индивидуальный `Anchor.size` либо
+/// стандартный радиус темы `ANCHOR_RADIUS`. Единое правило для отрисовки,
+/// ручки размера и hit-test/ghost.
+#[must_use]
+pub fn anchor_marker_radius(anchor: &Anchor) -> f32 {
+    anchor.size.unwrap_or(ANCHOR_RADIUS)
+}
+
+/// Отступ ручки размера якоря от края маркера в экранных px.
+pub const ANCHOR_RESIZE_HANDLE_GAP_PX: f32 = 5.0;
+/// Радиус попадания в ручку размера якоря в экранных px.
+pub const ANCHOR_RESIZE_HANDLE_HIT_RADIUS_PX: f32 = 10.0;
+
+/// Мировая позиция ручки размера выбранного якоря: справа-снизу от центра
+/// маркера под 45°, на расстоянии `radius_world * zoom + 5 px` в экране.
+#[must_use]
+pub fn anchor_resize_handle_world_pos(
+    center_world: [f32; 2],
+    radius_world: f32,
+    zoom: f32,
+) -> [f32; 2] {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let offset =
+        (radius_world + ANCHOR_RESIZE_HANDLE_GAP_PX / zoom) * std::f32::consts::FRAC_1_SQRT_2;
+    [center_world[0] + offset, center_world[1] + offset]
+}
+
+/// Попадание мировой точки `world` в ручку размера якоря (допуск — в экранных px).
+#[must_use]
+pub fn anchor_resize_handle_hit(
+    center_world: [f32; 2],
+    radius_world: f32,
+    zoom: f32,
+    world: [f32; 2],
+) -> bool {
+    let zoom = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let handle = anchor_resize_handle_world_pos(center_world, radius_world, zoom);
+    let tolerance = ANCHOR_RESIZE_HANDLE_HIT_RADIUS_PX / zoom;
+    (world[0] - handle[0]).hypot(world[1] - handle[1]) <= tolerance
+}
 
 /// Ширина текстовой области заметки в мировых px с учётом `note_width(note)`.
 pub(crate) fn note_text_width(note: &Note) -> f32 {

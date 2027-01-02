@@ -37,7 +37,7 @@ use crate::geometry::labels::{
 use crate::geometry::path::{PathGeometry, path_geometry_with_note_heights};
 use crate::model::{
     GroupColor, GroupId, Location, LocationId, NOTE_PAD_X, Note, NoteId, Path, PathId, Project,
-    effective_group_hidden, group_descendant_ids, visible_project,
+    effective_group_hidden, group_descendant_ids, note_attachment_label, visible_project,
 };
 use crate::theme::fonts::{
     FontRole, INTER_MEDIUM, INTER_REGULAR, INTER_SEMIBOLD, JETBRAINS_MONO_BOLD,
@@ -576,8 +576,10 @@ fn prepare(
         note_layouts.push(NoteLayout { rect, body });
     }
 
-    // Подпись привязанной заметки на полотне ищется по всему исходному проекту,
-    // даже если локация-владелец скрыта и отсутствует в visible_project.
+    // Подписи целей заметок резолвятся общим helper'ом по исходному проекту,
+    // поэтому скрытая цель (локация, точка, путь или группа) всё равно даёт
+    // название: скрытость влияет только на состав visible_project, а не на
+    // подпись в подвале карточки.
     let attached_titles: HashMap<NoteId, Option<String>> = visible
         .notes
         .iter()
@@ -585,19 +587,7 @@ fn prepare(
             let title = note
                 .attachment
                 .as_ref()
-                .and_then(|attachment| {
-                    project
-                        .locations
-                        .iter()
-                        .find(|location| location.id == attachment.location_id)
-                })
-                .map(|location| {
-                    if location.title.is_empty() {
-                        "Без названия".to_owned()
-                    } else {
-                        location.title.clone()
-                    }
-                });
+                .map(|attachment| note_attachment_label(project, attachment));
             (note.id.clone(), title)
         })
         .collect();

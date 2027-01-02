@@ -36,6 +36,12 @@ pub const MIN_ATTACH: f32 = -2.0;
 /// Максимальное значение `NoteAttachment.u` и `NoteAttachment.v`.
 pub const MAX_ATTACH: f32 = 3.0;
 
+/// Минимальный индивидуальный радиус маркера точки привязки в мировых px.
+pub const MIN_ANCHOR_SIZE: f32 = 4.0;
+
+/// Максимальный индивидуальный радиус маркера точки привязки в мировых px.
+pub const MAX_ANCHOR_SIZE: f32 = 32.0;
+
 /// Максимальный размер файла изображения в байтах (40 МБ).
 pub const MAX_IMAGE_BYTES: usize = 40 * 1024 * 1024;
 

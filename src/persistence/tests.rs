@@ -36,6 +36,7 @@ fn anchor(id: &str, u: f32, v: f32) -> AnchorDto {
         name: format!("Точка {id}"),
         u,
         v,
+        size: None,
     }
 }
 
@@ -93,6 +94,8 @@ fn free_note(id: &str) -> NoteDto {
         attached_to: None,
         attach_u: 0.0,
         attach_v: 0.0,
+        offset_x: 0.0,
+        offset_y: 0.0,
         hidden: false,
         locked: false,
     }
@@ -170,9 +173,11 @@ fn valid_file() -> ProjectFile {
                 text: "На перевале снова видели огни.".to_owned(),
                 z_index: 0,
                 group_id: Some(GroupId::from("grp-north")),
-                attached_to: Some(LocationId::from("loc-pass")),
+                attached_to: Some("loc-pass".to_owned()),
                 attach_u: 0.25,
                 attach_v: -1.5,
+                offset_x: 0.0,
+                offset_y: 0.0,
                 hidden: false,
                 locked: false,
             }],
@@ -277,6 +282,8 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     assert_eq!(note.attached_to, None);
     assert_eq!(note.attach_u, 0.0);
     assert_eq!(note.attach_v, 0.0);
+    assert_eq!(note.offset_x, 0.0);
+    assert_eq!(note.offset_y, 0.0);
     assert_eq!(note.width, None);
     assert_eq!(note.height, None);
     assert!(!note.hidden, "legacy NoteDto must default hidden=false");
@@ -537,6 +544,10 @@ fn dto_serializes_in_layout_camel_case_and_roundtrips() {
     );
     assert_eq!(node["anchors"][0]["u"], json!(0.84_f32));
     assert_eq!(node["anchors"][0]["v"], json!(0.3_f32));
+    assert!(
+        node["anchors"][0].get("size").is_none(),
+        "default anchor size must be omitted: {node}"
+    );
     assert!(node.get("z_index").is_none());
     assert!(node.get("group_id").is_none());
 
@@ -566,6 +577,14 @@ fn dto_serializes_in_layout_camel_case_and_roundtrips() {
     assert_eq!(note["attachedTo"], json!("loc-pass"));
     assert_eq!(note["attachU"], json!(0.25));
     assert_eq!(note["attachV"], json!(-1.5));
+    assert!(
+        note.get("offsetX").is_none(),
+        "Location attachment must not write offsetX: {note}"
+    );
+    assert!(
+        note.get("offsetY").is_none(),
+        "Location attachment must not write offsetY: {note}"
+    );
     assert!(note.get("attached_to").is_none());
     assert!(note.get("attach_u").is_none());
     assert!(note.get("attach_v").is_none());
@@ -723,7 +742,7 @@ fn valid_file_passes_and_maps_to_domain_with_deduplicated_assets() {
     assert_eq!(note.group_id, Some(GroupId::from("grp-north")));
     assert_eq!(
         note.attachment,
-        Some(NoteAttachment {
+        Some(NoteAttachment::Location {
             location_id: LocationId::from("loc-pass"),
             u: 0.25,
             v: -1.5,
@@ -839,7 +858,7 @@ fn validation_rejects_duplicate_and_invalid_ids() {
     let exact = "i".repeat(MAX_ID_CHARS);
     let mut file = valid_file();
     file.project.nodes[0].id = LocationId::from(exact.clone());
-    file.project.notes[0].attached_to = Some(LocationId::from(exact));
+    file.project.notes[0].attached_to = Some(exact);
     validate_project_file(&file).expect("an ID of exactly MAX_ID_CHARS must be accepted");
 }
 
@@ -878,7 +897,7 @@ fn validation_rejects_unknown_references() {
     );
 
     let mut file = valid_file();
-    file.project.notes[0].attached_to = Some(LocationId::from("loc-missing"));
+    file.project.notes[0].attached_to = Some("loc-missing".to_owned());
     let error = expect_error(&file);
     assert!(
         matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == "loc-missing"),
@@ -1449,9 +1468,11 @@ fn from_domain_maps_all_fields_uses_avif_and_requires_assets() {
     assert_eq!(road.z_index, DEFAULT_PATH_Z);
 
     let note = &dto.project.notes[0];
-    assert_eq!(note.attached_to, Some(LocationId::from("loc-pass")));
+    assert_eq!(note.attached_to.as_deref(), Some("loc-pass"));
     assert_eq!(note.attach_u, 0.25);
     assert_eq!(note.attach_v, -1.5);
+    assert_eq!(note.offset_x, 0.0);
+    assert_eq!(note.offset_y, 0.0);
     assert_eq!(note.z_index, 0);
     assert_eq!(note.group_id, Some(GroupId::from("grp-north")));
 
@@ -1469,6 +1490,8 @@ fn from_domain_maps_all_fields_uses_avif_and_requires_assets() {
     assert_eq!(dto.project.notes[0].attached_to, None);
     assert_eq!(dto.project.notes[0].attach_u, 0.0);
     assert_eq!(dto.project.notes[0].attach_v, 0.0);
+    assert_eq!(dto.project.notes[0].offset_x, 0.0);
+    assert_eq!(dto.project.notes[0].offset_y, 0.0);
 
     let mut assets = loaded.assets.clone();
     assets.remove(&asset_id);
@@ -1732,4 +1755,439 @@ fn hidden_locked_and_group_parent_fields_default_omit_and_roundtrip() {
         roundtrip_value["project"]["groups"][1]["parentId"],
         json!("grp-north")
     );
+}
+
+// ---------------------------------------------------------------------------
+// QA: Anchor.size, NoteAttachment (Location/Anchor/Path/Group), offsetX/Y
+// ---------------------------------------------------------------------------
+
+#[test]
+fn anchor_size_defaults_serializes_only_when_set_roundtrips_and_validates_range() {
+    // DTO без size (legacy) и с None -> None; JSON не пишет ключ.
+    let legacy_anchor: AnchorDto = serde_json::from_value(
+        json!({"id": "pin-old", "name": "Старая точка", "u": 0.5, "v": 0.5}),
+    )
+    .expect("legacy AnchorDto without size must deserialize");
+    assert_eq!(legacy_anchor.size, None);
+    let legacy_json = serde_json::to_value(&legacy_anchor).expect("AnchorDto must serialize");
+    assert!(
+        legacy_json.get("size").is_none(),
+        "size=None must be omitted: {legacy_json}"
+    );
+
+    // Границы включительно допустимы, to_domain/from_domain сохраняют размер.
+    let mut file = valid_file();
+    file.project.nodes[0].anchors[0].size = Some(MIN_ANCHOR_SIZE);
+    file.project.nodes[0].anchors[1].size = Some(MAX_ANCHOR_SIZE);
+    file.project.nodes[1].anchors[0].size = Some(12.5);
+    validate_project_file(&file).expect("MIN/MAX/normal anchor sizes must validate");
+    let value = serde_json::to_value(&file).expect("DTO must serialize");
+    assert_eq!(
+        value["project"]["nodes"][0]["anchors"][0]["size"],
+        json!(4.0_f32)
+    );
+    assert_eq!(
+        value["project"]["nodes"][0]["anchors"][1]["size"],
+        json!(32.0_f32)
+    );
+    assert_eq!(
+        value["project"]["nodes"][1]["anchors"][0]["size"],
+        json!(12.5_f32)
+    );
+    let restored: ProjectFile = serde_json::from_value(value).expect("DTO JSON must roundtrip");
+    assert_eq!(restored, file);
+
+    let loaded = file.to_domain().expect("sized anchors must map to domain");
+    assert_eq!(
+        loaded.project.locations[0].anchors[0].size,
+        Some(MIN_ANCHOR_SIZE)
+    );
+    assert_eq!(
+        loaded.project.locations[0].anchors[1].size,
+        Some(MAX_ANCHOR_SIZE)
+    );
+    assert_eq!(loaded.project.locations[1].anchors[0].size, Some(12.5));
+    let roundtrip = ProjectFile::from_domain(&loaded.project, &loaded.assets, None)
+        .expect("from_domain must succeed");
+    assert_eq!(
+        roundtrip.project.nodes[0].anchors[0].size,
+        Some(MIN_ANCHOR_SIZE)
+    );
+    assert_eq!(
+        roundtrip.project.nodes[0].anchors[1].size,
+        Some(MAX_ANCHOR_SIZE)
+    );
+    assert_eq!(roundtrip.project.nodes[1].anchors[0].size, Some(12.5));
+
+    // Размер None у одного якоря и заданный у другого в одном файле.
+    let mut mixed = valid_file();
+    mixed.project.nodes[0].anchors[1].size = Some(9.0);
+    let mixed_value = serde_json::to_value(&mixed).expect("mixed DTO must serialize");
+    assert!(
+        mixed_value["project"]["nodes"][0]["anchors"][0]
+            .get("size")
+            .is_none()
+    );
+    assert_eq!(
+        mixed_value["project"]["nodes"][0]["anchors"][1]["size"],
+        json!(9.0_f32)
+    );
+    let mixed_loaded = mixed.to_domain().expect("mixed sizes must map");
+    assert_eq!(mixed_loaded.project.locations[0].anchors[0].size, None);
+    assert_eq!(mixed_loaded.project.locations[0].anchors[1].size, Some(9.0));
+
+    // Выход за диапазон отклоняется с именем поля anchors.size.
+    for bad in [
+        MIN_ANCHOR_SIZE - 0.01,
+        MAX_ANCHOR_SIZE + 0.01,
+        0.0,
+        -1.0,
+        100.0,
+    ] {
+        let mut file = valid_file();
+        file.project.nodes[0].anchors[0].size = Some(bad);
+        let error = expect_error(&file);
+        assert!(
+            matches!(&error, LoadError::OutOfRange { field, .. } if field.as_str() == "anchors.size"),
+            "size={bad}: {error:?}"
+        );
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut file = valid_file();
+        file.project.nodes[0].anchors[0].size = Some(bad);
+        let error = expect_error(&file);
+        assert!(
+            matches!(&error, LoadError::InvalidNumber { field, .. } if field.as_str() == "anchors.size"),
+            "size={bad}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_location_attachment_reads_as_location_and_roundtrips() {
+    // Старый JSON: attachedTo = id локации + attachU/V (и без offsetX/offsetY).
+    let mut file = valid_file();
+    file.project.notes[0].attached_to = Some("loc-pass".to_owned());
+    file.project.notes[0].attach_u = MIN_ATTACH;
+    file.project.notes[0].attach_v = MAX_ATTACH;
+    file.project.notes[0].offset_x = 0.0;
+    file.project.notes[0].offset_y = 0.0;
+    validate_project_file(&file).expect("legacy location attachment must validate");
+    let loaded = file
+        .to_domain()
+        .expect("legacy location attachment must map");
+    assert_eq!(
+        loaded.project.notes[0].attachment,
+        Some(NoteAttachment::Location {
+            location_id: LocationId::from("loc-pass"),
+            u: MIN_ATTACH,
+            v: MAX_ATTACH,
+        })
+    );
+
+    // from_domain: attachedTo=locationId, attachU/V, без offsetX/offsetY.
+    let dto = ProjectFile::from_domain(&loaded.project, &loaded.assets, None)
+        .expect("from_domain must succeed");
+    let note = &dto.project.notes[0];
+    assert_eq!(note.attached_to.as_deref(), Some("loc-pass"));
+    assert_eq!(note.attach_u, MIN_ATTACH);
+    assert_eq!(note.attach_v, MAX_ATTACH);
+    assert_eq!(note.offset_x, 0.0);
+    assert_eq!(note.offset_y, 0.0);
+    let value = serde_json::to_value(&dto).expect("DTO must serialize");
+    let note_json = &value["project"]["notes"][0];
+    assert_eq!(note_json["attachedTo"], json!("loc-pass"));
+    assert_eq!(note_json["attachU"], json!(-2.0_f32));
+    assert_eq!(note_json["attachV"], json!(3.0_f32));
+    assert!(note_json.get("offsetX").is_none());
+    assert!(note_json.get("offsetY").is_none());
+    assert!(
+        note_json.get("attachment").is_none(),
+        "wire format stays flat"
+    );
+
+    let restored: ProjectFile = serde_json::from_value(value).expect("DTO JSON must roundtrip");
+    assert_eq!(restored, dto);
+    let restored_loaded = restored.to_domain().expect("restored DTO must map");
+    assert_eq!(
+        restored_loaded.project.notes[0].attachment,
+        loaded.project.notes[0].attachment
+    );
+
+    // Нулевые attachU/V опускаются в JSON, но читаются как Location { u: 0, v: 0 }.
+    let mut zero_file = valid_file();
+    zero_file.project.notes[0].attach_u = 0.0;
+    zero_file.project.notes[0].attach_v = 0.0;
+    validate_project_file(&zero_file).expect("zero location attachment must validate");
+    let zero_loaded = zero_file
+        .to_domain()
+        .expect("zero location attachment must map");
+    assert_eq!(
+        zero_loaded.project.notes[0].attachment,
+        Some(NoteAttachment::Location {
+            location_id: LocationId::from("loc-pass"),
+            u: 0.0,
+            v: 0.0,
+        })
+    );
+    let zero_dto = ProjectFile::from_domain(&zero_loaded.project, &zero_loaded.assets, None)
+        .expect("from_domain must succeed");
+    let zero_value = serde_json::to_value(&zero_dto).expect("zero DTO must serialize");
+    let zero_note = &zero_value["project"]["notes"][0];
+    assert_eq!(zero_note["attachedTo"], json!("loc-pass"));
+    assert!(
+        zero_note.get("attachU").is_none(),
+        "zero attachU must be omitted: {zero_note}"
+    );
+    assert!(
+        zero_note.get("attachV").is_none(),
+        "zero attachV must be omitted: {zero_note}"
+    );
+    assert_eq!(
+        zero_dto
+            .to_domain()
+            .expect("zero DTO must map")
+            .project
+            .notes[0]
+            .attachment,
+        zero_loaded.project.notes[0].attachment
+    );
+
+    // Legacy JSON без offsetX/offsetY читается и сохраняет attachU/V.
+    let mut legacy_value = serde_json::to_value(&file).expect("legacy DTO must serialize");
+    {
+        let note_object = legacy_value["project"]["notes"][0]
+            .as_object_mut()
+            .expect("note must be an object");
+        note_object.remove("offsetX");
+        note_object.remove("offsetY");
+    }
+    let legacy_file: ProjectFile =
+        serde_json::from_value(legacy_value).expect("legacy JSON must parse");
+    let legacy_loaded = legacy_file.to_domain().expect("legacy JSON must map");
+    assert_eq!(
+        legacy_loaded.project.notes[0].attachment,
+        loaded.project.notes[0].attachment
+    );
+}
+
+#[test]
+fn anchor_target_roundtrip_writes_id_and_offsets_only() {
+    let mut file = valid_file();
+    file.project.notes[0].attached_to = Some("pin-a".to_owned());
+    file.project.notes[0].attach_u = 0.0;
+    file.project.notes[0].attach_v = 0.0;
+    file.project.notes[0].offset_x = 12.5;
+    file.project.notes[0].offset_y = -7.25;
+    validate_project_file(&file).expect("anchor attachment must validate");
+    let loaded = file.to_domain().expect("anchor attachment must map");
+    assert_eq!(
+        loaded.project.notes[0].attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-a"),
+            offset_x: 12.5,
+            offset_y: -7.25,
+        })
+    );
+
+    let dto = ProjectFile::from_domain(&loaded.project, &loaded.assets, None)
+        .expect("from_domain must succeed");
+    let note = &dto.project.notes[0];
+    assert_eq!(note.attached_to.as_deref(), Some("pin-a"));
+    assert_eq!(note.offset_x, 12.5);
+    assert_eq!(note.offset_y, -7.25);
+    assert_eq!(note.attach_u, 0.0);
+    assert_eq!(note.attach_v, 0.0);
+    let value = serde_json::to_value(&dto).expect("DTO must serialize");
+    let note_json = &value["project"]["notes"][0];
+    assert_eq!(note_json["attachedTo"], json!("pin-a"));
+    assert_eq!(note_json["offsetX"], json!(12.5_f32));
+    assert_eq!(note_json["offsetY"], json!(-7.25_f32));
+    assert!(
+        note_json.get("attachU").is_none(),
+        "Anchor target must not write attachU: {note_json}"
+    );
+    assert!(
+        note_json.get("attachV").is_none(),
+        "Anchor target must not write attachV: {note_json}"
+    );
+    assert!(note_json.get("offset_x").is_none());
+    assert!(note_json.get("offset_y").is_none());
+
+    let restored: ProjectFile = serde_json::from_value(value).expect("DTO JSON must roundtrip");
+    assert_eq!(restored, dto);
+    assert_eq!(
+        restored
+            .to_domain()
+            .expect("restored DTO must map")
+            .project
+            .notes[0]
+            .attachment,
+        loaded.project.notes[0].attachment
+    );
+
+    // Нулевые offsetX/offsetY опускаются в JSON и читаются как Anchor { 0, 0 }.
+    let mut zero_file = valid_file();
+    zero_file.project.notes[0].attached_to = Some("pin-a".to_owned());
+    zero_file.project.notes[0].attach_u = 0.0;
+    zero_file.project.notes[0].attach_v = 0.0;
+    zero_file.project.notes[0].offset_x = 0.0;
+    zero_file.project.notes[0].offset_y = 0.0;
+    let zero_loaded = zero_file
+        .to_domain()
+        .expect("zero anchor attachment must map");
+    assert_eq!(
+        zero_loaded.project.notes[0].attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-a"),
+            offset_x: 0.0,
+            offset_y: 0.0,
+        })
+    );
+    let zero_dto = ProjectFile::from_domain(&zero_loaded.project, &zero_loaded.assets, None)
+        .expect("from_domain must succeed");
+    let zero_value = serde_json::to_value(&zero_dto).expect("zero anchor DTO must serialize");
+    let zero_note = &zero_value["project"]["notes"][0];
+    assert_eq!(zero_note["attachedTo"], json!("pin-a"));
+    assert!(zero_note.get("offsetX").is_none());
+    assert!(zero_note.get("offsetY").is_none());
+    assert!(zero_note.get("attachU").is_none());
+    assert!(zero_note.get("attachV").is_none());
+}
+
+#[test]
+fn path_and_group_targets_roundtrip_without_coordinates() {
+    for (target_id, expected) in [
+        (
+            "way-salt",
+            NoteAttachment::Path {
+                path_id: PathId::from("way-salt"),
+            },
+        ),
+        (
+            "grp-north",
+            NoteAttachment::Group {
+                group_id: GroupId::from("grp-north"),
+            },
+        ),
+    ] {
+        let mut file = valid_file();
+        // Даже если во входном DTO остались координаты, цель Path/Group их не использует.
+        file.project.notes[0].attached_to = Some(target_id.to_owned());
+        file.project.notes[0].attach_u = 0.5;
+        file.project.notes[0].attach_v = -0.5;
+        file.project.notes[0].offset_x = 99.0;
+        file.project.notes[0].offset_y = -99.0;
+        validate_project_file(&file)
+            .expect("Path/Group attachment with stale coordinates must validate");
+        let loaded = file.to_domain().expect("Path/Group attachment must map");
+        assert_eq!(loaded.project.notes[0].attachment, Some(expected.clone()));
+
+        let dto = ProjectFile::from_domain(&loaded.project, &loaded.assets, None)
+            .expect("from_domain must succeed");
+        let note = &dto.project.notes[0];
+        assert_eq!(note.attached_to.as_deref(), Some(target_id));
+        assert_eq!(note.attach_u, 0.0);
+        assert_eq!(note.attach_v, 0.0);
+        assert_eq!(note.offset_x, 0.0);
+        assert_eq!(note.offset_y, 0.0);
+        let value = serde_json::to_value(&dto).expect("DTO must serialize");
+        let note_json = &value["project"]["notes"][0];
+        assert_eq!(note_json["attachedTo"], json!(target_id));
+        for key in ["attachU", "attachV", "offsetX", "offsetY"] {
+            assert!(
+                note_json.get(key).is_none(),
+                "{target_id}: {key} must not be written for Path/Group target: {note_json}"
+            );
+        }
+        let restored: ProjectFile = serde_json::from_value(value).expect("DTO JSON must roundtrip");
+        assert_eq!(restored, dto);
+        assert_eq!(
+            restored
+                .to_domain()
+                .expect("restored must map")
+                .project
+                .notes[0]
+                .attachment,
+            Some(expected.clone())
+        );
+    }
+}
+
+#[test]
+fn validation_rejects_invalid_note_attachment_targets_and_coordinates() {
+    // Неизвестный attachedTo (включая ID заметки — заметка не может быть целью) отклоняется.
+    for missing in ["missing", "note-rumor", "asset-pass"] {
+        let mut file = valid_file();
+        file.project.notes[0].attached_to = Some(missing.to_owned());
+        let error = expect_error(&file);
+        assert!(
+            matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == missing),
+            "target {missing:?}: {error:?}"
+        );
+        let error = file
+            .to_domain()
+            .expect_err("to_domain must reject unknown attachment target");
+        assert!(
+            matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == missing),
+            "to_domain target {missing:?}: {error:?}"
+        );
+    }
+
+    // Ссылка на ID другой заметки отклоняется как цель чужого типа.
+    let mut file = valid_file();
+    file.project.notes.push(free_note("note-second"));
+    file.project.notes[1].attached_to = Some("note-rumor".to_owned());
+    let error = expect_error(&file);
+    assert!(
+        matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == "note-rumor"),
+        "{error:?}"
+    );
+
+    // attachU/V вне диапазона отклоняются (в том числе для привязки к точке).
+    for (field, attach_u, attach_v) in [
+        ("notes.attachU", MIN_ATTACH - 0.01, 0.0),
+        ("notes.attachU", MAX_ATTACH + 0.01, 0.0),
+        ("notes.attachV", 0.0, MIN_ATTACH - 0.01),
+        ("notes.attachV", 0.0, MAX_ATTACH + 0.01),
+    ] {
+        let mut file = valid_file();
+        file.project.notes[0].attached_to = Some("pin-a".to_owned());
+        file.project.notes[0].attach_u = attach_u;
+        file.project.notes[0].attach_v = attach_v;
+        let error = expect_error(&file);
+        assert!(
+            matches!(&error, LoadError::OutOfRange { field: actual, .. } if actual.as_str() == field),
+            "attach_u={attach_u}, attach_v={attach_v}: {error:?}"
+        );
+    }
+
+    // offsetX/offsetY должны быть конечными.
+    for (field, offset_x, offset_y) in [
+        ("notes.offsetX", f32::NAN, 0.0),
+        ("notes.offsetX", f32::INFINITY, 0.0),
+        ("notes.offsetX", f32::NEG_INFINITY, 0.0),
+        ("notes.offsetY", 0.0, f32::NAN),
+        ("notes.offsetY", 0.0, f32::INFINITY),
+        ("notes.offsetY", 0.0, f32::NEG_INFINITY),
+    ] {
+        let mut file = valid_file();
+        file.project.notes[0].attached_to = Some("pin-a".to_owned());
+        file.project.notes[0].offset_x = offset_x;
+        file.project.notes[0].offset_y = offset_y;
+        let error = expect_error(&file);
+        assert!(
+            matches!(&error, LoadError::InvalidNumber { field: actual, .. } if actual.as_str() == field),
+            "offset_x={offset_x}, offset_y={offset_y}: {error:?}"
+        );
+    }
+
+    // Явный null attachedTo валиден и даёт None.
+    let mut file = valid_file();
+    file.project.notes[0].attached_to = None;
+    file.project.notes[0].offset_x = 0.0;
+    file.project.notes[0].offset_y = 0.0;
+    validate_project_file(&file).expect("null attachedTo must validate");
+    let loaded = file.to_domain().expect("null attachedTo must map");
+    assert_eq!(loaded.project.notes[0].attachment, None);
 }

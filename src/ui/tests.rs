@@ -25,7 +25,7 @@ use crate::demo::{
 };
 use crate::geometry::{MAX_BEND, MIN_BEND};
 use crate::model::*;
-use crate::routes::{Route, RouteError, RouteLeg};
+use crate::routes::{Route, RouteError, RouteLeg, RouteNodeId};
 use crate::theme::{
     BUTTON_HEIGHT, DENSE_ROW_HEIGHT, FIELD_HEIGHT, FontRole, InspectorDensity, LEDGER_HEIGHT,
     palette,
@@ -228,18 +228,29 @@ fn default_route_state() -> RouteDialogState {
 
 fn route_state(from: &str, to: &str) -> RouteDialogState {
     let mut state = default_route_state();
-    state.from = Some(LocationId::from(from));
-    state.to = Some(LocationId::from(to));
+    state.mode = RouteNodeMode::Locations;
+    state.from = Some(RouteNodeId::Location(LocationId::from(from)));
+    state.to = Some(RouteNodeId::Location(LocationId::from(to)));
+    state
+}
+
+fn point_route_state(from: &str, to: &str) -> RouteDialogState {
+    let mut state = default_route_state();
+    state.mode = RouteNodeMode::Points;
+    state.from = Some(RouteNodeId::Anchor(AnchorId::from(from)));
+    state.to = Some(RouteNodeId::Anchor(AnchorId::from(to)));
     state
 }
 
 fn sample_route() -> Route {
     Route {
-        from: LocationId::from(DEMO_PASS_ID),
-        to: LocationId::from(DEMO_OBSERVATORY_ID),
+        from: RouteNodeId::Location(LocationId::from(DEMO_PASS_ID)),
+        to: RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID)),
         total_hours: 48.0,
         legs: vec![RouteLeg {
             path_id: PathId::from(DEMO_SMUGGLERS_TRAIL_ID),
+            from: RouteNodeId::Location(LocationId::from(DEMO_PASS_ID)),
+            to: RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID)),
             from_location: LocationId::from(DEMO_PASS_ID),
             to_location: LocationId::from(DEMO_OBSERVATORY_ID),
             hours: 48.0,
@@ -255,6 +266,13 @@ fn route_dialog_state_default_is_open_on_routes_tab_without_results() {
     assert_eq!(state.tab, RouteTab::Routes);
     assert_eq!(RouteTab::default(), RouteTab::Routes);
     assert_ne!(RouteTab::Matrix, RouteTab::Routes);
+    assert_eq!(state.mode, RouteNodeMode::Points);
+    assert_eq!(RouteNodeMode::default(), RouteNodeMode::Points);
+    assert_eq!(
+        RouteNodeMode::ALL,
+        [RouteNodeMode::Points, RouteNodeMode::Locations]
+    );
+    assert_ne!(RouteNodeMode::Points, RouteNodeMode::Locations);
     assert_eq!(state.from, None);
     assert_eq!(state.to, None);
     assert!(state.routes.is_empty());
@@ -270,13 +288,16 @@ fn routes_empty_state_reports_each_reason_in_priority_order() {
 
     // Пустой проект важнее любых выбранных/ошибочных полей состояния.
     let mut state = route_state("loc-missing", "loc-missing");
-    state.error = Some(RouteError::UnknownSource(LocationId::from("loc-missing")));
+    state.error = Some(RouteError::UnknownSource(RouteNodeId::Location(
+        LocationId::from("loc-missing"),
+    )));
     assert_eq!(
         routes_empty_state(&empty, &state),
         Some(RoutesEmptyState::NoLocations)
     );
 
-    let state = default_route_state();
+    let mut state = default_route_state();
+    state.mode = RouteNodeMode::Locations;
     assert_eq!(
         routes_empty_state(&demo, &state),
         Some(RoutesEmptyState::IncompleteSelection)
@@ -315,7 +336,9 @@ fn routes_empty_state_reports_each_reason_in_priority_order() {
 
     // Совпадение локаций важнее ошибки и флага расчёта.
     let mut state = route_state(DEMO_PASS_ID, DEMO_PASS_ID);
-    state.error = Some(RouteError::UnknownTarget(LocationId::from("loc-x")));
+    state.error = Some(RouteError::UnknownTarget(RouteNodeId::Location(
+        LocationId::from("loc-x"),
+    )));
     state.calculated = true;
     assert_eq!(
         routes_empty_state(&demo, &state),
@@ -346,7 +369,9 @@ fn routes_empty_state_reports_each_reason_in_priority_order() {
     );
     state.routes = vec![sample_route()];
     assert_eq!(routes_empty_state(&demo, &state), None);
-    state.error = Some(RouteError::UnknownSource(LocationId::from("loc-x")));
+    state.error = Some(RouteError::UnknownSource(RouteNodeId::Location(
+        LocationId::from("loc-x"),
+    )));
     assert!(matches!(
         routes_empty_state(&demo, &state),
         Some(RoutesEmptyState::Error(_))
@@ -382,16 +407,18 @@ fn routes_empty_state_messages_are_specific_and_include_route_error() {
     }
 
     let source_id = LocationId::from("loc-x");
-    let unknown_source = RoutesEmptyState::Error(RouteError::UnknownSource(source_id));
+    let unknown_source =
+        RoutesEmptyState::Error(RouteError::UnknownSource(RouteNodeId::Location(source_id)));
     assert_eq!(
         unknown_source.message(),
-        "Не удалось рассчитать маршрут: Локация-источник «loc-x» не найдена."
+        "Не удалось рассчитать маршрут: Источник маршрута «loc-x» не найден."
     );
     let target_id = LocationId::from("loc-y");
-    let unknown_target = RoutesEmptyState::Error(RouteError::UnknownTarget(target_id));
+    let unknown_target =
+        RoutesEmptyState::Error(RouteError::UnknownTarget(RouteNodeId::Location(target_id)));
     assert_eq!(
         unknown_target.message(),
-        "Не удалось рассчитать маршрут: Локация-назначение «loc-y» не найдена."
+        "Не удалось рассчитать маршрут: Назначение маршрута «loc-y» не найдено."
     );
     let too_many = RoutesEmptyState::Error(RouteError::TooManyAlternatives {
         requested: 6,
@@ -823,15 +850,22 @@ fn route_calculator_syncs_demo_selection_without_calculating_until_requested() {
     });
     assert!(state.open);
     assert_eq!(state.tab, RouteTab::Routes);
-    assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
-    assert_eq!(state.to, Some(LocationId::from(DEMO_HARBOR_ID)));
+    assert_eq!(state.mode, RouteNodeMode::Points);
+    assert_eq!(
+        state.from,
+        Some(RouteNodeId::Anchor(AnchorId::from("pin-pass-north")))
+    );
+    assert_eq!(
+        state.to,
+        Some(RouteNodeId::Anchor(AnchorId::from("pin-pass-view")))
+    );
     assert!(!state.calculated);
     assert!(state.routes.is_empty());
     assert_eq!(state.selected, None);
     assert_eq!(state.error, None);
     assert_eq!(
         routes_empty_state(&tab.project, &state),
-        Some(RoutesEmptyState::NotCalculated)
+        Some(RoutesEmptyState::NotCalculatedPoints)
     );
     assert_eq!(tab.route_highlight, None);
     assert_eq!(tab.project, demo_project());
@@ -848,16 +882,29 @@ fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
     });
 
     assert!(state.open);
-    assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
-    assert_eq!(state.to, Some(LocationId::from(DEMO_OBSERVATORY_ID)));
+    assert_eq!(state.mode, RouteNodeMode::Locations);
+    assert_eq!(
+        state.from,
+        Some(RouteNodeId::Location(LocationId::from(DEMO_PASS_ID)))
+    );
+    assert_eq!(
+        state.to,
+        Some(RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID)))
+    );
     assert!(state.calculated);
     assert_eq!(state.error, None);
     assert_eq!(state.routes.len(), 2);
     assert!(state.routes.len() <= MAX_ROUTE_ALTERNATIVES);
 
     let first = &state.routes[0];
-    assert_eq!(first.from, LocationId::from(DEMO_PASS_ID));
-    assert_eq!(first.to, LocationId::from(DEMO_OBSERVATORY_ID));
+    assert_eq!(
+        first.from,
+        RouteNodeId::Location(LocationId::from(DEMO_PASS_ID))
+    );
+    assert_eq!(
+        first.to,
+        RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID))
+    );
     assert_close(first.total_hours, 48.0);
     assert_eq!(first.legs.len(), 1);
     assert_eq!(
@@ -865,6 +912,14 @@ fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
         vec![PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]
     );
     assert_eq!(first.legs[0].path_id, PathId::from(DEMO_SMUGGLERS_TRAIL_ID));
+    assert_eq!(
+        first.legs[0].from,
+        RouteNodeId::Location(LocationId::from(DEMO_PASS_ID))
+    );
+    assert_eq!(
+        first.legs[0].to,
+        RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID))
+    );
     assert_eq!(first.legs[0].from_location, LocationId::from(DEMO_PASS_ID));
     assert_eq!(
         first.legs[0].to_location,
@@ -873,8 +928,14 @@ fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
     assert_close(first.legs[0].hours, 48.0);
 
     let second = &state.routes[1];
-    assert_eq!(second.from, LocationId::from(DEMO_PASS_ID));
-    assert_eq!(second.to, LocationId::from(DEMO_OBSERVATORY_ID));
+    assert_eq!(
+        second.from,
+        RouteNodeId::Location(LocationId::from(DEMO_PASS_ID))
+    );
+    assert_eq!(
+        second.to,
+        RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID))
+    );
     assert_close(second.total_hours, 80.0);
     assert_eq!(second.legs.len(), 2);
     assert_eq!(
@@ -885,12 +946,28 @@ fn route_calculator_calculates_demo_routes_and_highlights_first_alternative() {
         ]
     );
     assert_eq!(second.legs[0].path_id, PathId::from(DEMO_SALT_ROAD_ID));
+    assert_eq!(
+        second.legs[0].from,
+        RouteNodeId::Location(LocationId::from(DEMO_PASS_ID))
+    );
+    assert_eq!(
+        second.legs[0].to,
+        RouteNodeId::Location(LocationId::from(DEMO_HARBOR_ID))
+    );
     assert_eq!(second.legs[0].from_location, LocationId::from(DEMO_PASS_ID));
     assert_eq!(second.legs[0].to_location, LocationId::from(DEMO_HARBOR_ID));
     assert_close(second.legs[0].hours, 72.0);
     assert_eq!(
         second.legs[1].path_id,
         PathId::from(DEMO_FORGOTTEN_TRAIL_ID)
+    );
+    assert_eq!(
+        second.legs[1].from,
+        RouteNodeId::Location(LocationId::from(DEMO_HARBOR_ID))
+    );
+    assert_eq!(
+        second.legs[1].to,
+        RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID))
     );
     assert_eq!(
         second.legs[1].from_location,
@@ -1017,12 +1094,20 @@ fn route_calculator_with_single_location_shows_incomplete_selection_state() {
     tab.project.groups.clear();
 
     let mut state = default_route_state();
+    state.mode = RouteNodeMode::Locations;
     run_ui_cleared(&ctx, screen_input(), |ui| {
         show_route_calculator(ui.ctx(), &mut state, &mut tab);
     });
     assert!(state.open);
-    assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
-    assert_eq!(state.to, Some(LocationId::from(DEMO_PASS_ID)));
+    assert_eq!(state.mode, RouteNodeMode::Locations);
+    assert_eq!(
+        state.from,
+        Some(RouteNodeId::Location(LocationId::from(DEMO_PASS_ID)))
+    );
+    assert_eq!(
+        state.to,
+        Some(RouteNodeId::Location(LocationId::from(DEMO_PASS_ID)))
+    );
     assert!(!state.calculated);
     assert!(state.routes.is_empty());
     assert_eq!(
@@ -1053,7 +1138,7 @@ fn route_calculator_renders_error_state_without_recalculating() {
     run_ui_cleared(&ctx, screen_input(), |ui| {
         show_route_calculator(ui.ctx(), &mut state, &mut tab);
     });
-    let error = RouteError::UnknownSource(LocationId::from("loc-missing"));
+    let error = RouteError::UnknownSource(RouteNodeId::Location(LocationId::from("loc-missing")));
     state.error = Some(error.clone());
     run_ui_cleared(&ctx, screen_input(), |ui| {
         show_route_calculator(ui.ctx(), &mut state, &mut tab);
@@ -1077,12 +1162,15 @@ fn route_calculator_closed_state_clears_highlight_and_skips_sync() {
     tab.set_route_highlight([PathId::from(DEMO_SALT_ROAD_ID)]);
     let mut state = default_route_state();
     state.open = false;
-    state.from = Some(LocationId::from("loc-unknown"));
+    state.from = Some(RouteNodeId::Location(LocationId::from("loc-unknown")));
     run_ui_cleared(&ctx, screen_input(), |ui| {
         show_route_calculator(ui.ctx(), &mut state, &mut tab);
     });
     assert!(!state.open);
-    assert_eq!(state.from, Some(LocationId::from("loc-unknown")));
+    assert_eq!(
+        state.from,
+        Some(RouteNodeId::Location(LocationId::from("loc-unknown")))
+    );
     assert_eq!(state.to, None);
     assert!(state.routes.is_empty());
     assert!(!state.calculated);
@@ -1250,6 +1338,7 @@ fn large_project(location_count: usize) -> Project {
                 name: format!("Точка {}", anchor_index + 1),
                 u: 0.2 + 0.2 * anchor_index as f32,
                 v: 0.25 + 0.15 * (anchor_index % 2) as f32,
+                size: None,
             })
             .collect();
         location.group_id = if index < 20 {
@@ -1265,7 +1354,7 @@ fn large_project(location_count: usize) -> Project {
             _ => NoteTone::Wine,
         };
         let attachment = if index == 0 {
-            Some(NoteAttachment {
+            Some(NoteAttachment::Location {
                 location_id: LocationId::from("loc-many-00"),
                 u: 0.1,
                 v: 0.2,
@@ -2276,6 +2365,7 @@ fn route_calculator_matrix_wheel_scrolls_horizontally_with_shift_and_vertically_
     let expected_project = large_project(24);
     let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
     let mut state = default_route_state();
+    state.mode = RouteNodeMode::Locations;
     state.tab = RouteTab::Matrix;
     // Первый кадр Window — sizing pass, затем fade-in (animation_time = 0.2 c);
     // продвигаем время, чтобы к третьему кадру непрозрачность стала 1.0.
@@ -3923,6 +4013,7 @@ mod task11_ui_tests {
             shortcuts_open: false,
             about_open: false,
             show_hidden: false,
+            show_anchor_names: false,
             search_open: false,
             settings_open: false,
             export_open: false,
@@ -3996,6 +4087,7 @@ fn route_calculator_matrix_scrollbar_drags_move_view_horizontally_and_vertically
     let expected_project = large_project(24);
     let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
     let mut state = default_route_state();
+    state.mode = RouteNodeMode::Locations;
     state.tab = RouteTab::Matrix;
     let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
     let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
@@ -5717,6 +5809,7 @@ fn qa_route_calculator_window_resizes_edges_corner_and_header_with_min_size() {
     let ctx = headless_ctx();
     let mut tab = demo_tab(TabId::new(1));
     let mut state = default_route_state();
+    state.mode = RouteNodeMode::Locations;
     let id = "gridmap_route_calculator";
     let default_w = super::route_calculator::ROUTE_CALCULATOR_DEFAULT_WIDTH;
     let default_h = super::route_calculator::ROUTE_CALCULATOR_DEFAULT_HEIGHT;
@@ -5930,6 +6023,7 @@ fn qa_route_calculator_matrix_body_is_dynamic_and_scrolls_after_resize() {
     let expected_project = large_project(24);
     let mut tab = AtlasTab::with_project(TabId::new(8), expected_project.clone());
     let mut state = default_route_state();
+    state.mode = RouteNodeMode::Locations;
     state.tab = RouteTab::Matrix;
     let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
     let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
@@ -6660,6 +6754,7 @@ mod power_features_ui_tests {
             "Вписать всё",
             "Инспектор",
             "Калькулятор маршрутов",
+            "Имена точек",
         ] {
             assert!(
                 has_text(&view.shapes, item),
@@ -6676,6 +6771,13 @@ mod power_features_ui_tests {
         assert_eq!(
             chrome_click_item(&ctx, &tabs, &state, "Показать скрытые"),
             ChromeAction::ToggleShowHidden
+        );
+
+        let ctx = headless_ctx();
+        let _ = chrome_open_menu(&ctx, &tabs, &state, "Вид", "Имена точек");
+        assert_eq!(
+            chrome_click_item(&ctx, &tabs, &state, "Имена точек"),
+            ChromeAction::ToggleAnchorNames
         );
 
         // Пустой набор вкладок: действия, требующие активной вкладки, disabled.
@@ -6714,6 +6816,21 @@ mod power_features_ui_tests {
             off, on,
             "«Показать скрытые» must look selected when show_hidden is true"
         );
+
+        // show_anchor_names отражается отметкой пункта «Имена точек».
+        let ctx_off = headless_ctx();
+        let off_state = AppUiState {
+            show_anchor_names: false,
+            ..AppUiState::default()
+        };
+        let off = menu_item_paint_signature(&ctx_off, &off_state, "Имена точек");
+        let ctx_on = headless_ctx();
+        let on_state = AppUiState::default();
+        let on = menu_item_paint_signature(&ctx_on, &on_state, "Имена точек");
+        assert_ne!(
+            off, on,
+            "«Имена точек» must look selected when show_anchor_names is true"
+        );
     }
 
     #[test]
@@ -6724,6 +6841,7 @@ mod power_features_ui_tests {
         assert!(!state.shortcuts_open);
         assert!(!state.about_open);
         assert!(!state.show_hidden);
+        assert!(state.show_anchor_names, "anchor names are shown by default");
         assert!(!state.search_open);
         assert!(!state.settings_open);
         assert!(!state.export_open);
@@ -6737,6 +6855,7 @@ mod power_features_ui_tests {
             ChromeAction::ExportPng,
             ChromeAction::OpenSettings,
             ChromeAction::ToggleShowHidden,
+            ChromeAction::ToggleAnchorNames,
         ] {
             assert!(action.is_some(), "{action:?} must be a real action");
         }
@@ -8684,10 +8803,13 @@ mod power_features_ui_tests {
         run_ui_cleared(&ctx, screen_input(), |ui| {
             show_route_calculator(ui.ctx(), &mut state, &mut tab);
         });
-        assert_eq!(state.from, Some(LocationId::from(DEMO_PASS_ID)));
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Location(LocationId::from(DEMO_PASS_ID)))
+        );
         assert_eq!(
             state.to,
-            Some(LocationId::from(DEMO_HARBOR_ID)),
+            Some(RouteNodeId::Location(LocationId::from(DEMO_HARBOR_ID))),
             "hidden target must fall back to the next visible location"
         );
         assert_eq!(state.routes.len(), 1);
@@ -8721,8 +8843,14 @@ mod power_features_ui_tests {
         run_ui_cleared(&ctx, screen_input(), |ui| {
             show_route_calculator(ui.ctx(), &mut state, &mut tab);
         });
-        assert_eq!(state.from, Some(LocationId::from(DEMO_HARBOR_ID)));
-        assert_eq!(state.to, Some(LocationId::from(DEMO_OBSERVATORY_ID)));
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Location(LocationId::from(DEMO_HARBOR_ID)))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID)))
+        );
         assert_eq!(state.routes.len(), 1);
         assert_close(state.routes[0].total_hours, 8.0);
         assert_eq!(
@@ -8743,8 +8871,14 @@ mod power_features_ui_tests {
         run_ui_cleared(&ctx, screen_input(), |ui| {
             show_route_calculator(ui.ctx(), &mut state, &mut tab);
         });
-        assert_eq!(state.from, Some(LocationId::from(DEMO_HARBOR_ID)));
-        assert_eq!(state.to, Some(LocationId::from(DEMO_OBSERVATORY_ID)));
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Location(LocationId::from(DEMO_HARBOR_ID)))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Location(LocationId::from(DEMO_OBSERVATORY_ID)))
+        );
         assert_eq!(state.routes.len(), 1);
         assert_close(state.routes[0].total_hours, 8.0);
         assert_eq!(
@@ -8864,5 +8998,1815 @@ mod power_features_ui_tests {
             .expect("last_rect must be tracked on fresh context");
         assert!((last_rect.width() - rect.width()).abs() <= 1.5);
         assert!((last_rect.height() - rect.height()).abs() <= 1.5);
+    }
+
+    // ------------------------------------------------------------------
+    // QA 2027-01-02: размер якоря и цели заметок в инспекторе
+    // ------------------------------------------------------------------
+
+    fn demo_anchor<'a>(tab: &'a AtlasTab, id: &str) -> &'a Anchor {
+        tab.project
+            .locations
+            .iter()
+            .flat_map(|location| location.anchors.iter())
+            .find(|anchor| anchor.id.as_str() == id)
+            .expect("demo anchor must exist")
+    }
+
+    fn snap_anchor_size(x: f32, left: f32, right: f32) -> f32 {
+        let t = ((x - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
+        let raw = crate::model::MIN_ANCHOR_SIZE
+            + t * (crate::model::MAX_ANCHOR_SIZE - crate::model::MIN_ANCHOR_SIZE);
+        ((raw * 2.0).round() / 2.0)
+            .clamp(crate::model::MIN_ANCHOR_SIZE, crate::model::MAX_ANCHOR_SIZE)
+    }
+
+    #[test]
+    fn inspector_anchor_size_slider_commits_clamps_keyboard_and_resets() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        tab.selection = Selection::Anchor(AnchorId::from("pin-pass-north"));
+        let mut state = InspectorState::default();
+        let default_size = crate::theme::ANCHOR_RADIUS;
+        assert_eq!(default_size, 10.0);
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, None);
+
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        for expected in [
+            "Точка привязки",
+            "Размер точки",
+            "Радиус маркера",
+            "Текущий размер: стандартный (10 px)",
+            "Сбросить",
+        ] {
+            assert!(
+                has_text(&frame.shapes, expected),
+                "anchor size section must paint «{expected}»"
+            );
+        }
+        assert!(has_text_containing(&frame.shapes, "от 4 до 32 px"));
+        let (left, right) = slider_track(&frame.shapes);
+        assert!(right.x > left.x + 40.0, "anchor slider track must be wide");
+        let y = left.y;
+
+        let _ = click_inspector(&ctx, pos2(left.x, y), &mut tab, &mut state);
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(4.0));
+        assert_eq!(
+            tab.history.undo_len(),
+            1,
+            "slider click records one history entry"
+        );
+
+        let mid_x = left.x + (right.x - left.x) * 0.5;
+        let _ = click_inspector(&ctx, pos2(mid_x, y), &mut tab, &mut state);
+        let mid_expected = snap_anchor_size(mid_x, left.x, right.x);
+        assert_eq!(mid_expected, 18.0);
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(mid_expected));
+        assert_eq!(tab.history.undo_len(), 2);
+
+        // Клавиатура: после клика ползунок в фокусе, стрелки меняют шаг 0.5.
+        let _ = inspector_frame(
+            &ctx,
+            raw_events_tall(vec![key_event(Key::ArrowRight, Modifiers::NONE)]),
+            &mut tab,
+            &mut state,
+        );
+        assert_eq!(
+            demo_anchor(&tab, "pin-pass-north").size,
+            Some(mid_expected + 0.5)
+        );
+        assert_eq!(tab.history.undo_len(), 3);
+        let _ = inspector_frame(
+            &ctx,
+            raw_events_tall(vec![key_event(Key::ArrowLeft, Modifiers::NONE)]),
+            &mut tab,
+            &mut state,
+        );
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(mid_expected));
+        assert_eq!(tab.history.undo_len(), 4);
+
+        let _ = click_inspector(&ctx, pos2(right.x, y), &mut tab, &mut state);
+        assert_eq!(
+            demo_anchor(&tab, "pin-pass-north").size,
+            Some(crate::model::MAX_ANCHOR_SIZE)
+        );
+        assert_eq!(tab.history.undo_len(), 5);
+        let _ = click_inspector(&ctx, pos2(left.x, y), &mut tab, &mut state);
+        assert_eq!(
+            demo_anchor(&tab, "pin-pass-north").size,
+            Some(crate::model::MIN_ANCHOR_SIZE)
+        );
+        assert_eq!(tab.history.undo_len(), 6);
+
+        // Перетаскивание: значение фиксируется одной записью истории при отпускании.
+        let _ = click_inspector(&ctx, pos2(mid_x, y), &mut tab, &mut state);
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(mid_expected));
+        assert_eq!(tab.history.undo_len(), 7);
+        let target_x = left.x + (right.x - left.x) * 0.75;
+        let target_expected = snap_anchor_size(target_x, left.x, right.x);
+        assert_eq!(target_expected, 25.0);
+        let _ = inspector_frame(
+            &ctx,
+            raw_events_tall(vec![
+                Event::PointerMoved(pos2(mid_x, y)),
+                pointer_button_event(pos2(mid_x, y), true),
+            ]),
+            &mut tab,
+            &mut state,
+        );
+        let _ = inspector_frame(
+            &ctx,
+            raw_events_tall(vec![Event::PointerMoved(pos2(target_x, y))]),
+            &mut tab,
+            &mut state,
+        );
+        assert_eq!(
+            demo_anchor(&tab, "pin-pass-north").size,
+            Some(mid_expected),
+            "drag must not commit before release"
+        );
+        let _ = inspector_frame(
+            &ctx,
+            raw_events_tall(vec![
+                Event::PointerMoved(pos2(target_x, y)),
+                pointer_button_event(pos2(target_x, y), false),
+            ]),
+            &mut tab,
+            &mut state,
+        );
+        assert_eq!(
+            demo_anchor(&tab, "pin-pass-north").size,
+            Some(target_expected)
+        );
+        assert_eq!(
+            tab.history.undo_len(),
+            8,
+            "drag transaction records exactly one history entry"
+        );
+
+        // «Сбросить» возвращает стандартный размер и отключается при None.
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Сбросить");
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, None);
+        assert_eq!(tab.history.undo_len(), 9);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(
+            &frame.shapes,
+            "Текущий размер: стандартный (10 px)"
+        ));
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Сбросить");
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, None);
+        assert_eq!(tab.history.undo_len(), 9, "disabled reset is a no-op");
+    }
+
+    #[test]
+    fn inspector_anchor_size_is_readonly_when_locked_or_hidden() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        let pass_id = LocationId::from(DEMO_PASS_ID);
+        {
+            let pass = tab
+                .project
+                .locations
+                .iter_mut()
+                .find(|location| location.id == pass_id)
+                .expect("pass location");
+            pass.locked = true;
+            pass.anchors[0].size = Some(20.0);
+        }
+        tab.selection = Selection::Anchor(AnchorId::from("pin-pass-north"));
+        let mut state = InspectorState::default();
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Точка заблокирована"));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Точка наследует замок локации «Старый перевал»"
+        ));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Точка заблокирована — размер нельзя менять до снятия замка."
+        ));
+        let readonly_fill = palette().input_bg_readonly;
+        let _ =
+            text_inside_field_matching(&frame.shapes, "20 px", |painted| painted == readonly_fill);
+        assert!(
+            !frame
+                .shapes
+                .iter()
+                .any(|clipped| has_horizontal_line(&clipped.shape, 4.0)),
+            "locked anchor must not render an editable size slider"
+        );
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Сбросить");
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(20.0));
+        assert_eq!(tab.history.undo_len(), 0);
+        let _ = inspector_frame(
+            &ctx,
+            raw_events_tall(vec![key_event(Key::ArrowRight, Modifiers::NONE)]),
+            &mut tab,
+            &mut state,
+        );
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(20.0));
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Скрытая локация тоже делает размер только для чтения.
+        let mut tab = demo_tab(TabId::new(1));
+        tab.project
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == DEMO_PASS_ID)
+            .expect("pass location")
+            .hidden = true;
+        tab.selection = Selection::Anchor(AnchorId::from("pin-pass-north"));
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Точка скрыта"));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Точка скрыта — размер нельзя менять, пока она скрыта.",
+        ));
+        let _ =
+            text_inside_field_matching(&frame.shapes, "10 px", |painted| painted == readonly_fill);
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Сбросить");
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, None);
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    fn has_horizontal_line(shape: &egui::Shape, width: f32) -> bool {
+        match shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                (stroke.width - width).abs() < 0.01
+                    && (points[0].y - points[1].y).abs() < 0.01
+                    && (points[0].x - points[1].x).abs() > 30.0
+            }
+            egui::Shape::Vec(children) => children
+                .iter()
+                .any(|child| has_horizontal_line(child, width)),
+            _ => false,
+        }
+    }
+
+    fn pick_note_target_option(
+        ctx: &Context,
+        tab: &mut AtlasTab,
+        state: &mut InspectorState,
+        field_text: &str,
+        option_text: &str,
+    ) {
+        let (_, before) = inspector_frame(ctx, tall_screen_input(), tab, state);
+        let baseline = count_text(&before.shapes, option_text);
+        let field = input_field_rect_for_text(&before.shapes, field_text).unwrap_or_else(|| {
+            panic!("note target combo «{field_text}» must be a rendered input field")
+        });
+        let _ = click_inside_inspector(ctx, field.center(), tab, state);
+        let mut popup_frame = None;
+        for _ in 0..8 {
+            let (_, frame) = inspector_frame(ctx, tall_screen_input(), tab, state);
+            if count_text(&frame.shapes, option_text) > baseline {
+                popup_frame = Some(frame);
+                break;
+            }
+        }
+        let popup_frame =
+            popup_frame.unwrap_or_else(|| panic!("target combo popup must paint «{option_text}»"));
+        let pos = new_text_center(&before.shapes, &popup_frame.shapes, option_text);
+        let _ = click_inside_inspector(ctx, pos, tab, state);
+    }
+
+    #[test]
+    fn inspector_note_target_type_and_object_switch_attach_and_detach() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        tab.selection = Selection::Note(NoteId::from(DEMO_RUMOR_NOTE_ID));
+        let mut state = InspectorState::default();
+        let original_x = demo_note(&tab, DEMO_RUMOR_NOTE_ID).x;
+        let original_y = demo_note(&tab, DEMO_RUMOR_NOTE_ID).y;
+
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        for expected in [
+            "Цель заметки",
+            "Тип цели",
+            "Объект",
+            "Текущая цель: Старый перевал",
+            "Отвязать",
+        ] {
+            assert!(
+                has_text_containing(&frame.shapes, expected),
+                "note target section must paint «{expected}»"
+            );
+        }
+        for kind in ["Локация", "Точка", "Путь", "Группа"] {
+            assert!(
+                has_text(&frame.shapes, kind),
+                "note target type switcher must paint «{kind}»"
+            );
+        }
+        assert!(has_text_containing(&frame.shapes, "Локальные координаты:"));
+        assert!(input_field_rect_for_text(&frame.shapes, "Старый перевал").is_some());
+
+        // Тип «Точка» -> выбор точки «Старый перевал · Северные ворота».
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Точка");
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Выберите точку"));
+        assert_eq!(
+            demo_note(&tab, DEMO_RUMOR_NOTE_ID).attachment,
+            Some(demo_project().notes[0].attachment.clone().unwrap())
+        );
+        assert_eq!(
+            tab.history.undo_len(),
+            0,
+            "type switch alone does not attach"
+        );
+        pick_note_target_option(
+            &ctx,
+            &mut tab,
+            &mut state,
+            "Выберите точку",
+            "Старый перевал · Северные ворота",
+        );
+        let note = demo_note(&tab, DEMO_RUMOR_NOTE_ID);
+        let world = crate::geometry::anchor_world_pos_by_id(
+            &tab.project,
+            &AnchorId::from("pin-pass-north"),
+        )
+        .expect("anchor world pos");
+        match note.attachment.as_ref().expect("anchor attachment") {
+            NoteAttachment::Anchor {
+                anchor_id,
+                offset_x,
+                offset_y,
+            } => {
+                assert_eq!(anchor_id.as_str(), "pin-pass-north");
+                assert_close(*offset_x, original_x - world[0]);
+                assert_close(*offset_y, original_y - world[1]);
+            }
+            other => panic!("expected Anchor attachment, got {other:?}"),
+        }
+        assert_close(note.x, original_x);
+        assert_close(note.y, original_y);
+        assert_eq!(tab.history.undo_len(), 1);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Текущая цель: Старый перевал · Северные ворота"
+        ));
+        assert!(has_text_containing(&frame.shapes, "Смещение от точки:"));
+        assert!(has_text_containing(&frame.shapes, "следует за точкой"));
+
+        // Тип «Путь» -> «Путь · Соляной тракт».
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Путь");
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Выберите путь"));
+        pick_note_target_option(
+            &ctx,
+            &mut tab,
+            &mut state,
+            "Выберите путь",
+            "Путь · Соляной тракт",
+        );
+        let note = demo_note(&tab, DEMO_RUMOR_NOTE_ID);
+        assert_eq!(
+            note.attachment,
+            Some(NoteAttachment::Path {
+                path_id: PathId::from(DEMO_SALT_ROAD_ID)
+            })
+        );
+        assert_close(note.x, original_x);
+        assert_close(note.y, original_y);
+        assert_eq!(tab.history.undo_len(), 2);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Текущая цель: Путь · Соляной тракт"
+        ));
+        assert!(has_text_containing(&frame.shapes, "остаётся на месте"));
+
+        // Тип «Группа» -> «Группа · Северный путь».
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Группа");
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Выберите группу"));
+        pick_note_target_option(
+            &ctx,
+            &mut tab,
+            &mut state,
+            "Выберите группу",
+            "Группа · Северный путь",
+        );
+        let note = demo_note(&tab, DEMO_RUMOR_NOTE_ID);
+        assert_eq!(
+            note.attachment,
+            Some(NoteAttachment::Group {
+                group_id: GroupId::from(DEMO_GROUP_ID)
+            })
+        );
+        assert_close(note.x, original_x);
+        assert_close(note.y, original_y);
+        assert_eq!(tab.history.undo_len(), 3);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Текущая цель: Группа · Северный путь"
+        ));
+        assert!(has_text_containing(&frame.shapes, "не перемещается"));
+
+        // Тип «Локация» -> «Старый перевал», координаты u/v как раньше.
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Локация");
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Выберите локацию"));
+        pick_note_target_option(
+            &ctx,
+            &mut tab,
+            &mut state,
+            "Выберите локацию",
+            "Старый перевал",
+        );
+        let note = demo_note(&tab, DEMO_RUMOR_NOTE_ID);
+        let original_attachment = demo_project().notes[0]
+            .attachment
+            .clone()
+            .expect("demo note attachment");
+        match (note.attachment.as_ref(), original_attachment) {
+            (
+                Some(NoteAttachment::Location { location_id, u, v }),
+                NoteAttachment::Location {
+                    location_id: expected_id,
+                    u: expected_u,
+                    v: expected_v,
+                },
+            ) => {
+                assert_eq!(location_id, &expected_id);
+                assert_close(*u, expected_u);
+                assert_close(*v, expected_v);
+                assert!((MIN_ATTACH..=MAX_ATTACH).contains(u));
+                assert!((MIN_ATTACH..=MAX_ATTACH).contains(v));
+            }
+            other => panic!("expected Location attachment, got {other:?}"),
+        }
+        assert_close(note.x, original_x);
+        assert_close(note.y, original_y);
+        assert_eq!(tab.history.undo_len(), 4);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Текущая цель: Старый перевал"
+        ));
+        assert!(has_text_containing(&frame.shapes, "Локальные координаты:"));
+
+        // «Отвязать» сохраняет позицию заметки.
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Отвязать");
+        let note = demo_note(&tab, DEMO_RUMOR_NOTE_ID);
+        assert_eq!(note.attachment, None);
+        assert_close(note.x, original_x);
+        assert_close(note.y, original_y);
+        assert_eq!(tab.history.undo_len(), 5);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Свободная заметка. Выберите тип и объект"
+        ));
+        assert!(!has_text(&frame.shapes, "Отвязать"));
+    }
+
+    #[test]
+    fn inspector_locked_note_target_is_readonly_and_ignores_detach() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        let note_id = NoteId::from(DEMO_RUMOR_NOTE_ID);
+        let original_attachment = demo_note(&tab, DEMO_RUMOR_NOTE_ID)
+            .attachment
+            .clone()
+            .expect("demo note attachment");
+        tab.project
+            .notes
+            .iter_mut()
+            .find(|note| note.id == note_id)
+            .expect("rumor note")
+            .locked = true;
+        tab.selection = Selection::Note(note_id.clone());
+        let mut state = InspectorState::default();
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Объект заблокирован"));
+        assert!(has_text(&frame.shapes, "Цель заметки"));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Заметка заблокирована — цель нельзя изменить до снятия замка."
+        ));
+        let readonly_fill = palette().input_bg_readonly;
+        let _ = text_inside_field_matching(&frame.shapes, "Локация", |painted| {
+            painted == readonly_fill
+        });
+        let _ =
+            text_inside_field_matching(&frame.shapes, "Старый перевал", |painted| {
+                painted == readonly_fill
+            });
+        assert!(input_field_rect_for_text(&frame.shapes, "Старый перевал").is_none());
+        // Заблокированная кнопка «Отвязать» не меняет привязку и историю.
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Отвязать");
+        assert_eq!(
+            demo_note(&tab, DEMO_RUMOR_NOTE_ID).attachment,
+            Some(original_attachment)
+        );
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Свободная заблокированная заметка показывает «Не привязана» и подсказку.
+        let mut tab = demo_tab(TabId::new(1));
+        let secret_id = NoteId::from(DEMO_SECRET_NOTE_ID);
+        tab.project
+            .notes
+            .iter_mut()
+            .find(|note| note.id == secret_id)
+            .expect("secret note")
+            .locked = true;
+        tab.selection = Selection::Note(secret_id);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        let _ = text_inside_field_matching(&frame.shapes, "Не привязана", |painted| {
+            painted == readonly_fill
+        });
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Свободная заметка. Заметка заблокирована — привязка недоступна до снятия замка."
+        ));
+        assert!(!has_text(&frame.shapes, "Отвязать"));
+        assert_eq!(demo_note(&tab, DEMO_SECRET_NOTE_ID).attachment, None);
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    // ------------------------------------------------------------------
+    // QA 2027-01-02: welcome screen, пустые chrome/top bar, имена точек
+    // ------------------------------------------------------------------
+
+    fn welcome_frame(ctx: &Context, input: RawInput) -> (WelcomeAction, FrameOutput) {
+        run_ui_frame(ctx, input, show_welcome_screen)
+    }
+
+    fn welcome_click(ctx: &Context, pos: Pos2) -> Vec<WelcomeAction> {
+        let mut results = Vec::new();
+        for events in [
+            vec![Event::PointerMoved(pos)],
+            vec![Event::PointerMoved(pos), pointer_button_event(pos, true)],
+            vec![Event::PointerMoved(pos), pointer_button_event(pos, false)],
+            Vec::new(),
+        ] {
+            let mut input = screen_input();
+            input.events = events;
+            let (action, _) = welcome_frame(ctx, input);
+            results.push(action);
+        }
+        results
+    }
+
+    fn welcome_full_frame(
+        ctx: &Context,
+        input: RawInput,
+    ) -> (WelcomeAction, Vec<(egui::accesskit::Role, String)>) {
+        let mut action = WelcomeAction::None;
+        let mut output = ctx.run_ui(input, |ui| {
+            action = show_welcome_screen(ui);
+        });
+        let labels = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .map(|update| {
+                update
+                    .nodes
+                    .into_iter()
+                    .filter_map(|(_, node)| {
+                        node.label().map(|label| (node.role(), label.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        output.textures_delta.clear();
+        (action, labels)
+    }
+
+    #[test]
+    fn welcome_screen_buttons_click_keyboard_and_accesskit() {
+        let ctx = headless_ctx();
+        let (action, frame) = welcome_frame(&ctx, screen_input());
+        assert_eq!(action, WelcomeAction::None);
+        assert_eq!(WelcomeAction::default(), WelcomeAction::None);
+        assert!(has_text(&frame.shapes, "Атлас Мастера"));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Создайте новый атлас или откройте демо-атлас"
+        ));
+        let new_pos = text_center(&frame.shapes, "Новый атлас");
+        let test_pos = text_center(&frame.shapes, "Тест");
+        assert!(new_pos.x < test_pos.x, "primary button must be on the left");
+
+        // Клик по «Новый атлас» и повторная активация Enter/Space на фокусе.
+        let results = welcome_click(&ctx, new_pos);
+        assert!(results.contains(&WelcomeAction::NewAtlas), "{results:?}");
+        assert_eq!(results.last(), Some(&WelcomeAction::None));
+        let (_, focused_frame) = welcome_frame(&ctx, screen_input());
+        assert!(
+            qa_focus_ring_rects(&focused_frame.shapes)
+                .iter()
+                .any(|rect| rect.contains(new_pos)),
+            "clicked welcome button must paint a focus ring"
+        );
+        let (action, _) = welcome_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::Enter, Modifiers::NONE)]),
+        );
+        assert_eq!(
+            action,
+            WelcomeAction::NewAtlas,
+            "Enter activates focused primary button"
+        );
+        let (action, _) = welcome_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::Space, Modifiers::NONE)]),
+        );
+        assert_eq!(
+            action,
+            WelcomeAction::NewAtlas,
+            "Space activates focused primary button"
+        );
+
+        // Клик по «Тест» и активация с клавиатуры.
+        let ctx = headless_ctx();
+        let _ = welcome_frame(&ctx, screen_input());
+        let results = welcome_click(&ctx, test_pos);
+        assert!(results.contains(&WelcomeAction::OpenTest), "{results:?}");
+        assert_eq!(results.last(), Some(&WelcomeAction::None));
+        let (action, _) = welcome_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::Enter, Modifiers::NONE)]),
+        );
+        assert_eq!(
+            action,
+            WelcomeAction::OpenTest,
+            "Enter activates focused test button"
+        );
+        let (action, _) = welcome_frame(
+            &ctx,
+            input_with_events(vec![key_event(Key::Space, Modifiers::NONE)]),
+        );
+        assert_eq!(
+            action,
+            WelcomeAction::OpenTest,
+            "Space activates focused test button"
+        );
+
+        // AccessKit: обе кнопки представлены как Button с подписями.
+        let ctx = headless_ctx();
+        ctx.enable_accesskit();
+        let (action, labels) = welcome_full_frame(&ctx, screen_input());
+        assert_eq!(action, WelcomeAction::None);
+        for label in ["Новый атлас", "Тест"] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|(role, text)| *role == egui::accesskit::Role::Button && text == label),
+                "AccessKit must expose button «{label}»: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_top_bar_and_chrome_render_without_active_tab() {
+        let ctx = headless_ctx();
+        let tabs = TabSet::new();
+        let state = AppUiState::default();
+        for _ in 0..2 {
+            let _ = run_ui_cleared(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+        }
+        let (action, frame) =
+            run_ui_frame(&ctx, screen_input(), |ui| window_chrome(ui, &tabs, &state));
+        assert_eq!(action, ChromeAction::None);
+        for label in ["Файл", "Вид", "Репозиторий", "Справка"] {
+            assert!(has_text(&frame.shapes, label));
+        }
+        // «+» остаётся доступной и без открытых вкладок.
+        assert_eq!(
+            chrome_click(&ctx, pos2(1440.0 - 155.0, 16.0), &tabs, &state),
+            ChromeAction::NewProject
+        );
+        let (action, frame) = run_ui_frame(&ctx, screen_input(), |ui| {
+            show_top_bar(ui, &tabs, &state, None)
+        });
+        assert_eq!(action, ChromeAction::None);
+        for label in ["Нет открытых атласов", "Нет вкладок"] {
+            assert!(
+                has_text(&frame.shapes, label),
+                "empty top bar must paint «{label}»"
+            );
+        }
+        let ctx = headless_ctx();
+        let _ = chrome_open_menu(&ctx, &tabs, &state, "Файл", "Экспорт PNG…");
+        assert_eq!(
+            chrome_click_item(&ctx, &tabs, &state, "Экспорт PNG…"),
+            ChromeAction::None,
+            "export is disabled without an active tab"
+        );
+        let ctx = headless_ctx();
+        let _ = chrome_open_menu(&ctx, &tabs, &state, "Вид", "Найти…");
+        assert_eq!(
+            chrome_click_item(&ctx, &tabs, &state, "Найти…"),
+            ChromeAction::None,
+            "search is disabled without an active tab"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // QA 2027-01-02: режимы калькулятора Точки/Локации, точечная матрица
+    // ------------------------------------------------------------------
+
+    fn point_anchor(id: &str, name: &str, u: f32, v: f32) -> Anchor {
+        Anchor {
+            id: AnchorId::from(id),
+            name: name.to_owned(),
+            u,
+            v,
+            size: None,
+        }
+    }
+
+    fn point_location(id: &str, title: &str, x: f32, anchors: Vec<Anchor>) -> Location {
+        let mut location = demo_project().locations[0].clone();
+        location.id = LocationId::from(id);
+        location.title = title.to_owned();
+        location.description = format!("Описание {title}");
+        location.x = x;
+        location.y = 0.0;
+        location.width = 300.0;
+        location.aspect = 1.0;
+        location.anchors = anchors;
+        location.z_index = DEFAULT_BLOCK_Z;
+        location.group_id = None;
+        location.hidden = false;
+        location.locked = false;
+        location
+    }
+
+    fn point_path(
+        id: &str,
+        from: &str,
+        to: &str,
+        hours: f32,
+        name: &str,
+        bidirectional: bool,
+    ) -> Path {
+        let mut path = demo_project().paths[0].clone();
+        path.id = PathId::from(id);
+        path.from = AnchorId::from(from);
+        path.to = AnchorId::from(to);
+        path.name = name.to_owned();
+        path.duration = format!("{} ч", hours);
+        path.travel_hours = hours;
+        path.kind = PathKind::Road;
+        path.shape = PathShape::Curved;
+        path.routing = PathRouting::Over;
+        path.bidirectional = bidirectional;
+        path.bend = 0.0;
+        path.waypoints.clear();
+        path.description = format!("Описание {name}");
+        path.z_index = DEFAULT_PATH_Z;
+        path.hidden = false;
+        path.locked = false;
+        path
+    }
+
+    fn points_project() -> Project {
+        Project {
+            title: "Точки".to_owned(),
+            locations: vec![
+                point_location(
+                    "loc-a",
+                    "A",
+                    0.0,
+                    vec![
+                        point_anchor("pin-a1", "A1", 0.2, 0.3),
+                        point_anchor("pin-a2", "A2", 0.8, 0.7),
+                    ],
+                ),
+                point_location(
+                    "loc-b",
+                    "B",
+                    400.0,
+                    vec![point_anchor("pin-b1", "B1", 0.5, 0.5)],
+                ),
+                point_location(
+                    "loc-c",
+                    "C",
+                    800.0,
+                    vec![point_anchor("pin-c1", "C1", 0.5, 0.5)],
+                ),
+            ],
+            paths: vec![
+                point_path("path-same", "pin-a1", "pin-a2", 5.0, "Переход A", false),
+                point_path("path-ab", "pin-a1", "pin-b1", 10.0, "A-B", false),
+                point_path("path-ab-fast", "pin-a1", "pin-b1", 7.0, "A-B быстро", false),
+                point_path("path-bc", "pin-b1", "pin-c1", 20.0, "B-C", true),
+            ],
+            notes: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+
+    fn point_matrix_scroll_project(count: usize) -> Project {
+        let locations = (0..count)
+            .map(|index| {
+                point_location(
+                    &format!("loc-{index:02}"),
+                    &format!("L{:02}", index + 1),
+                    index as f32 * 320.0,
+                    vec![point_anchor(
+                        &format!("pin-s{index:02}"),
+                        &format!("A{:02}", index + 1),
+                        0.5,
+                        0.5,
+                    )],
+                )
+            })
+            .collect();
+        Project {
+            title: "Матрица точек".to_owned(),
+            locations,
+            paths: Vec::new(),
+            notes: Vec::new(),
+            groups: Vec::new(),
+        }
+    }
+
+    fn route_send(
+        ctx: &Context,
+        events: Vec<Event>,
+        state: &mut RouteDialogState,
+        tab: &mut AtlasTab,
+    ) -> FrameOutput {
+        let now = ctx.input(|input| input.time);
+        route_frame_at(ctx, now + 0.2, input_with_events(events), state, tab)
+    }
+
+    fn route_click(
+        ctx: &Context,
+        pos: Pos2,
+        state: &mut RouteDialogState,
+        tab: &mut AtlasTab,
+    ) -> FrameOutput {
+        let _ = route_send(ctx, vec![Event::PointerMoved(pos)], state, tab);
+        let _ = route_send(
+            ctx,
+            vec![Event::PointerMoved(pos), pointer_button_event(pos, true)],
+            state,
+            tab,
+        );
+        let frame = route_send(
+            ctx,
+            vec![Event::PointerMoved(pos), pointer_button_event(pos, false)],
+            state,
+            tab,
+        );
+        let _ = route_send(ctx, Vec::new(), state, tab);
+        frame
+    }
+
+    fn point_route_frame(
+        ctx: &Context,
+        state: &mut RouteDialogState,
+        tab: &mut AtlasTab,
+    ) -> FrameOutput {
+        let _ = route_send(ctx, Vec::new(), state, tab);
+        route_send(ctx, Vec::new(), state, tab)
+    }
+
+    fn point_route(
+        from: &str,
+        to: &str,
+        total_hours: f32,
+        path_id: &str,
+        from_location: &str,
+        to_location: &str,
+    ) -> Route {
+        Route {
+            from: RouteNodeId::Anchor(AnchorId::from(from)),
+            to: RouteNodeId::Anchor(AnchorId::from(to)),
+            total_hours,
+            legs: vec![RouteLeg {
+                path_id: PathId::from(path_id),
+                from: RouteNodeId::Anchor(AnchorId::from(from)),
+                to: RouteNodeId::Anchor(AnchorId::from(to)),
+                from_location: LocationId::from(from_location),
+                to_location: LocationId::from(to_location),
+                hours: total_hours,
+            }],
+        }
+    }
+
+    #[test]
+    fn route_calculator_mode_switch_resets_routes_highlight_and_recalculates() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        let mut state = point_route_state("pin-pass-view", "pin-obs-entry");
+        state.calculated = true;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(state.mode, RouteNodeMode::Points);
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 48.0);
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]))
+        );
+        for label in ["Точки", "Локации", "Маршруты", "Матрица"] {
+            assert!(
+                has_text(&frame.shapes, label),
+                "points mode must paint «{label}»"
+            );
+        }
+
+        // Переключение на «Локации» сбрасывает выбор, маршруты и подсветку.
+        let mode_x = text_center(&frame.shapes, "Локации");
+        let frame = route_click(&ctx, mode_x, &mut state, &mut tab);
+        assert_eq!(state.mode, RouteNodeMode::Locations);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Location(LocationId::from(DEMO_PASS_ID)))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Location(LocationId::from(DEMO_HARBOR_ID)))
+        );
+        assert!(!state.calculated);
+        assert!(state.routes.is_empty());
+        assert_eq!(state.selected, None);
+        assert_eq!(state.error, None);
+        assert_eq!(tab.route_highlight, None);
+        assert_eq!(
+            routes_empty_state(&tab.project, &state),
+            Some(RoutesEmptyState::NotCalculated)
+        );
+        assert!(has_text(&frame.shapes, "Старый перевал"));
+        assert!(has_text(&frame.shapes, "Северная гавань"));
+
+        // Кнопка «Рассчитать» в режиме «Локации» даёт прежний агрегированный маршрут.
+        let calculate_x = text_center(&frame.shapes, "Рассчитать");
+        let frame = route_click(&ctx, calculate_x, &mut state, &mut tab);
+        assert!(state.calculated);
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 72.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from(DEMO_SALT_ROAD_ID)]
+        );
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from(DEMO_SALT_ROAD_ID)]))
+        );
+
+        // Обратное переключение на «Точки» снова сбрасывает состояние.
+        let points_x = text_center(&frame.shapes, "Точки");
+        let _ = route_click(&ctx, points_x, &mut state, &mut tab);
+        assert_eq!(state.mode, RouteNodeMode::Points);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-pass-north")))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-pass-view")))
+        );
+        assert!(!state.calculated);
+        assert!(state.routes.is_empty());
+        assert_eq!(state.selected, None);
+        assert_eq!(state.error, None);
+        assert_eq!(tab.route_highlight, None);
+        assert_eq!(
+            routes_empty_state(&tab.project, &state),
+            Some(RoutesEmptyState::NotCalculatedPoints)
+        );
+
+        // Смена пары в режиме «Точки» пересчитывает точечный маршрут.
+        state.from = Some(RouteNodeId::Anchor(AnchorId::from("pin-pass-view")));
+        state.to = Some(RouteNodeId::Anchor(AnchorId::from("pin-obs-entry")));
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        let calculate_x = text_center(&frame.shapes, "Рассчитать");
+        let _ = route_click(&ctx, calculate_x, &mut state, &mut tab);
+        assert!(state.calculated);
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 48.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]
+        );
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from(DEMO_SMUGGLERS_TRAIL_ID)]))
+        );
+    }
+
+    #[test]
+    fn route_calculator_points_routes_same_location_parallel_bidirectional_and_hidden() {
+        // Маршрут между двумя разными точками одной локации.
+        let ctx = headless_ctx();
+        let mut tab = AtlasTab::with_project(TabId::new(1), points_project());
+        let mut state = point_route_state("pin-a1", "pin-a2");
+        state.calculated = true;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(state.error, None);
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 5.0);
+        assert_eq!(state.routes[0].path_ids(), vec![PathId::from("path-same")]);
+        assert_eq!(
+            state.routes[0].from,
+            RouteNodeId::Anchor(AnchorId::from("pin-a1"))
+        );
+        assert_eq!(
+            state.routes[0].to,
+            RouteNodeId::Anchor(AnchorId::from("pin-a2"))
+        );
+        assert_eq!(
+            state.routes[0].legs[0].from_location,
+            LocationId::from("loc-a")
+        );
+        assert_eq!(
+            state.routes[0].legs[0].to_location,
+            LocationId::from("loc-a")
+        );
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from("path-same")]))
+        );
+        assert!(has_text(&frame.shapes, "A · A1"));
+        assert!(has_text(&frame.shapes, "A · A2"));
+        assert!(has_text(&frame.shapes, "A · A1 — A · A2"));
+        assert!(has_text(&frame.shapes, "Переход A"));
+
+        // Параллельные пути: два варианта 7 и 10 ч.
+        let ctx = headless_ctx();
+        let mut tab = AtlasTab::with_project(TabId::new(1), points_project());
+        let mut state = point_route_state("pin-a1", "pin-b1");
+        state.calculated = true;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(state.routes.len(), 2);
+        assert_close(state.routes[0].total_hours, 7.0);
+        assert_close(state.routes[1].total_hours, 10.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from("path-ab-fast")]
+        );
+        assert_eq!(state.routes[1].path_ids(), vec![PathId::from("path-ab")]);
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from("path-ab-fast")]))
+        );
+        assert!(has_text(&frame.shapes, "A · A1 — B · B1"));
+        assert!(has_text(&frame.shapes, "A-B быстро"));
+
+        // Двунаправленный путь работает в обе стороны между точками.
+        for (from, to, line) in [
+            ("pin-b1", "pin-c1", "B · B1 — C · C1"),
+            ("pin-c1", "pin-b1", "C · C1 — B · B1"),
+        ] {
+            let ctx = headless_ctx();
+            let mut tab = AtlasTab::with_project(TabId::new(1), points_project());
+            let mut state = point_route_state(from, to);
+            state.calculated = true;
+            let frame = point_route_frame(&ctx, &mut state, &mut tab);
+            assert_eq!(state.routes.len(), 1);
+            assert_close(state.routes[0].total_hours, 20.0);
+            assert_eq!(state.routes[0].path_ids(), vec![PathId::from("path-bc")]);
+            assert_eq!(
+                tab.route_highlight,
+                Some(HashSet::from([PathId::from("path-bc")]))
+            );
+            assert!(
+                has_text(&frame.shapes, line),
+                "route step must show «{line}»"
+            );
+        }
+
+        // Скрытый параллельный путь исключён: остаётся только 10 ч.
+        let ctx = headless_ctx();
+        let mut project = points_project();
+        project
+            .paths
+            .iter_mut()
+            .find(|path| path.id.as_str() == "path-ab-fast")
+            .expect("fast path")
+            .hidden = true;
+        let mut tab = AtlasTab::with_project(TabId::new(1), project);
+        let mut state = point_route_state("pin-a1", "pin-b1");
+        state.calculated = true;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 10.0);
+        assert_eq!(state.routes[0].path_ids(), vec![PathId::from("path-ab")]);
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from("path-ab")]))
+        );
+        assert!(!has_text(&frame.shapes, "A-B быстро"));
+
+        // Скрытая локация исключает все её точки; выбор падает на следующую видимую.
+        let ctx = headless_ctx();
+        let mut project = points_project();
+        project
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == "loc-b")
+            .expect("loc-b")
+            .hidden = true;
+        let mut tab = AtlasTab::with_project(TabId::new(1), project);
+        let mut state = point_route_state("pin-a1", "pin-b1");
+        state.calculated = true;
+        let _ = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-a1")))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-a2"))),
+            "hidden point must fall back to the next visible point"
+        );
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 5.0);
+        assert_eq!(state.routes[0].path_ids(), vec![PathId::from("path-same")]);
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from("path-same")]))
+        );
+        state.tab = RouteTab::Matrix;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        for header in ["A · A1", "A · A2", "C · C1"] {
+            assert!(has_text(&frame.shapes, header), "missing header {header}");
+        }
+        assert!(!has_text(&frame.shapes, "B · B1"));
+        assert_eq!(count_text(&frame.shapes, "0"), 3);
+    }
+
+    #[test]
+    fn route_calculator_points_empty_states_and_messages() {
+        let cases = [
+            (
+                RoutesEmptyState::NoPoints,
+                "В видимых локациях нет точек привязки. Добавьте точки на локации — тогда калькулятор построит маршруты между ними.",
+            ),
+            (
+                RoutesEmptyState::IncompletePointSelection,
+                "Выберите, откуда и куда построить маршрут: нужны две разные точки привязки.",
+            ),
+            (
+                RoutesEmptyState::SamePoint,
+                "Откуда и куда совпадают. Выберите разные точки.",
+            ),
+            (
+                RoutesEmptyState::NotCalculatedPoints,
+                "Выберите точки и нажмите «Рассчитать» — покажем до 5 вариантов пути.",
+            ),
+            (
+                RoutesEmptyState::NoPointRoute,
+                "Маршрут не найден: из выбранной точки нет пути в нужном направлении. Проверьте направление стрелок или выберите другую пару точек.",
+            ),
+        ];
+        for (state, expected) in cases {
+            assert_eq!(state.message(), expected);
+        }
+        let unknown_anchor = RoutesEmptyState::Error(RouteError::UnknownSource(
+            RouteNodeId::Anchor(AnchorId::from("pin-x")),
+        ));
+        assert_eq!(
+            unknown_anchor.message(),
+            "Не удалось рассчитать маршрут: Источник маршрута «pin-x» не найден."
+        );
+        let unknown_target = RoutesEmptyState::Error(RouteError::UnknownTarget(
+            RouteNodeId::Anchor(AnchorId::from("pin-y")),
+        ));
+        assert_eq!(
+            unknown_target.message(),
+            "Не удалось рассчитать маршрут: Назначение маршрута «pin-y» не найдено."
+        );
+
+        let demo = demo_project();
+        let ctx = headless_ctx();
+
+        // Нет точек: NoPoints и в маршрутах, и в матрице.
+        let mut project = points_project();
+        for location in &mut project.locations {
+            location.anchors.clear();
+        }
+        project.paths.clear();
+        let mut tab = AtlasTab::with_project(TabId::new(1), project.clone());
+        let mut state = default_route_state();
+        assert_eq!(
+            routes_empty_state(&project, &state),
+            Some(RoutesEmptyState::NoPoints)
+        );
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "В видимых локациях нет точек привязки"
+        ));
+        state.tab = RouteTab::Matrix;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "В видимых локациях нет точек привязки"
+        ));
+        assert!(!has_text(&frame.shapes, "ОТКУДА \\ КУДА"));
+
+        // Одна точка: IncompletePointSelection, матрица 1×1 рисуется.
+        let mut project = points_project();
+        for location in &mut project.locations[1..] {
+            location.anchors.clear();
+        }
+        project.locations[0].anchors.truncate(1);
+        project.paths.clear();
+        let ctx = headless_ctx();
+        let mut tab = AtlasTab::with_project(TabId::new(1), project.clone());
+        let mut state = default_route_state();
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-a1")))
+        );
+        assert_eq!(state.to, state.from);
+        assert_eq!(
+            routes_empty_state(&project, &state),
+            Some(RoutesEmptyState::IncompletePointSelection)
+        );
+        assert!(has_text_containing(
+            &frame.shapes,
+            "нужны две разные точки привязки"
+        ));
+        state.tab = RouteTab::Matrix;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(has_text(&frame.shapes, "A · A1"));
+        assert!(has_text(&frame.shapes, "ОТКУДА \\ КУДА"));
+        assert_eq!(count_text(&frame.shapes, "0"), 1);
+
+        // Приоритет причин в режиме «Точки».
+        let mut state = point_route_state("pin-pass-north", "pin-pass-north");
+        state.calculated = true;
+        state.error = Some(RouteError::UnknownTarget(RouteNodeId::Anchor(
+            AnchorId::from("pin-y"),
+        )));
+        assert_eq!(
+            routes_empty_state(&demo, &state),
+            Some(RoutesEmptyState::SamePoint)
+        );
+        let mut state = point_route_state("pin-pass-north", "pin-harbor-market");
+        state.error = Some(RouteError::UnknownSource(RouteNodeId::Anchor(
+            AnchorId::from("pin-x"),
+        )));
+        assert!(matches!(
+            routes_empty_state(&demo, &state),
+            Some(RoutesEmptyState::Error(_))
+        ));
+        let mut state = point_route_state("pin-pass-north", "pin-harbor-market");
+        assert_eq!(
+            routes_empty_state(&demo, &state),
+            Some(RoutesEmptyState::NotCalculatedPoints)
+        );
+        state.calculated = true;
+        assert_eq!(
+            routes_empty_state(&demo, &state),
+            Some(RoutesEmptyState::NoPointRoute)
+        );
+        state.routes = vec![point_route(
+            "pin-pass-north",
+            "pin-harbor-market",
+            72.0,
+            DEMO_SALT_ROAD_ID,
+            DEMO_PASS_ID,
+            DEMO_HARBOR_ID,
+        )];
+        assert_eq!(routes_empty_state(&demo, &state), None);
+        // Неверный тип узла/несуществующая точка дают IncompletePointSelection.
+        let mut state = point_route_state("pin-a1", "pin-b1");
+        state.from = Some(RouteNodeId::Location(LocationId::from("loc-a")));
+        assert_eq!(
+            routes_empty_state(&points_project(), &state),
+            Some(RoutesEmptyState::IncompletePointSelection)
+        );
+        let state = point_route_state("pin-missing", "pin-b1");
+        assert_eq!(
+            routes_empty_state(&points_project(), &state),
+            Some(RoutesEmptyState::IncompletePointSelection)
+        );
+    }
+
+    #[test]
+    fn route_calculator_points_and_locations_pickers_show_labels_and_fallbacks() {
+        // Fallback имён: пустая локация → «Без названия», пустые точки → «Точка N».
+        let ctx = headless_ctx();
+        let mut project = points_project();
+        project.locations[0].title = "   ".to_owned();
+        project.locations[0].anchors[0].name.clear();
+        project.locations[0].anchors[1].name = "  ".to_owned();
+        let mut tab = AtlasTab::with_project(TabId::new(1), project);
+        let mut state = default_route_state();
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-a1")))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-a2")))
+        );
+        assert!(has_text(&frame.shapes, "Без названия · Точка 1"));
+        assert!(has_text(&frame.shapes, "Без названия · Точка 2"));
+
+        // Открываем пикер «Откуда»: видны группировка по локациям и подпись «Локация · Точка».
+        let before = frame;
+        let baseline = count_text(&before.shapes, "B · B1");
+        let field = input_field_rect_for_text(&before.shapes, "Без названия · Точка 1")
+            .expect("points from combo must be an input field");
+        let _ = route_click(&ctx, field.center(), &mut state, &mut tab);
+        let mut popup = None;
+        for _ in 0..8 {
+            let frame = route_send(&ctx, Vec::new(), &mut state, &mut tab);
+            if count_text(&frame.shapes, "B · B1") > baseline {
+                popup = Some(frame);
+                break;
+            }
+        }
+        let popup = popup.expect("points from picker popup must open");
+        assert!(has_text(&popup.shapes, "B · B1"));
+        assert!(has_text(&popup.shapes, "C · C1"));
+        assert_eq!(count_text(&popup.shapes, "Без названия · Точка 2"), 2);
+        let option = new_text_center(&before.shapes, &popup.shapes, "B · B1");
+        let _ = route_click(&ctx, option, &mut state, &mut tab);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Anchor(AnchorId::from("pin-b1")))
+        );
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(has_text(&frame.shapes, "B · B1"));
+
+        // Режим «Локации»: пикер локаций и подпись «Без названия» для пустого названия.
+        let ctx = headless_ctx();
+        let mut project = points_project();
+        project.locations[0].title = "   ".to_owned();
+        let mut tab = AtlasTab::with_project(TabId::new(1), project);
+        let mut state = default_route_state();
+        state.mode = RouteNodeMode::Locations;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Location(LocationId::from("loc-a")))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Location(LocationId::from("loc-b")))
+        );
+        assert!(has_text(&frame.shapes, "Без названия"));
+        assert!(has_text(&frame.shapes, "B"));
+        let before = frame;
+        let baseline = count_text(&before.shapes, "C");
+        let field = input_field_rect_for_text(&before.shapes, "Без названия")
+            .expect("locations from combo must be an input field");
+        let _ = route_click(&ctx, field.center(), &mut state, &mut tab);
+        let mut popup = None;
+        for _ in 0..8 {
+            let frame = route_send(&ctx, Vec::new(), &mut state, &mut tab);
+            if count_text(&frame.shapes, "C") > baseline {
+                popup = Some(frame);
+                break;
+            }
+        }
+        let popup = popup.expect("locations from picker popup must open");
+        let option = new_text_center(&before.shapes, &popup.shapes, "C");
+        let _ = route_click(&ctx, option, &mut state, &mut tab);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Location(LocationId::from("loc-c")))
+        );
+        // Агрегированный расчёт по локациям: A -> C = 7+20 и 10+20.
+        state.from = Some(RouteNodeId::Location(LocationId::from("loc-a")));
+        state.to = Some(RouteNodeId::Location(LocationId::from("loc-c")));
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        let calculate_x = text_center(&frame.shapes, "Рассчитать");
+        let _ = route_click(&ctx, calculate_x, &mut state, &mut tab);
+        assert_eq!(state.routes.len(), 2);
+        assert_close(state.routes[0].total_hours, 27.0);
+        assert_close(state.routes[1].total_hours, 30.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from("path-ab-fast"), PathId::from("path-bc")]
+        );
+        assert_eq!(
+            state.routes[1].path_ids(),
+            vec![PathId::from("path-ab"), PathId::from("path-bc")]
+        );
+    }
+
+    #[test]
+    fn route_calculator_points_matrix_headers_cells_min_max_and_cache() {
+        let ctx = headless_ctx();
+        let mut tab = AtlasTab::with_project(TabId::new(1), points_project());
+        let mut state = default_route_state();
+        state.tab = RouteTab::Matrix;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        for header in ["A · A1", "A · A2", "B · B1", "C · C1"] {
+            assert_eq!(
+                count_text(&frame.shapes, header),
+                2,
+                "points matrix must paint row and column header «{header}»"
+            );
+        }
+        assert_eq!(count_text(&frame.shapes, "0"), 4, "diagonal must be zero");
+        for value in ["5", "7", "20", "27"] {
+            assert!(
+                has_text(&frame.shapes, value),
+                "points matrix must contain {value}"
+            );
+        }
+        assert!(
+            !has_text(&frame.shapes, "10"),
+            "matrix must use the minimum parallel edge (7), not 10"
+        );
+        assert_eq!(tab.history.undo_len(), 0);
+        assert_eq!(tab.project, points_project());
+
+        // Скрытие параллельного пути меняет минимум: 7 -> 10, 27 -> 30.
+        tab.project
+            .paths
+            .iter_mut()
+            .find(|path| path.id.as_str() == "path-ab-fast")
+            .expect("fast path")
+            .hidden = true;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        for value in ["10", "30"] {
+            assert!(
+                has_text(&frame.shapes, value),
+                "missing {value}: cache must refresh"
+            );
+        }
+        for removed in ["7", "27"] {
+            assert!(!has_text(&frame.shapes, removed), "stale cell {removed}");
+        }
+        assert_eq!(count_text(&frame.shapes, "0"), 4);
+
+        // Скрытие локации убирает её точки из матрицы и отпечатка.
+        tab.project
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == "loc-b")
+            .expect("loc-b")
+            .hidden = true;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(!has_text(&frame.shapes, "B · B1"));
+        for header in ["A · A1", "A · A2", "C · C1"] {
+            assert_eq!(count_text(&frame.shapes, header), 2);
+        }
+        assert_eq!(count_text(&frame.shapes, "0"), 3);
+        assert!(has_text(&frame.shapes, "5"));
+        for value in ["10", "20", "27", "30"] {
+            assert!(!has_text(&frame.shapes, value));
+        }
+
+        // Отпечаток/кэш учитывает режим: прямое переключение на «Локации».
+        state.mode = RouteNodeMode::Locations;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(
+            state.from,
+            Some(RouteNodeId::Location(LocationId::from("loc-a")))
+        );
+        assert_eq!(
+            state.to,
+            Some(RouteNodeId::Location(LocationId::from("loc-c")))
+        );
+        assert!(!has_text(&frame.shapes, "A · A1"));
+        assert_eq!(count_text(&frame.shapes, "A"), 2);
+        assert_eq!(count_text(&frame.shapes, "C"), 2);
+        assert_eq!(count_text(&frame.shapes, "0"), 2);
+        assert!(!has_text(&frame.shapes, "5"));
+
+        state.mode = RouteNodeMode::Points;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert_eq!(count_text(&frame.shapes, "0"), 3);
+        assert_eq!(count_text(&frame.shapes, "A · A1"), 2);
+    }
+
+    fn point_matrix_headers(shapes: &[egui::epaint::ClippedShape]) -> (Pos2, Pos2) {
+        let mut positions: Vec<Pos2> = text_shape_positions(shapes)
+            .into_iter()
+            .filter(|shape| shape.text == "L01 · A01")
+            .map(|shape| shape.pos)
+            .collect();
+        assert!(
+            positions.len() >= 2,
+            "expected point matrix row and column headers: {positions:?}"
+        );
+        positions.sort_by(|a, b| a.x.total_cmp(&b.x));
+        (
+            positions[0],
+            *positions.last().expect("at least two headers"),
+        )
+    }
+
+    #[test]
+    fn route_calculator_points_matrix_scrolls_horizontally_and_vertically() {
+        let ctx = headless_ctx();
+        let project = point_matrix_scroll_project(20);
+        let mut tab = AtlasTab::with_project(TabId::new(8), project.clone());
+        let mut state = default_route_state();
+        state.tab = RouteTab::Matrix;
+        let _ = route_frame_at(&ctx, 0.0, screen_input(), &mut state, &mut tab);
+        let _ = route_frame_at(&ctx, 1.0, screen_input(), &mut state, &mut tab);
+        let warm = route_frame_at(&ctx, 2.0, screen_input(), &mut state, &mut tab);
+        let body = matrix_body_rect(&warm.shapes);
+        assert!(
+            body.height() < 20.0 * 28.0,
+            "20-row point matrix body must be viewport-limited: {}",
+            body.height()
+        );
+        assert!(body.height() >= 84.0 - 1.0);
+        let _ = matrix_scrollbar_thumbs(&warm.shapes);
+        let (row0, col0) = point_matrix_headers(&warm.shapes);
+        assert_eq!(
+            count_text(&warm.shapes, "L20 · A20"),
+            0,
+            "offscreen headers are clipped"
+        );
+        assert!(has_text(&warm.shapes, "L01 · A01"));
+
+        let hover = body.center();
+        let _ = route_frame_at(
+            &ctx,
+            3.0,
+            input_with_events(vec![Event::PointerMoved(hover)]),
+            &mut state,
+            &mut tab,
+        );
+        let shifted = route_frame_at(
+            &ctx,
+            4.0,
+            input_with_events(wheel_events(-6.0, Modifiers::SHIFT)),
+            &mut state,
+            &mut tab,
+        );
+        let (row1, col1) = point_matrix_headers(&shifted.shapes);
+        assert_close(col1.x, col0.x - 6.0);
+        assert_close(col1.y, col0.y);
+        assert_close(row1.x, row0.x);
+        assert_close(row1.y, row0.y);
+
+        let scrolled = route_frame_at(
+            &ctx,
+            5.0,
+            input_with_events(wheel_events(-6.0, Modifiers::NONE)),
+            &mut state,
+            &mut tab,
+        );
+        let (row2, col2) = point_matrix_headers(&scrolled.shapes);
+        assert_close(row2.y, row1.y - 6.0);
+        assert_close(row2.x, row1.x);
+        assert_close(col2.x, col1.x);
+        assert_close(col2.y, col1.y);
+        let _ = matrix_scrollbar_thumbs(&scrolled.shapes);
+        assert!(state.open);
+        assert_eq!(tab.project, project);
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn route_calculator_points_matrix_limit_200_visibility_and_routes() {
+        assert_eq!(MAX_POINT_MATRIX_NODES, 200);
+        let ctx = headless_ctx();
+        let project = large_project(51);
+        let anchor_count: usize = project
+            .locations
+            .iter()
+            .map(|location| location.anchors.len())
+            .sum();
+        assert_eq!(anchor_count, 204);
+        let mut tab = AtlasTab::with_project(TabId::new(8), project);
+        let mut state = default_route_state();
+        state.tab = RouteTab::Matrix;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(has_text_containing(&frame.shapes, "204"));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "больше лимита матрицы по точкам (200)"
+        ));
+        assert!(has_text_containing(&frame.shapes, "«Локации»"));
+        assert!(has_text_containing(&frame.shapes, "скройте часть локаций"));
+        assert!(
+            !has_text(&frame.shapes, "ОТКУДА \\ КУДА"),
+            "matrix table must not be built above the point limit"
+        );
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Маршруты по точкам продолжают считаться при >200 точках.
+        state.tab = RouteTab::Routes;
+        state.from = Some(RouteNodeId::Anchor(AnchorId::from("pin-many-00-1")));
+        state.to = Some(RouteNodeId::Anchor(AnchorId::from("pin-many-01-2")));
+        state.calculated = false;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        let calculate_x = text_center(&frame.shapes, "Рассчитать");
+        let frame = route_click(&ctx, calculate_x, &mut state, &mut tab);
+        assert!(state.calculated);
+        assert_eq!(state.error, None);
+        assert_eq!(state.routes.len(), 1);
+        assert_close(state.routes[0].total_hours, 1.0);
+        assert_eq!(
+            state.routes[0].path_ids(),
+            vec![PathId::from("way-many-00")]
+        );
+        assert_eq!(
+            tab.route_highlight,
+            Some(HashSet::from([PathId::from("way-many-00")]))
+        );
+        assert!(has_text_containing(&frame.shapes, "Найдено вариантов: 1"));
+
+        // Скрытие одной локации уменьшает число видимых точек до 200 — матрица строится.
+        tab.project
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == "loc-many-50")
+            .expect("last location")
+            .hidden = true;
+        state.tab = RouteTab::Matrix;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(
+            has_text(&frame.shapes, "ОТКУДА \\ КУДА"),
+            "200 visible points must still build the matrix"
+        );
+        assert!(!has_text_containing(&frame.shapes, "больше лимита"));
+
+        // Возврат скрытой локации снова превышает лимит и очищает кэш.
+        tab.project
+            .locations
+            .iter_mut()
+            .find(|location| location.id.as_str() == "loc-many-50")
+            .expect("last location")
+            .hidden = false;
+        let frame = point_route_frame(&ctx, &mut state, &mut tab);
+        assert!(has_text_containing(&frame.shapes, "204"));
+        assert!(has_text_containing(
+            &frame.shapes,
+            "больше лимита матрицы по точкам (200)"
+        ));
+        assert!(!has_text(&frame.shapes, "ОТКУДА \\ КУДА"));
+        assert_eq!(tab.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn welcome_screen_hides_content_when_window_is_too_small() {
+        let ctx = headless_ctx();
+        for (width, height) in [
+            (600.0_f32, 200.0_f32),
+            (600.0, 250.0),
+            (299.0, 500.0),
+            (200.0, 150.0),
+        ] {
+            let screen = screen_input_size(width, height);
+            let (action, frame) = welcome_frame(&ctx, screen);
+            assert_eq!(action, WelcomeAction::None);
+            assert!(
+                !has_text(&frame.shapes, "Атлас Мастера"),
+                "title must be hidden at {width}x{height}"
+            );
+            assert!(!has_text(&frame.shapes, "Новый атлас"));
+            assert!(!has_text(&frame.shapes, "Тест"));
+            // Клики по прежним координатам кнопок не дают действий.
+            let center = pos2(width * 0.5, height * 0.5);
+            let mut press = screen_input_size(width, height);
+            press.events = vec![
+                Event::PointerMoved(center),
+                pointer_button_event(center, true),
+            ];
+            let (action, _) = welcome_frame(&ctx, press);
+            assert_eq!(action, WelcomeAction::None);
+            let mut release = screen_input_size(width, height);
+            release.events = vec![pointer_button_event(center, false)];
+            let (action, _) = welcome_frame(&ctx, release);
+            assert_eq!(action, WelcomeAction::None);
+        }
+        // Достаточный размер снова показывает заголовок и обе кнопки.
+        let (action, frame) = welcome_frame(&ctx, screen_input_size(600.0, 400.0));
+        assert_eq!(action, WelcomeAction::None);
+        assert!(has_text(&frame.shapes, "Атлас Мастера"));
+        assert!(has_text(&frame.shapes, "Новый атлас"));
+        assert!(has_text(&frame.shapes, "Тест"));
+    }
+
+    #[test]
+    fn inspector_anchor_size_is_readonly_when_locked_note_is_attached() {
+        let ctx = headless_ctx();
+        let mut tab = demo_tab(TabId::new(1));
+        {
+            let note = tab
+                .project
+                .notes
+                .iter_mut()
+                .find(|note| note.id.as_str() == DEMO_RUMOR_NOTE_ID)
+                .expect("rumor note");
+            note.attachment = Some(NoteAttachment::Anchor {
+                anchor_id: AnchorId::from("pin-pass-north"),
+                offset_x: -120.0,
+                offset_y: 40.0,
+            });
+            note.locked = true;
+        }
+        tab.project.locations[0].anchors[0].size = Some(20.0);
+        tab.selection = Selection::Anchor(AnchorId::from("pin-pass-north"));
+        let mut state = InspectorState::default();
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Размер точки"));
+        assert!(
+            !has_text(&frame.shapes, "Точка заблокирована"),
+            "location itself must not be reported as locked"
+        );
+        assert!(has_text_containing(
+            &frame.shapes,
+            "К точке привязана заблокированная заметка — разблокируйте её в заметке."
+        ));
+        assert!(!has_text_containing(
+            &frame.shapes,
+            "Точка заблокирована — размер нельзя менять до снятия замка."
+        ));
+        let readonly_fill = palette().input_bg_readonly;
+        let _ =
+            text_inside_field_matching(&frame.shapes, "20 px", |painted| painted == readonly_fill);
+        assert!(
+            !frame
+                .shapes
+                .iter()
+                .any(|clipped| has_horizontal_line(&clipped.shape, 4.0)),
+            "locked attached note must hide the size slider"
+        );
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Сбросить");
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(20.0));
+        let _ = inspector_frame(
+            &ctx,
+            raw_events_tall(vec![key_event(Key::ArrowRight, Modifiers::NONE)]),
+            &mut tab,
+            &mut state,
+        );
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, Some(20.0));
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // После разблокировки заметки ползунок и «Сбросить» снова доступны.
+        tab.project
+            .notes
+            .iter_mut()
+            .find(|note| note.id.as_str() == DEMO_RUMOR_NOTE_ID)
+            .expect("rumor note")
+            .locked = false;
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(!has_text_containing(
+            &frame.shapes,
+            "К точке привязана заблокированная заметка"
+        ));
+        let _ = slider_track(&frame.shapes);
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Сбросить");
+        assert_eq!(demo_anchor(&tab, "pin-pass-north").size, None);
+        assert_eq!(tab.history.undo_len(), 1);
+    }
+
+    #[test]
+    fn inspector_note_target_anchor_fallback_uses_point_index_label() {
+        let ctx = headless_ctx();
+        let mut project = points_project();
+        project.locations[0].anchors[0].name.clear();
+        project.locations[0].anchors[1].name = "  ".to_owned();
+        let mut note = demo_project().notes[1].clone();
+        note.attachment = None;
+        project.notes.push(note);
+        let mut tab = AtlasTab::with_project(TabId::new(1), project);
+        tab.selection = Selection::Note(NoteId::from(DEMO_SECRET_NOTE_ID));
+        let mut state = InspectorState::default();
+        let _ = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        let _ = inspector_click_text(&ctx, &mut tab, &mut state, "Точка");
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text(&frame.shapes, "Выберите точку"));
+        pick_note_target_option(&ctx, &mut tab, &mut state, "Выберите точку", "A · Точка 1");
+        let note = demo_note(&tab, DEMO_SECRET_NOTE_ID);
+        match note.attachment.as_ref().expect("anchor attachment") {
+            NoteAttachment::Anchor { anchor_id, .. } => {
+                assert_eq!(anchor_id.as_str(), "pin-a1");
+            }
+            other => panic!("expected Anchor attachment, got {other:?}"),
+        }
+        assert_eq!(tab.history.undo_len(), 1);
+        let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+        assert!(has_text_containing(
+            &frame.shapes,
+            "Текущая цель: A · Точка 1"
+        ));
+        let before = frame;
+        let baseline = count_text(&before.shapes, "A · Точка 2");
+        let field = input_field_rect_for_text(&before.shapes, "A · Точка 1")
+            .expect("anchor target combo must be an input field");
+        let _ = click_inside_inspector(&ctx, field.center(), &mut tab, &mut state);
+        let mut popup = None;
+        for _ in 0..8 {
+            let (_, frame) = inspector_frame(&ctx, tall_screen_input(), &mut tab, &mut state);
+            if count_text(&frame.shapes, "A · Точка 2") > baseline {
+                popup = Some(frame);
+                break;
+            }
+        }
+        assert!(
+            popup.is_some(),
+            "anchor target popup must offer fallback label «A · Точка 2»"
+        );
     }
 }

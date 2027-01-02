@@ -16,6 +16,7 @@ use egui::{
     Vec2, pos2, vec2,
 };
 
+use crate::app::actions;
 use crate::app::state::{BlockRef, Selection, TabId};
 use crate::assets::AssetStore;
 use crate::canvas::text::{self, TextRole, TextWrap};
@@ -32,15 +33,18 @@ use crate::geometry::labels::{
 use crate::geometry::path::{
     PathGeometry, path_geometry_with_note_heights, resolved_waypoint_positions,
 };
+use crate::geometry::{note_leader_line, note_link_target_point};
 use crate::model::{
-    AnchorId, GroupId, LayerKind, Location, LocationId, Note, NoteId, Path, PathId, PathKind,
-    PathRouting, PathShape, Project, effective_group_hidden, effective_location_hidden,
+    AnchorId, GroupId, LayerKind, Location, LocationId, Note, NoteAttachment, NoteId, Path, PathId,
+    PathKind, PathRouting, PathShape, Project, effective_group_hidden, effective_location_hidden,
     effective_location_locked, effective_note_hidden, effective_note_locked, effective_path_hidden,
     effective_path_locked, group_descendant_ids, layer_sort_key,
 };
+use crate::theme::FontRole;
 use crate::theme::palette::{
-    self, ANCHOR_DOT_RADIUS, ANCHOR_RADIUS, ATLAS_MASTER, DOT_GRID_SPACING, FRAME_MEDIA_RADIUS,
-    FRAME_RADIUS, GROUP_FRAME_PAD, GROUP_FRAME_RADIUS, NOTE_RADIUS, PLAQUE_RADIUS, WAYPOINT_RADIUS,
+    self, ANCHOR_DOT_RADIUS, ANCHOR_RADIUS, ATLAS_MASTER, CONTROL_RADIUS, DOT_GRID_SPACING,
+    FRAME_MEDIA_RADIUS, FRAME_RADIUS, GROUP_FRAME_PAD, GROUP_FRAME_RADIUS, NOTE_RADIUS,
+    PLAQUE_RADIUS, WAYPOINT_RADIUS,
 };
 
 use super::layout::{
@@ -150,6 +154,8 @@ pub struct CanvasOverlay {
     pub hover_resize_handle: Option<LocationId>,
     /// Ручка ресайза заметки под курсором.
     pub hover_note_resize_handle: Option<NoteId>,
+    /// Ручка размера выбранного якоря под курсором.
+    pub hover_anchor_resize_handle: Option<AnchorId>,
     /// Waypoint-маркер под курсором: `(путь, индекс точки)`.
     pub hover_waypoint: Option<(PathId, usize)>,
     /// Черновик пути.
@@ -160,6 +166,9 @@ pub struct CanvasOverlay {
     pub show_resize_handles: bool,
     /// Показывать ручку ресайза у выбранной заметки (одиночное выделение).
     pub show_note_resize_handles: bool,
+    /// Показывать ручку размера у выбранного якоря (инструмент выбора `V`).
+    /// Выставляется `App`: `tab.tool == Tool::Select && matches!(tab.selection, Selection::Anchor(_))`.
+    pub show_anchor_resize_handle: bool,
 }
 
 impl CanvasOverlay {
@@ -182,6 +191,7 @@ impl CanvasOverlay {
         self.selected_group = None;
         self.multi_select = false;
         self.show_note_resize_handles = false;
+        self.show_anchor_resize_handle = false;
         match selection {
             Selection::None => {}
             Selection::Location(id) => {
@@ -240,6 +250,8 @@ pub struct CanvasRenderState<'a> {
     pub route_highlight: Option<&'a HashSet<PathId>>,
     /// Показывать скрытые объекты полупрозрачно (режим «Показать скрытые»).
     pub show_hidden: bool,
+    /// Показывать подписи имён точек привязки (по умолчанию `true`).
+    pub show_anchor_names: bool,
 }
 
 impl<'a> CanvasRenderState<'a> {
@@ -260,6 +272,7 @@ impl<'a> CanvasRenderState<'a> {
             overlay,
             route_highlight: None,
             show_hidden: false,
+            show_anchor_names: true,
         }
     }
 
@@ -276,6 +289,13 @@ impl<'a> CanvasRenderState<'a> {
         self.show_hidden = show_hidden;
         self
     }
+
+    /// Включает/выключает показ подписей имён точек привязки.
+    #[must_use]
+    pub fn with_show_anchor_names(mut self, show_anchor_names: bool) -> Self {
+        self.show_anchor_names = show_anchor_names;
+        self
+    }
 }
 
 /// Краткая сводка отрисованного кадра (для диагностики и headless-тестов).
@@ -288,6 +308,8 @@ pub struct CanvasFrameInfo {
     pub paths_drawn: usize,
     pub labels_drawn: usize,
     pub anchors_drawn: usize,
+    /// Сколько подписей имён якорей нарисовано в кадре.
+    pub anchor_names_drawn: usize,
     pub waypoints_drawn: usize,
     pub textures_ready: usize,
     pub textures_pending: usize,
@@ -324,6 +346,7 @@ pub fn render_canvas(
     // Измеренные высоты заметок, геометрия путей и подписи вычисляются один раз за кадр.
     let show_hidden = state.show_hidden;
     let note_heights = measured_note_heights(ctx, state.project);
+    draw_note_leaders(&painter, view, state.project, &note_heights, show_hidden);
     let geometries: HashMap<PathId, PathGeometry> = state
         .project
         .paths
@@ -441,25 +464,15 @@ pub fn render_canvas(
                     selected: state.overlay.selected_notes.contains(id),
                     hovered: state.overlay.hover_note.as_ref() == Some(id),
                 };
-                let attached_title = note
-                    .attachment
-                    .as_ref()
-                    .and_then(|attachment| {
-                        state
-                            .project
-                            .locations
-                            .iter()
-                            .find(|location| location.id == attachment.location_id)
-                    })
-                    .map(|location| {
-                        if location.title.is_empty() {
-                            "Без названия"
-                        } else {
-                            location.title.as_str()
-                        }
-                    });
+                let attached_title = layout::note_target_footer(state.project, note);
                 let object_painter = object_painter(&painter, hidden);
-                draw_note(&object_painter, view, note, attached_title, visual);
+                draw_note(
+                    &object_painter,
+                    view,
+                    note,
+                    attached_title.as_deref(),
+                    visual,
+                );
                 info.notes_drawn += 1;
             }
             CanvasObjectId::Path(id) => {
@@ -520,9 +533,11 @@ pub fn render_canvas(
     draw_anchors(
         &painter,
         view,
+        viewport,
         state.project,
         state.overlay,
         show_hidden,
+        state.show_anchor_names,
         &mut info,
     );
     draw_resize_handles(&painter, ctx, view, state.project, state.overlay);
@@ -1078,6 +1093,8 @@ fn note_card_screen_rect(ctx: &Context, view: ViewTransform, note: &Note) -> Rec
     )
 }
 
+/// Рисует карточку заметки; `attached_title` — готовая подпись цели из
+/// [`layout::note_target_footer`] (`None` — «правится здесь»).
 fn draw_note(
     painter: &Painter,
     view: ViewTransform,
@@ -1665,12 +1682,153 @@ fn draw_waypoint(painter: &Painter, center: Pos2, zoom: f32, hovered: bool) {
     );
 }
 
-fn draw_anchors(
+/// Тонкие линии-указатели от карточек заметок к целям `Anchor`/`Path`/`Group`.
+///
+/// Рисуются после фона и до объектов z-порядка, поэтому карточка заметки и
+/// объекты полотна перекрывают линию; hit-test от неё не зависит. Скрытая цель
+/// (или скрытая заметка) участвует только в ghost-режиме `show_hidden`.
+fn draw_note_leaders(
     painter: &Painter,
     view: ViewTransform,
     project: &Project,
+    note_heights: &HashMap<NoteId, f32>,
+    show_hidden: bool,
+) {
+    let p = &ATLAS_MASTER;
+    let zoom = view.zoom();
+    for note in &project.notes {
+        let Some(attachment) = note.attachment.as_ref() else {
+            continue;
+        };
+        let target_hidden = match attachment {
+            // Для локации ограничиваемся подписью в подвале.
+            NoteAttachment::Location { .. } => continue,
+            NoteAttachment::Anchor { anchor_id, .. } => {
+                let Some((location, _)) = crate::geometry::find_anchor(project, anchor_id) else {
+                    continue;
+                };
+                effective_location_hidden(project, location)
+            }
+            NoteAttachment::Path { path_id } => {
+                let Some(path) = project.paths.iter().find(|path| &path.id == path_id) else {
+                    continue;
+                };
+                effective_path_hidden(project, path)
+            }
+            NoteAttachment::Group { group_id } => {
+                let Some(group) = project.groups.iter().find(|group| &group.id == group_id) else {
+                    continue;
+                };
+                effective_group_hidden(project, &group.id)
+            }
+        };
+        let note_hidden = effective_note_hidden(project, note);
+        if (target_hidden || note_hidden) && !show_hidden {
+            continue;
+        }
+        let Some(target) = note_link_target_point(project, note) else {
+            continue;
+        };
+        let height = note_heights
+            .get(&note.id)
+            .copied()
+            .unwrap_or_else(|| layout::note_effective_height_world(painter.ctx(), note));
+        let note_rect = WorldRect::new(note.x, note.y, note_width(note), height);
+        let Some((from, to)) = note_leader_line(note_rect, target) else {
+            continue;
+        };
+        let pen = object_painter(painter, note_hidden || target_hidden);
+        pen.line_segment(
+            [view.pos(from), view.pos(to)],
+            Stroke::new(1.0 * zoom, p.accent.gamma_multiply(0.65)),
+        );
+    }
+}
+
+/// Параметры плашки имени якоря (экранные px, не зависят от zoom).
+const ANCHOR_NAME_FONT_SIZE: f32 = 11.0;
+const ANCHOR_NAME_MAX_WIDTH: f32 = 180.0;
+const ANCHOR_NAME_GAP_PX: f32 = 6.0;
+const ANCHOR_NAME_PAD_X: f32 = 5.0;
+const ANCHOR_NAME_PAD_Y: f32 = 2.5;
+const ANCHOR_NAME_EDGE_MARGIN_PX: f32 = 2.0;
+
+/// Рисует плашку с именем якоря справа от маркера; у правого края — слева.
+/// Возвращает `true`, если подпись нарисована (якорь в пределах viewport и
+/// подпись помещается хотя бы с одной стороны).
+fn draw_anchor_name(
+    painter: &Painter,
+    view: ViewTransform,
+    viewport: Rect,
+    center: Pos2,
+    radius_world: f32,
+    name: &str,
+) -> bool {
+    let p = &ATLAS_MASTER;
+    let name = name.trim();
+    if name.is_empty() || !viewport.contains(center) {
+        return false;
+    }
+    let style = text::TextStyle::new(FontRole::SansMedium, ANCHOR_NAME_FONT_SIZE, 1.2, 0.0, false);
+    let galley = text::layout_text(
+        painter.ctx(),
+        name,
+        style,
+        1.0,
+        p.text,
+        TextWrap::clamped(ANCHOR_NAME_MAX_WIDTH, 1),
+    );
+    let size = vec2(
+        galley.size().x + 2.0 * ANCHOR_NAME_PAD_X,
+        galley.size().y + 2.0 * ANCHOR_NAME_PAD_Y,
+    );
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return false;
+    }
+    let radius_px = radius_world * view.zoom();
+    let right_x = center.x + radius_px + ANCHOR_NAME_GAP_PX;
+    let left_x = center.x - radius_px - ANCHOR_NAME_GAP_PX - size.x;
+    let x = if right_x + size.x <= viewport.right() - ANCHOR_NAME_EDGE_MARGIN_PX {
+        right_x
+    } else if left_x >= viewport.left() + ANCHOR_NAME_EDGE_MARGIN_PX {
+        left_x
+    } else {
+        return false;
+    };
+    let min_y = viewport.top() + ANCHOR_NAME_EDGE_MARGIN_PX;
+    let max_y = viewport.bottom() - ANCHOR_NAME_EDGE_MARGIN_PX - size.y;
+    if max_y < min_y {
+        return false;
+    }
+    let y = (center.y - size.y * 0.5).clamp(min_y, max_y);
+    let rect = Rect::from_min_size(pos2(x, y), size);
+    painter.rect_filled(rect, CONTROL_RADIUS, p.panel_2);
+    painter.rect_stroke(
+        rect,
+        CONTROL_RADIUS,
+        Stroke::new(1.0, p.line),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pos2(
+            rect.left() + ANCHOR_NAME_PAD_X,
+            rect.top() + ANCHOR_NAME_PAD_Y,
+        ),
+        galley,
+        p.text,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_anchors(
+    painter: &Painter,
+    view: ViewTransform,
+    viewport: Rect,
+    project: &Project,
     overlay: &CanvasOverlay,
     show_hidden: bool,
+    show_anchor_names: bool,
     info: &mut CanvasFrameInfo,
 ) {
     let zoom = view.zoom();
@@ -1680,6 +1838,7 @@ fn draw_anchors(
             continue;
         }
         let anchor_painter = object_painter(painter, hidden);
+        let location_locked = effective_location_locked(project, location);
         for anchor in &location.anchors {
             let selected = overlay.selected_anchor.as_ref() == Some(&anchor.id);
             let draft_source = overlay
@@ -1687,36 +1846,97 @@ fn draw_anchors(
                 .as_ref()
                 .is_some_and(|draft| draft.from == anchor.id);
             let hovered = overlay.hover_anchor.as_ref() == Some(&anchor.id) && !draft_source;
-            let center = view.pos(anchor_world_pos(location, anchor));
+            let world = anchor_world_pos(location, anchor);
+            let center = view.pos(world);
+            let radius_world = layout::anchor_marker_radius(anchor);
             draw_anchor(
                 &anchor_painter,
                 center,
                 zoom,
+                radius_world,
                 AnchorVisual {
                     selected,
                     hovered,
                     draft_source,
                 },
             );
+            if overlay.show_anchor_resize_handle
+                && selected
+                && !location_locked
+                && !hidden
+                && !actions::anchor_has_locked_attached_note(project, &anchor.id)
+            {
+                let handle_world =
+                    layout::anchor_resize_handle_world_pos(world, radius_world, zoom);
+                let handle_hovered =
+                    overlay.hover_anchor_resize_handle.as_ref() == Some(&anchor.id);
+                draw_resize_handle(
+                    &anchor_painter,
+                    view.pos(handle_world),
+                    zoom,
+                    handle_hovered,
+                );
+            }
             info.anchors_drawn += 1;
+        }
+    }
+    if !show_anchor_names {
+        return;
+    }
+    for location in &project.locations {
+        let hidden = effective_location_hidden(project, location);
+        if hidden && !show_hidden {
+            continue;
+        }
+        let anchor_painter = object_painter(painter, hidden);
+        for (index, anchor) in location.anchors.iter().enumerate() {
+            let world = anchor_world_pos(location, anchor);
+            let center = view.pos(world);
+            let radius_world = layout::anchor_marker_radius(anchor);
+            let fallback;
+            let display_name = if anchor.name.trim().is_empty() {
+                fallback = format!("Точка {}", index + 1);
+                fallback.as_str()
+            } else {
+                anchor.name.as_str()
+            };
+            if draw_anchor_name(
+                &anchor_painter,
+                view,
+                viewport,
+                center,
+                radius_world,
+                display_name,
+            ) {
+                info.anchor_names_drawn += 1;
+            }
         }
     }
 }
 
-fn draw_anchor(painter: &Painter, center: Pos2, zoom: f32, visual: AnchorVisual) {
+fn draw_anchor(
+    painter: &Painter,
+    center: Pos2,
+    zoom: f32,
+    radius_world: f32,
+    visual: AnchorVisual,
+) {
     let p = &ATLAS_MASTER;
-    let radius = ANCHOR_RADIUS * zoom;
+    let radius = radius_world * zoom;
+    let scale = radius_world / ANCHOR_RADIUS;
+    let ring_gap = 1.5 * scale * zoom;
+    let dot_radius = ANCHOR_DOT_RADIUS * scale * zoom;
     let selected = visual.selected || visual.draft_source;
     let hovered = visual.hovered && !selected;
     if selected {
-        painter.circle_filled(center, radius + 1.5 * zoom, p.selection_ring_dark);
+        painter.circle_filled(center, radius + ring_gap, p.selection_ring_dark);
         painter.circle_filled(center, radius, p.anchor_selected_bg);
         painter.circle_stroke(
             center,
             radius,
             Stroke::new(1.5 * zoom, p.anchor_selected_border),
         );
-        painter.circle_filled(center, ANCHOR_DOT_RADIUS * zoom, p.anchor_selected_dot);
+        painter.circle_filled(center, dot_radius, p.anchor_selected_dot);
     } else {
         let (background, border, dot) = if hovered {
             (p.anchor_hover_bg, p.anchor_hover_border, p.anchor_hover_dot)
@@ -1725,7 +1945,7 @@ fn draw_anchor(painter: &Painter, center: Pos2, zoom: f32, visual: AnchorVisual)
         };
         painter.circle_filled(center, radius, background);
         painter.circle_stroke(center, radius, Stroke::new(1.5 * zoom, border));
-        painter.circle_filled(center, ANCHOR_DOT_RADIUS * zoom, dot);
+        painter.circle_filled(center, dot_radius, dot);
     }
 }
 

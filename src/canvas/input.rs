@@ -36,7 +36,7 @@ use crate::geometry::{
     note_rect, note_width, wheel_zoom_factor,
 };
 use crate::model::{
-    AnchorId, LocationId, NoteId, PathId, Project, effective_group_locked,
+    AnchorId, LocationId, NoteAttachment, NoteId, PathId, Project, effective_group_locked,
     effective_location_hidden, effective_location_locked, effective_note_hidden,
     effective_note_locked, effective_path_hidden, effective_path_locked,
 };
@@ -453,6 +453,8 @@ pub struct CanvasHover {
     pub resize_handle: Option<LocationId>,
     /// Ручка ресайза заметки под курсором.
     pub note_resize_handle: Option<NoteId>,
+    /// Ручка размера выбранного якоря под курсором.
+    pub anchor_resize_handle: Option<AnchorId>,
     /// Waypoint-маркер под курсором: `(путь, индекс)`.
     pub waypoint: Option<(PathId, usize)>,
 }
@@ -609,6 +611,7 @@ impl CanvasState {
         overlay.hover_anchor = self.hover.anchor.clone();
         overlay.hover_resize_handle = self.hover.resize_handle.clone();
         overlay.hover_note_resize_handle = self.hover.note_resize_handle.clone();
+        overlay.hover_anchor_resize_handle = self.hover.anchor_resize_handle.clone();
         overlay.hover_waypoint = self.hover.waypoint.clone();
         overlay.draft = self.draft.clone();
         overlay.marquee = self.marquee;
@@ -1104,7 +1107,14 @@ pub fn handle_canvas_input_egui(
             data.insert_temp(key, true);
         });
     }
-    if state.hover.resize_handle.is_some() || state.hover.note_resize_handle.is_some() {
+    if state.hover.resize_handle.is_some()
+        || state.hover.note_resize_handle.is_some()
+        || state.hover.anchor_resize_handle.is_some()
+        || matches!(
+            tab.drag.as_ref().map(|session| &session.kind),
+            Some(DragKind::ResizeAnchor { .. })
+        )
+    {
         ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
     } else if matches!(
         tab.drag.as_ref().map(|session| &session.kind),
@@ -1216,6 +1226,28 @@ fn hit_note_resize_handle(
     }
 }
 
+/// Ручка размера выбранного в `V` якоря под мировой точкой `world` (не для
+/// locked/hidden локации; только при `Selection::Anchor`).
+fn anchor_resize_handle_target(tab: &AtlasTab, world: [f32; 2]) -> Option<(AnchorId, LocationId)> {
+    let Selection::Anchor(anchor_id) = &tab.selection else {
+        return None;
+    };
+    let (location, anchor) = crate::geometry::find_anchor(&tab.project, anchor_id)?;
+    if effective_location_locked(&tab.project, location)
+        || effective_location_hidden(&tab.project, location)
+        || actions::anchor_has_locked_attached_note(&tab.project, &anchor.id)
+    {
+        return None;
+    }
+    let center = crate::geometry::base::anchor_world_pos(location, anchor);
+    let radius_world = super::layout::anchor_marker_radius(anchor);
+    if super::layout::anchor_resize_handle_hit(center, radius_world, tab.camera.zoom, world) {
+        Some((anchor.id.clone(), location.id.clone()))
+    } else {
+        None
+    }
+}
+
 fn update_hover(
     tab: &AtlasTab,
     state: &mut CanvasState,
@@ -1227,6 +1259,10 @@ fn update_hover(
     state.hover = CanvasHover::default();
     match tab.tool {
         Tool::Select => {
+            if let Some((anchor_id, _)) = anchor_resize_handle_target(tab, world) {
+                state.hover.anchor_resize_handle = Some(anchor_id);
+                return;
+            }
             if let Selection::Note(selected_note) = &tab.selection
                 && let Some(note) = tab.project.notes.iter().find(|n| &n.id == selected_note)
                 && !effective_note_locked(&tab.project, note)
@@ -1399,6 +1435,24 @@ fn select_press(
         note_heights,
     } = press;
     let mut outcome = InputOutcome::default();
+    if let Some((anchor_id, location_id)) = anchor_resize_handle_target(tab, world) {
+        if actions::begin_drag(
+            tab,
+            DragKind::ResizeAnchor {
+                anchor_id,
+                location_id,
+            },
+        ) {
+            state.capture = Some(PointerCapture::Drag {
+                origin_world: world,
+                origin_screen: screen,
+                started: false,
+            });
+            state.hover = CanvasHover::default();
+            outcome.repaint = true;
+        }
+        return outcome;
+    }
     let note_handle = match &tab.selection {
         Selection::Note(selected_note) => {
             let editable = tab
@@ -2197,7 +2251,14 @@ pub fn request_delete_location(
         .filter(|note| {
             note.attachment
                 .as_ref()
-                .is_some_and(|attachment| &attachment.location_id == location_id)
+                .is_some_and(|attachment| match attachment {
+                    NoteAttachment::Location {
+                        location_id: attached,
+                        ..
+                    } => attached == location_id,
+                    NoteAttachment::Anchor { anchor_id, .. } => anchor_ids.contains(anchor_id),
+                    NoteAttachment::Path { .. } | NoteAttachment::Group { .. } => false,
+                })
         })
         .count();
     let mut lost = Vec::new();

@@ -11,9 +11,11 @@ use thiserror::Error;
 
 use crate::assets::{AssetStatus, AssetStore, ImageAsset, asset_id_from_hash, find_asset_by_hash};
 use crate::geometry::{
-    DEFAULT_BEND, anchor_world_pos_by_id, default_waypoints, find_anchor, note_height, note_width,
+    DEFAULT_BEND, anchor_world_pos, anchor_world_pos_by_id, default_waypoints, find_anchor,
+    note_height, note_width,
 };
 use crate::model::*;
+use crate::theme::ANCHOR_RADIUS;
 
 use super::state::{
     BlockRef, DragKind, DragSession, InlineEdit, InlineTarget, PathTemplate, Selection, Tool,
@@ -72,6 +74,19 @@ pub enum ClipboardError {
     /// Достигнут лимит числа групп в атласе (`MAX_GROUPS`).
     #[error("достигнут лимит числа групп в атласе")]
     TooManyGroups,
+}
+
+/// Цель привязки заметки для [`attach_note_to`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NoteTarget {
+    /// Локация: заметка хранит нормализованные `u, v` и следует за локацией.
+    Location(LocationId),
+    /// Точка привязки: заметка хранит мировой offset от якоря.
+    Anchor(AnchorId),
+    /// Путь: заметка остаётся на месте, связь отображается как ссылка.
+    Path(PathId),
+    /// Группа: заметка остаётся на месте, связь отображается как ссылка.
+    Group(GroupId),
 }
 
 /// Природа скопированного выделения: определяет итоговое выделение после вставки.
@@ -770,22 +785,20 @@ pub fn path_hidden_endpoint(project: &Project, path: &Path) -> Option<LocationId
 /// прикреплённая заметка у локации поддерева или эффективно заблокированный путь,
 /// использующий якоря локации поддерева (те же условия, что guards удаления).
 pub fn group_has_locked_deletion_targets(project: &Project, group_id: &GroupId) -> bool {
-    if find_group(project, group_id).is_none() {
+    let Some(probe) = group_deletion_probe(project, group_id) else {
         return false;
-    }
+    };
     if group_subtree_is_locked(project, group_id) {
         return true;
     }
     let blocks = group_members(project, group_id);
-    let mut location_ids: HashSet<LocationId> = HashSet::new();
     let mut anchor_ids: HashSet<AnchorId> = HashSet::new();
     for block in &blocks {
-        if let BlockRef::Location(id) = block {
-            location_ids.insert(id.clone());
-            if let Some(location) = find_location(project, id) {
-                for anchor in &location.anchors {
-                    anchor_ids.insert(anchor.id.clone());
-                }
+        if let BlockRef::Location(id) = block
+            && let Some(location) = find_location(project, id)
+        {
+            for anchor in &location.anchors {
+                anchor_ids.insert(anchor.id.clone());
             }
         }
     }
@@ -796,10 +809,54 @@ pub fn group_has_locked_deletion_targets(project: &Project, group_id: &GroupId) 
     {
         return true;
     }
-    project.notes.iter().any(|note| {
-        matches!(&note.attachment, Some(attachment) if location_ids.contains(&attachment.location_id))
-            && effective_note_locked(project, note)
-    })
+    locked_note_targets_removed(project, &probe)
+}
+
+/// Проект после каскадного удаления группы (без изменения привязок заметок) —
+/// используется для проверки, какие цели привязок исчезнут.
+fn group_deletion_probe(project: &Project, group_id: &GroupId) -> Option<Project> {
+    find_group(project, group_id)?;
+    let removed: HashSet<GroupId> = group_descendant_ids(project, group_id)
+        .into_iter()
+        .collect();
+    let blocks = group_members(project, group_id);
+    let mut location_ids: HashSet<LocationId> = HashSet::new();
+    let mut anchor_ids: HashSet<AnchorId> = HashSet::new();
+    let mut note_ids: HashSet<NoteId> = HashSet::new();
+    for block in &blocks {
+        match block {
+            BlockRef::Location(id) => {
+                location_ids.insert(id.clone());
+                if let Some(location) = find_location(project, id) {
+                    for anchor in &location.anchors {
+                        anchor_ids.insert(anchor.id.clone());
+                    }
+                }
+            }
+            BlockRef::Note(id) => {
+                note_ids.insert(id.clone());
+            }
+        }
+    }
+    let mut probe = project.clone();
+    probe
+        .locations
+        .retain(|location| !location_ids.contains(&location.id));
+    probe
+        .paths
+        .retain(|path| !path_uses_anchor(path, &anchor_ids));
+    probe.notes.retain(|note| !note_ids.contains(&note.id));
+    probe.groups.retain(|group| !removed.contains(&group.id));
+    {
+        let Project {
+            locations,
+            notes,
+            groups,
+            ..
+        } = &mut probe;
+        remove_empty_groups(groups, locations, notes);
+    }
+    Some(probe)
 }
 
 /// Удаляет локацию каскадно: её точки и все связанные с ними пути; прикреплённые
@@ -821,32 +878,37 @@ pub fn delete_location(tab: &mut AtlasTab, location_id: &LocationId) -> bool {
     }) {
         return false;
     }
-    if tab.project.notes.iter().any(|note| {
-        matches!(&note.attachment, Some(attachment) if &attachment.location_id == location_id)
-            && effective_note_locked(&tab.project, note)
-    }) {
+    let mut probe = tab.project.clone();
+    probe.locations.retain(|item| &item.id != location_id);
+    probe
+        .paths
+        .retain(|path| !path_uses_anchor(path, &anchor_ids));
+    {
+        let Project {
+            locations,
+            notes,
+            groups,
+            ..
+        } = &mut probe;
+        remove_empty_groups(groups, locations, notes);
+    }
+    if locked_note_targets_removed(&tab.project, &probe) {
         return false;
     }
     let before = tab.project.clone();
-    let Project {
-        locations,
-        paths,
-        notes,
-        groups,
-        ..
-    } = &mut tab.project;
-    locations.retain(|item| &item.id != location_id);
-    paths.retain(|path| !path_uses_anchor(path, &anchor_ids));
-    for note in &mut *notes {
-        let attached_here = match &note.attachment {
-            Some(attachment) => &attachment.location_id == location_id,
-            None => false,
-        };
-        if attached_here {
-            note.attachment = None;
-        }
+    {
+        let Project {
+            locations,
+            paths,
+            notes,
+            groups,
+            ..
+        } = &mut tab.project;
+        locations.retain(|item| &item.id != location_id);
+        paths.retain(|path| !path_uses_anchor(path, &anchor_ids));
+        remove_empty_groups(groups, locations, notes);
     }
-    remove_empty_groups(groups, locations, notes);
+    clear_dangling_note_attachments(&mut tab.project);
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
     tab.prune_route_highlight();
@@ -921,7 +983,7 @@ pub fn set_location_position(tab: &mut AtlasTab, location_id: &LocationId, x: f3
         location.x = x;
         location.y = y;
     }
-    sync_attached_notes(&mut tab.project, location_id);
+    sync_note_attachments_for_location(&mut tab.project, location_id);
     tab.history.record(before, &tab.project)
 }
 
@@ -942,6 +1004,7 @@ pub fn move_location(tab: &mut AtlasTab, location_id: &LocationId, dx: f32, dy: 
     let before = tab.project.clone();
     let blocks = [BlockRef::Location(location_id.clone())];
     apply_move_blocks(&mut tab.project, &blocks, dx, dy);
+    sync_note_attachments_for_location(&mut tab.project, location_id);
     tab.history.record(before, &tab.project)
 }
 
@@ -1027,6 +1090,7 @@ pub fn add_anchor(
         name: format!("Точка {}", location.anchors.len() + 1),
         u: u.clamp(0.0, 1.0),
         v: v.clamp(0.0, 1.0),
+        size: None,
     };
     let id = anchor.id.clone();
     let before = tab.project.clone();
@@ -1036,6 +1100,52 @@ pub fn add_anchor(
     tab.history.record(before, &tab.project);
     tab.selection = Selection::Anchor(id.clone());
     Some(id)
+}
+
+/// Задаёт индивидуальный радиус маркера точки привязки в мировых px.
+///
+/// `Some(size)` ограничивается `[MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE]`; `None` возвращает
+/// стандартный размер. Неконечный размер отклоняется (`false`). Заблокированная или
+/// скрытая локация точки и якорь с эффективно заблокированной Anchor-заметкой не
+/// изменяются; no-op возвращает `false`; при изменении пишется одна запись истории.
+pub fn set_anchor_size(tab: &mut AtlasTab, anchor_id: &AnchorId, size: Option<f32>) -> bool {
+    let Some((location, anchor)) = find_anchor(&tab.project, anchor_id) else {
+        return false;
+    };
+    if effective_location_locked(&tab.project, location)
+        || effective_location_hidden(&tab.project, location)
+    {
+        return false;
+    }
+    if locked_anchor_attached_notes(&tab.project, anchor_id) {
+        return false;
+    }
+    let size = match size {
+        Some(value) => {
+            if !value.is_finite() {
+                return false;
+            }
+            Some(value.clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE))
+        }
+        None => None,
+    };
+    if anchor.size == size {
+        return false;
+    }
+    let before = tab.project.clone();
+    if let Some(anchor) = find_anchor_mut(&mut tab.project, anchor_id) {
+        anchor.size = size;
+    }
+    tab.history.record(before, &tab.project)
+}
+
+/// Есть ли на якоре эффективно заблокированная заметка с Anchor-целью.
+///
+/// UI и полотно используют helper, чтобы отключать ползунок/ручку размера якоря и
+/// показывать подсказку: при `true` [`set_anchor_size`] и `DragKind::ResizeAnchor`
+/// отклоняют изменение без изменения проекта.
+pub fn anchor_has_locked_attached_note(project: &Project, anchor_id: &AnchorId) -> bool {
+    locked_anchor_attached_notes(project, anchor_id)
 }
 
 /// Удаляет точку привязки и все связанные с ней пути. Если точка была выделена,
@@ -1053,6 +1163,16 @@ pub fn delete_anchor(tab: &mut AtlasTab, anchor_id: &AnchorId) -> bool {
     }) {
         return false;
     }
+    let mut probe = tab.project.clone();
+    for location in &mut probe.locations {
+        location.anchors.retain(|anchor| &anchor.id != anchor_id);
+    }
+    probe
+        .paths
+        .retain(|path| &path.from != anchor_id && &path.to != anchor_id);
+    if locked_note_targets_removed(&tab.project, &probe) {
+        return false;
+    }
     let location_id = location.id.clone();
     let was_selected = matches!(&tab.selection, Selection::Anchor(id) if id == anchor_id);
     let before = tab.project.clone();
@@ -1062,6 +1182,7 @@ pub fn delete_anchor(tab: &mut AtlasTab, anchor_id: &AnchorId) -> bool {
     tab.project
         .paths
         .retain(|path| &path.from != anchor_id && &path.to != anchor_id);
+    clear_dangling_note_attachments(&mut tab.project);
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
     tab.prune_route_highlight();
@@ -1277,8 +1398,9 @@ fn build_clipboard(
 /// Все объекты получают новые идентификаторы; к названию/заголовку добавляется
 /// « (копия)» в пределах лимитов длины. Изображения локаций переносятся в
 /// `tab.assets` копиями `ImageAsset` по content hash. Привязка заметки
-/// переназначается на скопированную локацию или снимается, если локации в
-/// буфере нет. Для пути проверяются якоря целевой вкладки (`MissingAnchors`).
+/// переназначается на скопированную цель (Location/Anchor/Path/Group) или снимается,
+/// если цели в буфере нет; `Anchor.size` сохраняется. Для пути проверяются якоря
+/// целевой вкладки (`MissingAnchors`).
 /// Лимиты проверяются до любых изменений (атомарно); при успехе пишется одна
 /// запись истории, а выделение переключается на вставленные объекты.
 pub fn paste_clipboard(
@@ -1318,6 +1440,16 @@ pub fn paste_clipboard(
     let mut group_map: HashMap<GroupId, GroupId> = HashMap::new();
     for group in &clipboard.groups {
         group_map.insert(group.id.clone(), GroupId(new_id("grp")));
+    }
+    let mut anchor_map: HashMap<AnchorId, AnchorId> = HashMap::new();
+    for location in &clipboard.locations {
+        for anchor in &location.anchors {
+            anchor_map.insert(anchor.id.clone(), AnchorId(new_id("pin")));
+        }
+    }
+    let mut path_map: HashMap<PathId, PathId> = HashMap::new();
+    for path in &clipboard.paths {
+        path_map.insert(path.id.clone(), PathId(new_id("way")));
     }
 
     let mut asset_map: HashMap<AssetId, AssetId> = HashMap::new();
@@ -1376,10 +1508,14 @@ pub fn paste_clipboard(
                 .anchors
                 .iter()
                 .map(|anchor| Anchor {
-                    id: AnchorId(new_id("pin")),
+                    id: anchor_map
+                        .get(&anchor.id)
+                        .cloned()
+                        .unwrap_or_else(|| AnchorId(new_id("pin"))),
                     name: anchor.name.clone(),
                     u: anchor.u,
                     v: anchor.v,
+                    size: anchor.size,
                 })
                 .collect();
             let image = asset_map
@@ -1413,13 +1549,13 @@ pub fn paste_clipboard(
         .iter()
         .map(|note| {
             let attachment = note.attachment.as_ref().and_then(|attachment| {
-                location_map
-                    .get(&attachment.location_id)
-                    .map(|new_location| NoteAttachment {
-                        location_id: new_location.clone(),
-                        u: attachment.u,
-                        v: attachment.v,
-                    })
+                remap_note_attachment(
+                    attachment,
+                    &location_map,
+                    &anchor_map,
+                    &path_map,
+                    &group_map,
+                )
             });
             let group_id = note
                 .group_id
@@ -1448,7 +1584,10 @@ pub fn paste_clipboard(
         .iter()
         .map(|path| {
             let mut copy = path.clone();
-            copy.id = PathId(new_id("way"));
+            copy.id = path_map
+                .get(&path.id)
+                .cloned()
+                .unwrap_or_else(|| PathId(new_id("way")));
             copy.name = copied_title(&path.name, MAX_TITLE_CHARS);
             copy
         })
@@ -1500,6 +1639,7 @@ pub fn paste_clipboard(
     tab.project.notes.extend(new_notes);
     tab.project.paths.extend(new_paths);
     tab.project.groups.extend(new_groups);
+    sync_note_attachments(&mut tab.project);
     tab.history.record(before, &tab.project);
     tab.selection = selection.clone();
     Ok(selection)
@@ -1523,6 +1663,47 @@ fn copied_title(text: &str, max_chars: usize) -> String {
     result
 }
 
+fn remap_note_attachment(
+    attachment: &NoteAttachment,
+    location_map: &HashMap<LocationId, LocationId>,
+    anchor_map: &HashMap<AnchorId, AnchorId>,
+    path_map: &HashMap<PathId, PathId>,
+    group_map: &HashMap<GroupId, GroupId>,
+) -> Option<NoteAttachment> {
+    match attachment {
+        NoteAttachment::Location { location_id, u, v } => {
+            location_map
+                .get(location_id)
+                .map(|new_id| NoteAttachment::Location {
+                    location_id: new_id.clone(),
+                    u: *u,
+                    v: *v,
+                })
+        }
+        NoteAttachment::Anchor {
+            anchor_id,
+            offset_x,
+            offset_y,
+        } => anchor_map
+            .get(anchor_id)
+            .map(|new_id| NoteAttachment::Anchor {
+                anchor_id: new_id.clone(),
+                offset_x: *offset_x,
+                offset_y: *offset_y,
+            }),
+        NoteAttachment::Path { path_id } => {
+            path_map.get(path_id).map(|new_id| NoteAttachment::Path {
+                path_id: new_id.clone(),
+            })
+        }
+        NoteAttachment::Group { group_id } => {
+            group_map.get(group_id).map(|new_id| NoteAttachment::Group {
+                group_id: new_id.clone(),
+            })
+        }
+    }
+}
+
 /// Удаляет путь; если он был выделен, выделение снимается.
 pub fn delete_path(tab: &mut AtlasTab, path_id: &PathId) -> bool {
     let Some(path) = find_path(&tab.project, path_id) else {
@@ -1531,8 +1712,18 @@ pub fn delete_path(tab: &mut AtlasTab, path_id: &PathId) -> bool {
     if effective_path_locked(&tab.project, path) {
         return false;
     }
+    if tab.project.notes.iter().any(|note| {
+        effective_note_locked(&tab.project, note)
+            && matches!(
+                note.attachment.as_ref(),
+                Some(NoteAttachment::Path { path_id: target }) if target == path_id
+            )
+    }) {
+        return false;
+    }
     let before = tab.project.clone();
     tab.project.paths.retain(|path| &path.id != path_id);
+    clear_dangling_note_attachments(&mut tab.project);
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
     tab.prune_route_highlight();
@@ -1955,15 +2146,32 @@ pub fn delete_note(tab: &mut AtlasTab, note_id: &NoteId) -> bool {
     if effective_note_locked(&tab.project, note) {
         return false;
     }
+    let mut probe = tab.project.clone();
+    probe.notes.retain(|note| &note.id != note_id);
+    {
+        let Project {
+            locations,
+            notes,
+            groups,
+            ..
+        } = &mut probe;
+        remove_empty_groups(groups, locations, notes);
+    }
+    if locked_note_targets_removed(&tab.project, &probe) {
+        return false;
+    }
     let before = tab.project.clone();
-    tab.project.notes.retain(|note| &note.id != note_id);
-    let Project {
-        locations,
-        notes,
-        groups,
-        ..
-    } = &mut tab.project;
-    remove_empty_groups(groups, locations, notes);
+    {
+        tab.project.notes.retain(|note| &note.id != note_id);
+        let Project {
+            locations,
+            notes,
+            groups,
+            ..
+        } = &mut tab.project;
+        remove_empty_groups(groups, locations, notes);
+    }
+    clear_dangling_note_attachments(&mut tab.project);
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
     true
@@ -2045,51 +2253,110 @@ pub fn move_note(tab: &mut AtlasTab, note_id: &NoteId, dx: f32, dy: f32) -> bool
     tab.history.record(before, &tab.project)
 }
 
-/// Прикрепляет заметку к локации.
+/// Прикрепляет заметку к цели (`NoteTarget`), заменяя прежнюю привязку.
 ///
-/// `u, v` вычисляются из текущей мировой позиции заметки (с ограничением
-/// `[MIN_ATTACH, MAX_ATTACH]`), `x, y` синхронизируются с ними. Повторная привязка
-/// к той же локации — без изменений; привязка к другой локации пересчитывает `u, v`.
-pub fn attach_note(tab: &mut AtlasTab, note_id: &NoteId, location_id: &LocationId) -> bool {
+/// Для локации `u, v` вычисляются из текущей мировой позиции заметки (с ограничением
+/// `[MIN_ATTACH, MAX_ATTACH]`), `x, y` синхронизируются с ними. Для точки сохраняется
+/// мировой offset от якоря (`offset_x = note.x - anchor_world.x`, `offset_y = note.y -
+/// anchor_world.y`), позиция заметки не меняется. Для пути и группы сохраняется только
+/// ссылка, позиция не меняется. Заблокированная заметка и отсутствующая цель
+/// отклоняются (`false`); совпадающая привязка — no-op (`false`); одна запись истории.
+pub fn attach_note_to(tab: &mut AtlasTab, note_id: &NoteId, target: &NoteTarget) -> bool {
     let Some(note) = find_note(&tab.project, note_id) else {
         return false;
     };
     if effective_note_locked(&tab.project, note) {
         return false;
     }
-    let Some(location) = find_location(&tab.project, location_id) else {
-        return false;
+    let (attachment, new_x, new_y) = match target {
+        NoteTarget::Location(location_id) => {
+            let Some(location) = find_location(&tab.project, location_id) else {
+                return false;
+            };
+            if !is_valid_location_geometry(location) {
+                return false;
+            }
+            let (raw_u, raw_v) = raw_attachment(location, note.x, note.y);
+            let u = clamp_attach(raw_u);
+            let v = clamp_attach(raw_v);
+            let (x, y) = if u == raw_u && v == raw_v {
+                (note.x, note.y)
+            } else {
+                attached_note_pos(location, u, v)
+            };
+            (
+                NoteAttachment::Location {
+                    location_id: location_id.clone(),
+                    u,
+                    v,
+                },
+                x,
+                y,
+            )
+        }
+        NoteTarget::Anchor(anchor_id) => {
+            let Some((location, anchor)) = find_anchor(&tab.project, anchor_id) else {
+                return false;
+            };
+            if !is_valid_location_geometry(location) {
+                return false;
+            }
+            let world = anchor_world_pos(location, anchor);
+            let offset_x = note.x - world[0];
+            let offset_y = note.y - world[1];
+            if !offset_x.is_finite() || !offset_y.is_finite() {
+                return false;
+            }
+            (
+                NoteAttachment::Anchor {
+                    anchor_id: anchor_id.clone(),
+                    offset_x,
+                    offset_y,
+                },
+                note.x,
+                note.y,
+            )
+        }
+        NoteTarget::Path(path_id) => {
+            if find_path(&tab.project, path_id).is_none() {
+                return false;
+            }
+            (
+                NoteAttachment::Path {
+                    path_id: path_id.clone(),
+                },
+                note.x,
+                note.y,
+            )
+        }
+        NoteTarget::Group(group_id) => {
+            if find_group(&tab.project, group_id).is_none() {
+                return false;
+            }
+            (
+                NoteAttachment::Group {
+                    group_id: group_id.clone(),
+                },
+                note.x,
+                note.y,
+            )
+        }
     };
-    if !is_valid_location_geometry(location) {
+    if note.attachment.as_ref() == Some(&attachment) && note.x == new_x && note.y == new_y {
         return false;
     }
-    let already_attached = match &note.attachment {
-        Some(attachment) => &attachment.location_id == location_id,
-        None => false,
-    };
-    if already_attached {
-        return false;
-    }
-    let (raw_u, raw_v) = raw_attachment(location, note.x, note.y);
-    let u = clamp_attach(raw_u);
-    let v = clamp_attach(raw_v);
-    let (x, y) = if u == raw_u && v == raw_v {
-        (note.x, note.y)
-    } else {
-        attached_note_pos(location, u, v)
-    };
-    let attachment = NoteAttachment {
-        location_id: location_id.clone(),
-        u,
-        v,
-    };
     let before = tab.project.clone();
     if let Some(note) = find_note_mut(&mut tab.project, note_id) {
         note.attachment = Some(attachment);
-        note.x = x;
-        note.y = y;
+        note.x = new_x;
+        note.y = new_y;
     }
     tab.history.record(before, &tab.project)
+}
+
+/// Прикрепляет заметку к локации (обёртка [`attach_note_to`] для `NoteTarget::Location`).
+pub fn attach_note(tab: &mut AtlasTab, note_id: &NoteId, location_id: &LocationId) -> bool {
+    attach_note_to(tab, note_id, &NoteTarget::Location(location_id.clone()))
 }
 
 /// Открепляет заметку, сохраняя её текущие мировые координаты `x, y`.
@@ -2142,31 +2409,39 @@ pub fn group_blocks(tab: &mut AtlasTab, blocks: &[BlockRef]) -> Result<GroupId, 
     let name = next_group_name(&tab.project.groups);
     let color = next_group_color(&tab.project.groups);
     let before = tab.project.clone();
-    let Project {
-        locations,
-        notes,
-        groups,
-        ..
-    } = &mut tab.project;
-    for location in &mut *locations {
-        if unique.contains(&BlockRef::Location(location.id.clone())) {
-            location.group_id = Some(group_id.clone());
+    let mut next = tab.project.clone();
+    {
+        let Project {
+            locations,
+            notes,
+            groups,
+            ..
+        } = &mut next;
+        for location in &mut *locations {
+            if unique.contains(&BlockRef::Location(location.id.clone())) {
+                location.group_id = Some(group_id.clone());
+            }
         }
-    }
-    for note in &mut *notes {
-        if unique.contains(&BlockRef::Note(note.id.clone())) {
-            note.group_id = Some(group_id.clone());
+        for note in &mut *notes {
+            if unique.contains(&BlockRef::Note(note.id.clone())) {
+                note.group_id = Some(group_id.clone());
+            }
         }
+        groups.push(Group {
+            id: group_id.clone(),
+            name,
+            color,
+            parent_id: None,
+            hidden: false,
+            locked: false,
+        });
+        remove_empty_groups(groups, locations, notes);
     }
-    groups.push(Group {
-        id: group_id.clone(),
-        name,
-        color,
-        parent_id: None,
-        hidden: false,
-        locked: false,
-    });
-    remove_empty_groups(groups, locations, notes);
+    if locked_note_targets_removed(&tab.project, &next) {
+        return Err(GroupError::Locked);
+    }
+    clear_dangling_note_attachments(&mut next);
+    tab.project = next;
     tab.history.record(before, &tab.project);
     tab.selection = Selection::Group(group_id.clone());
     Ok(group_id)
@@ -2181,6 +2456,15 @@ pub fn ungroup(tab: &mut AtlasTab, group_id: &GroupId) -> bool {
         return false;
     };
     if group_subtree_is_locked(&tab.project, group_id) {
+        return false;
+    }
+    if tab.project.notes.iter().any(|note| {
+        effective_note_locked(&tab.project, note)
+            && matches!(
+                note.attachment.as_ref(),
+                Some(NoteAttachment::Group { group_id: target }) if target == group_id
+            )
+    }) {
         return false;
     }
     let parent = group.parent_id.clone();
@@ -2201,6 +2485,7 @@ pub fn ungroup(tab: &mut AtlasTab, group_id: &GroupId) -> bool {
             note.group_id = parent.clone();
         }
     }
+    clear_dangling_note_attachments(&mut tab.project);
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
     drop_hidden_from_selection(tab);
@@ -2242,27 +2527,21 @@ pub fn delete_group(tab: &mut AtlasTab, group_id: &GroupId) -> bool {
         }
     }
     let before = tab.project.clone();
-    let Project {
-        locations,
-        paths,
-        notes,
-        groups,
-        ..
-    } = &mut tab.project;
-    locations.retain(|location| !location_ids.contains(&location.id));
-    paths.retain(|path| !path_uses_anchor(path, &anchor_ids));
-    notes.retain(|note| !note_ids.contains(&note.id));
-    for note in notes.iter_mut() {
-        let attached_here = matches!(
-            &note.attachment,
-            Some(attachment) if location_ids.contains(&attachment.location_id)
-        );
-        if attached_here {
-            note.attachment = None;
-        }
+    {
+        let Project {
+            locations,
+            paths,
+            notes,
+            groups,
+            ..
+        } = &mut tab.project;
+        locations.retain(|location| !location_ids.contains(&location.id));
+        paths.retain(|path| !path_uses_anchor(path, &anchor_ids));
+        notes.retain(|note| !note_ids.contains(&note.id));
+        groups.retain(|group| !removed.contains(&group.id));
+        remove_empty_groups(groups, locations, notes);
     }
-    groups.retain(|group| !removed.contains(&group.id));
-    remove_empty_groups(groups, locations, notes);
+    clear_dangling_note_attachments(&mut tab.project);
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
     drop_hidden_from_selection(tab);
@@ -2296,7 +2575,8 @@ pub fn set_group_parent(tab: &mut AtlasTab, group_id: &GroupId, parent: Option<&
     }
     let new_parent = parent.cloned();
     let before = tab.project.clone();
-    if let Some(group) = find_group_mut(&mut tab.project, group_id) {
+    let mut next = tab.project.clone();
+    if let Some(group) = find_group_mut(&mut next, group_id) {
         group.parent_id = new_parent;
     }
     {
@@ -2305,9 +2585,17 @@ pub fn set_group_parent(tab: &mut AtlasTab, group_id: &GroupId, parent: Option<&
             notes,
             groups,
             ..
-        } = &mut tab.project;
+        } = &mut next;
         remove_empty_groups(groups, locations, notes);
     }
+    if locked_note_targets_removed(&tab.project, &next) {
+        return false;
+    }
+    clear_dangling_note_attachments(&mut next);
+    if before == next {
+        return false;
+    }
+    tab.project = next;
     let changed = tab.history.record(before, &tab.project);
     if changed {
         tab.normalize_selection();
@@ -2368,10 +2656,11 @@ pub fn remove_from_group(tab: &mut AtlasTab, group_id: &GroupId, block: &BlockRe
         return false;
     }
     let before = tab.project.clone();
+    let mut next = tab.project.clone();
     let mut removed = false;
     match block {
         BlockRef::Location(id) => {
-            if let Some(location) = find_location_mut(&mut tab.project, id)
+            if let Some(location) = find_location_mut(&mut next, id)
                 && location.group_id.as_ref() == Some(group_id)
             {
                 location.group_id = None;
@@ -2379,7 +2668,7 @@ pub fn remove_from_group(tab: &mut AtlasTab, group_id: &GroupId, block: &BlockRe
             }
         }
         BlockRef::Note(id) => {
-            if let Some(note) = find_note_mut(&mut tab.project, id)
+            if let Some(note) = find_note_mut(&mut next, id)
                 && note.group_id.as_ref() == Some(group_id)
             {
                 note.group_id = None;
@@ -2390,13 +2679,20 @@ pub fn remove_from_group(tab: &mut AtlasTab, group_id: &GroupId, block: &BlockRe
     if !removed {
         return false;
     }
-    let Project {
-        locations,
-        notes,
-        groups,
-        ..
-    } = &mut tab.project;
-    remove_empty_groups(groups, locations, notes);
+    {
+        let Project {
+            locations,
+            notes,
+            groups,
+            ..
+        } = &mut next;
+        remove_empty_groups(groups, locations, notes);
+    }
+    if locked_note_targets_removed(&tab.project, &next) {
+        return false;
+    }
+    clear_dangling_note_attachments(&mut next);
+    tab.project = next;
     tab.history.record(before, &tab.project);
     tab.normalize_selection();
     true
@@ -2492,7 +2788,7 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
     }
     let valid = match &kind {
         DragKind::Move | DragKind::Resize(_) | DragKind::ResizeNote(_) => true,
-        DragKind::Anchor { location_id, .. } => {
+        DragKind::Anchor { location_id, .. } | DragKind::ResizeAnchor { location_id, .. } => {
             find_location(&tab.project, location_id).is_some_and(is_valid_location_geometry)
         }
         DragKind::Waypoint { path_id, index } => {
@@ -2534,6 +2830,21 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
             .unwrap_or((0.0, 0.0)),
         _ => (0.0, 0.0),
     };
+    let start_size = match &kind {
+        DragKind::ResizeAnchor {
+            anchor_id,
+            location_id,
+        } => find_location(&tab.project, location_id)
+            .and_then(|location| {
+                location
+                    .anchors
+                    .iter()
+                    .find(|anchor| &anchor.id == anchor_id)
+            })
+            .map(|anchor| anchor.size.unwrap_or(ANCHOR_RADIUS))
+            .unwrap_or(ANCHOR_RADIUS),
+        _ => 0.0,
+    };
     tab.history.begin_transaction(&tab.project);
     tab.drag = Some(DragSession {
         kind,
@@ -2543,6 +2854,7 @@ pub fn begin_drag(tab: &mut AtlasTab, kind: DragKind) -> bool {
         start_height,
         start_u,
         start_v,
+        start_size,
     });
     true
 }
@@ -2585,6 +2897,11 @@ pub fn update_drag(tab: &mut AtlasTab, dx: f32, dy: f32) -> bool {
 /// `start_height + dy` и требуемой высоты при новой ширине. `note_required_height`
 /// задаёт измеренную требуемую высоту карточки (хром + тело, как у `note_height`)
 /// по `(текст, ширина)` в мировых px; `None` использует оценку `geometry::note_height`.
+/// Для `ResizeAnchor` радиус считается от `start_size` как проекция суммарного
+/// смещения указателя на диагональ ручки: `start_size + (dx + dy) / sqrt(2)`,
+/// с ограничением `[MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE]`; в `Anchor.size` пишется
+/// `Some(radius)` (если собственный размер уже `None` и радиус совпадает со стандартным,
+/// остаётся `None`).
 /// Если ширина и высота не изменились (в пределах `1e-4`), проект остаётся снимком
 /// и возвращается `false` (автоматическая высота `None` не превращается в `Some`).
 /// Возвращает `true`, если проект отличается от снимка начала перетаскивания.
@@ -2608,6 +2925,7 @@ pub fn update_drag_with_note_metrics(
         .drag
         .as_ref()
         .map_or((0.0, 0.0), |session| (session.start_u, session.start_v));
+    let start_size = tab.drag.as_ref().map_or(0.0, |session| session.start_size);
     let Some(mut project) = tab.history.transaction_snapshot().cloned() else {
         return false;
     };
@@ -2650,6 +2968,43 @@ pub fn update_drag_with_note_metrics(
                     anchor.u = u;
                     anchor.v = v;
                 }
+                sync_note_attachments_for_anchor(&mut project, anchor_id);
+                true
+            }
+        }
+        DragKind::ResizeAnchor {
+            anchor_id,
+            location_id,
+        } => {
+            let Some(location) = find_location(&project, location_id) else {
+                return false;
+            };
+            let Some(current_size) = location
+                .anchors
+                .iter()
+                .find(|anchor| &anchor.id == anchor_id)
+                .map(|anchor| anchor.size)
+            else {
+                return false;
+            };
+            let radius =
+                (start_size + (dx + dy) / 2.0_f32.sqrt()).clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE);
+            let changed = match current_size {
+                Some(current) => (current - radius).abs() > 1e-4,
+                None => (radius - ANCHOR_RADIUS).abs() > 1e-4,
+            };
+            if !changed {
+                false
+            } else {
+                if let Some(location) = find_location_mut(&mut project, location_id)
+                    && let Some(anchor) = location
+                        .anchors
+                        .iter_mut()
+                        .find(|anchor| &anchor.id == anchor_id)
+                {
+                    anchor.size = Some(radius);
+                }
+                sync_note_attachments_for_anchor(&mut project, anchor_id);
                 true
             }
         }
@@ -2842,17 +3197,88 @@ fn block_is_hidden(project: &Project, block: &BlockRef) -> bool {
     }
 }
 
-/// Есть ли среди заметок, прикреплённых к любой из локаций `location_ids`,
-/// эффективно заблокированная заметка (сама или через группу).
+fn attachment_target_exists(project: &Project, attachment: &NoteAttachment) -> bool {
+    match attachment {
+        NoteAttachment::Location { location_id, .. } => {
+            find_location(project, location_id).is_some()
+        }
+        NoteAttachment::Anchor { anchor_id, .. } => find_anchor(project, anchor_id).is_some(),
+        NoteAttachment::Path { path_id } => find_path(project, path_id).is_some(),
+        NoteAttachment::Group { group_id } => find_group(project, group_id).is_some(),
+    }
+}
+
+/// Есть ли среди эффективно заблокированных заметок такая, чья цель привязки
+/// исчезнет при переходе `original` → `after` (Location/Anchor/Path/Group).
+fn locked_note_targets_removed(original: &Project, after: &Project) -> bool {
+    original.notes.iter().any(|note| {
+        effective_note_locked(original, note)
+            && note.attachment.as_ref().is_some_and(|attachment| {
+                attachment_target_exists(original, attachment)
+                    && !attachment_target_exists(after, attachment)
+            })
+    })
+}
+
+/// Снимает привязки заметок, чьи цели больше не существуют в проекте.
+/// Заблокированные заметки не изменяются; позиция заметки сохраняется.
+fn clear_dangling_note_attachments(project: &mut Project) -> bool {
+    let mut to_clear: Vec<NoteId> = Vec::new();
+    for note in &project.notes {
+        if effective_note_locked(project, note) {
+            continue;
+        }
+        if let Some(attachment) = note.attachment.as_ref()
+            && !attachment_target_exists(project, attachment)
+        {
+            to_clear.push(note.id.clone());
+        }
+    }
+    let changed = !to_clear.is_empty();
+    for id in to_clear {
+        if let Some(note) = find_note_mut(project, &id) {
+            note.attachment = None;
+        }
+    }
+    changed
+}
+
+/// Есть ли среди заметок, привязанных к локациям `location_ids` (Location) или
+/// к якорям этих локаций (Anchor), эффективно заблокированная заметка.
 fn locked_attached_notes(project: &Project, location_ids: &HashSet<LocationId>) -> bool {
     if location_ids.is_empty() {
         return false;
     }
     project.notes.iter().any(|note| {
-        note.attachment
-            .as_ref()
-            .is_some_and(|attachment| location_ids.contains(&attachment.location_id))
-            && effective_note_locked(project, note)
+        if !effective_note_locked(project, note) {
+            return false;
+        }
+        match note.attachment.as_ref() {
+            Some(NoteAttachment::Location { location_id, .. }) => {
+                location_ids.contains(location_id)
+            }
+            Some(NoteAttachment::Anchor { anchor_id, .. }) => {
+                project.locations.iter().any(|location| {
+                    location_ids.contains(&location.id)
+                        && location
+                            .anchors
+                            .iter()
+                            .any(|anchor| &anchor.id == anchor_id)
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Есть ли эффективно заблокированная заметка с Anchor-целью на этом якоре.
+fn locked_anchor_attached_notes(project: &Project, anchor_id: &AnchorId) -> bool {
+    project.notes.iter().any(|note| {
+        effective_note_locked(project, note)
+            && matches!(
+                note.attachment.as_ref(),
+                Some(NoteAttachment::Anchor { anchor_id: target, .. }) if target == anchor_id
+            )
     })
 }
 
@@ -2966,6 +3392,23 @@ fn drag_targets_mutable(project: &Project, selection: &Selection, kind: &DragKin
                         .anchors
                         .iter()
                         .any(|anchor| &anchor.id == anchor_id)
+                    && !locked_anchor_attached_notes(project, anchor_id)
+            }),
+        DragKind::ResizeAnchor {
+            anchor_id,
+            location_id,
+        } => project
+            .locations
+            .iter()
+            .find(|location| &location.id == location_id)
+            .is_some_and(|location| {
+                !effective_location_hidden(project, location)
+                    && !effective_location_locked(project, location)
+                    && location
+                        .anchors
+                        .iter()
+                        .any(|anchor| &anchor.id == anchor_id)
+                    && !locked_anchor_attached_notes(project, anchor_id)
             }),
         DragKind::Resize(location_id) => project
             .locations
@@ -3224,24 +3667,115 @@ fn raw_attachment(location: &Location, x: f32, y: f32) -> (f32, f32) {
     (u, v)
 }
 
-fn sync_attached_notes(project: &mut Project, location_id: &LocationId) {
-    let Some(location) = find_location(project, location_id) else {
-        return;
-    };
-    let location_x = location.x;
-    let location_y = location.y;
-    let width = location.width;
-    let height = location.width / location.aspect;
-    for note in &mut project.notes {
-        let attached_uv = match &note.attachment {
-            Some(attachment) if &attachment.location_id == location_id => {
-                Some((attachment.u, attachment.v))
+/// Синхронизирует позиции всех заметок с Location/Anchor-целями по текущему проекту:
+/// Location — `loc.x + u*width`, `loc.y + v*height`; Anchor — `anchor_world + offset`.
+/// Заметки с Path/Group-целями и без привязки не двигаются.
+pub fn sync_note_attachments(project: &mut Project) {
+    let mut updates: Vec<(NoteId, f32, f32)> = Vec::new();
+    for note in &project.notes {
+        let Some((x, y)) = synced_note_position(project, note) else {
+            continue;
+        };
+        if x != note.x || y != note.y {
+            updates.push((note.id.clone(), x, y));
+        }
+    }
+    for (id, x, y) in updates {
+        if let Some(note) = find_note_mut(project, &id) {
+            note.x = x;
+            note.y = y;
+        }
+    }
+}
+
+fn synced_note_position(project: &Project, note: &Note) -> Option<(f32, f32)> {
+    match note.attachment.as_ref()? {
+        NoteAttachment::Location { location_id, u, v } => {
+            let location = find_location(project, location_id)?;
+            if !is_valid_location_geometry(location) {
+                return None;
+            }
+            Some(attached_note_pos(location, *u, *v))
+        }
+        NoteAttachment::Anchor {
+            anchor_id,
+            offset_x,
+            offset_y,
+        } => {
+            let world = anchor_world_pos_by_id(project, anchor_id)?;
+            Some((world[0] + offset_x, world[1] + offset_y))
+        }
+        NoteAttachment::Path { .. } | NoteAttachment::Group { .. } => None,
+    }
+}
+
+/// Синхронизирует заметки, привязанные к локации (Location) или к якорям этой
+/// локации (Anchor): позиция = `anchor_world + offset`.
+fn sync_note_attachments_for_location(project: &mut Project, location_id: &LocationId) {
+    let mut updates: Vec<(NoteId, f32, f32)> = Vec::new();
+    for note in &project.notes {
+        let position = match note.attachment.as_ref() {
+            Some(NoteAttachment::Location {
+                location_id: target,
+                u,
+                v,
+            }) if target == location_id => find_location(project, target)
+                .filter(|location| is_valid_location_geometry(location))
+                .map(|location| attached_note_pos(location, *u, *v)),
+            Some(NoteAttachment::Anchor {
+                anchor_id,
+                offset_x,
+                offset_y,
+            }) => {
+                let belongs_here = find_anchor(project, anchor_id)
+                    .is_some_and(|(location, _)| &location.id == location_id);
+                if belongs_here {
+                    anchor_world_pos_by_id(project, anchor_id)
+                        .map(|world| (world[0] + offset_x, world[1] + offset_y))
+                } else {
+                    None
+                }
             }
             _ => None,
         };
-        if let Some((u, v)) = attached_uv {
-            note.x = location_x + u * width;
-            note.y = location_y + v * height;
+        if let Some((x, y)) = position
+            && (x != note.x || y != note.y)
+        {
+            updates.push((note.id.clone(), x, y));
+        }
+    }
+    for (id, x, y) in updates {
+        if let Some(note) = find_note_mut(project, &id) {
+            note.x = x;
+            note.y = y;
+        }
+    }
+}
+
+/// Синхронизирует заметки с Anchor-целью на указанном якоре.
+fn sync_note_attachments_for_anchor(project: &mut Project, anchor_id: &AnchorId) {
+    let Some(world) = anchor_world_pos_by_id(project, anchor_id) else {
+        return;
+    };
+    let mut updates: Vec<(NoteId, f32, f32)> = Vec::new();
+    for note in &project.notes {
+        if let Some(NoteAttachment::Anchor {
+            anchor_id: target,
+            offset_x,
+            offset_y,
+        }) = note.attachment.as_ref()
+            && target == anchor_id
+        {
+            let (x, y) = (world[0] + offset_x, world[1] + offset_y);
+            if x != note.x || y != note.y {
+                updates.push((note.id.clone(), x, y));
+            }
+        }
+    }
+    for (id, x, y) in updates {
+        if let Some(note) = find_note_mut(project, &id) {
+            note.x = x;
+            note.y = y;
         }
     }
 }
@@ -3254,7 +3788,7 @@ fn apply_resize_location(project: &mut Project, location_id: &LocationId, width:
         return false;
     }
     location.width = width;
-    sync_attached_notes(project, location_id);
+    sync_note_attachments_for_location(project, location_id);
     true
 }
 
@@ -3306,54 +3840,96 @@ fn apply_move_blocks(project: &mut Project, blocks: &[BlockRef], dx: f32, dy: f3
     }
     for note in &mut *notes {
         let selected = note_ids.contains(&note.id);
-        let follows_location = match &note.attachment {
-            Some(attachment) => moved_locations.contains(&attachment.location_id),
-            None => false,
-        };
-        if follows_location {
-            let Some(attachment) = &note.attachment else {
-                continue;
-            };
-            let Some(location) = find_in_slice(locations, &attachment.location_id) else {
-                continue;
-            };
-            let (x, y) = attached_note_pos(location, attachment.u, attachment.v);
-            if note.x != x || note.y != y {
-                note.x = x;
-                note.y = y;
-                changed = true;
-            }
-        } else if selected {
-            let old_x = note.x;
-            let old_y = note.y;
-            let old_attachment = note.attachment.clone();
-            let mut new_x = note.x + dx;
-            let mut new_y = note.y + dy;
-            let mut new_attachment = note.attachment.clone();
-            if let Some(attachment) = &mut new_attachment
-                && let Some(location) = find_in_slice(locations, &attachment.location_id)
-            {
-                let (raw_u, raw_v) = raw_attachment(location, new_x, new_y);
-                let u = clamp_attach(raw_u);
-                let v = clamp_attach(raw_v);
-                attachment.u = u;
-                attachment.v = v;
-                if u != raw_u || v != raw_v {
-                    let (x, y) = attached_note_pos(location, u, v);
-                    new_x = x;
-                    new_y = y;
+        let old_x = note.x;
+        let old_y = note.y;
+        let old_attachment = note.attachment.clone();
+        let mut followed = false;
+        if let Some(attachment) = &note.attachment {
+            match attachment {
+                NoteAttachment::Location { location_id, u, v } => {
+                    if moved_locations.contains(location_id)
+                        && let Some(location) = find_in_slice(locations, location_id)
+                    {
+                        let (x, y) = attached_note_pos(location, *u, *v);
+                        note.x = x;
+                        note.y = y;
+                        followed = true;
+                    }
                 }
+                NoteAttachment::Anchor {
+                    anchor_id,
+                    offset_x,
+                    offset_y,
+                } => {
+                    if let Some((world, location_id)) =
+                        anchor_world_in_locations(locations, anchor_id)
+                        && moved_locations.contains(&location_id)
+                    {
+                        note.x = world[0] + offset_x;
+                        note.y = world[1] + offset_y;
+                        followed = true;
+                    }
+                }
+                NoteAttachment::Path { .. } | NoteAttachment::Group { .. } => {}
             }
-            let moved = new_x != old_x || new_y != old_y || new_attachment != old_attachment;
-            if moved {
-                note.x = new_x;
-                note.y = new_y;
-                note.attachment = new_attachment;
-                changed = true;
+        }
+        if !followed && selected {
+            let mut new_x = old_x + dx;
+            let mut new_y = old_y + dy;
+            let mut new_attachment = note.attachment.clone();
+            match new_attachment.as_mut() {
+                Some(NoteAttachment::Location { location_id, u, v }) => {
+                    if let Some(location) = find_in_slice(locations, location_id) {
+                        let (raw_u, raw_v) = raw_attachment(location, new_x, new_y);
+                        let cu = clamp_attach(raw_u);
+                        let cv = clamp_attach(raw_v);
+                        *u = cu;
+                        *v = cv;
+                        if cu != raw_u || cv != raw_v {
+                            let (x, y) = attached_note_pos(location, cu, cv);
+                            new_x = x;
+                            new_y = y;
+                        }
+                    }
+                }
+                Some(NoteAttachment::Anchor {
+                    anchor_id,
+                    offset_x,
+                    offset_y,
+                }) => {
+                    if let Some((world, _)) = anchor_world_in_locations(locations, anchor_id) {
+                        *offset_x = new_x - world[0];
+                        *offset_y = new_y - world[1];
+                    }
+                }
+                _ => {}
             }
+            note.x = new_x;
+            note.y = new_y;
+            note.attachment = new_attachment;
+        }
+        if note.x != old_x || note.y != old_y || note.attachment != old_attachment {
+            changed = true;
         }
     }
     changed
+}
+
+/// Мировая позиция якоря и id его локации в срезе локаций (для `apply_move_blocks`).
+fn anchor_world_in_locations(
+    locations: &[Location],
+    anchor_id: &AnchorId,
+) -> Option<([f32; 2], LocationId)> {
+    for location in locations {
+        if let Some(anchor) = location
+            .anchors
+            .iter()
+            .find(|anchor| &anchor.id == anchor_id)
+        {
+            return Some((anchor_world_pos(location, anchor), location.id.clone()));
+        }
+    }
+    None
 }
 
 fn apply_waypoint_drag(

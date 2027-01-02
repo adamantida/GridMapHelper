@@ -26,8 +26,8 @@ use gridmap_helper::geometry::{
 use gridmap_helper::model::{
     Anchor, AnchorId, AssetId, DEFAULT_BLOCK_Z, DEFAULT_PATH_Z, LOCATION_ASPECT_MAX,
     LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX, LOCATION_WIDTH_MIN, LayerKind, Location, LocationId,
-    MAX_ATTACH, MIN_ATTACH, NOTE_DEFAULT_WIDTH, Note, NoteId, NoteTone, Path, PathId, PathKind,
-    PathRouting, PathShape, Project, TabId, layer_sort_key,
+    MAX_ATTACH, MIN_ATTACH, NOTE_DEFAULT_WIDTH, Note, NoteAttachment, NoteId, NoteTone, Path,
+    PathId, PathKind, PathRouting, PathShape, Project, TabId, layer_sort_key,
 };
 use gridmap_helper::persistence::{
     FORMAT_ID, FORMAT_VERSION, LoadError, ProjectFile, read_project_file, validate_project_file,
@@ -55,6 +55,7 @@ fn make_anchor(id: &str, u: f32, v: f32) -> Anchor {
         name: id.to_owned(),
         u,
         v,
+        size: None,
     }
 }
 
@@ -805,12 +806,12 @@ fn f08_attach_note_refuses_invalid_geometry_and_keeps_valid_extremes_finite() {
             .find(|note| note.id == note_id)
             .expect("note-1");
         let attachment = note.attachment.as_ref().expect("note must be attached");
-        assert_eq!(attachment.location_id, LocationId::from("loc-extreme"));
-        assert!(attachment.u.is_finite() && attachment.v.is_finite());
-        assert!(
-            (MIN_ATTACH..=MAX_ATTACH).contains(&attachment.u)
-                && (MIN_ATTACH..=MAX_ATTACH).contains(&attachment.v)
-        );
+        let NoteAttachment::Location { location_id, u, v } = attachment else {
+            panic!("expected Location attachment, got {attachment:?}");
+        };
+        assert_eq!(*location_id, LocationId::from("loc-extreme"));
+        assert!(u.is_finite() && v.is_finite());
+        assert!((MIN_ATTACH..=MAX_ATTACH).contains(u) && (MIN_ATTACH..=MAX_ATTACH).contains(v));
         assert!(note.x.is_finite() && note.y.is_finite());
         assert_eq!(tab.history.undo_len(), 1);
     }
@@ -837,7 +838,10 @@ fn f08_attach_note_refuses_invalid_geometry_and_keeps_valid_extremes_finite() {
         .find(|note| note.id == note_id)
         .expect("note-1");
     let attachment = note.attachment.as_ref().expect("note must be attached");
-    assert_eq!((attachment.u, attachment.v), (0.0, 0.0));
+    let NoteAttachment::Location { u, v, .. } = attachment else {
+        panic!("expected Location attachment, got {attachment:?}");
+    };
+    assert_eq!((*u, *v), (0.0, 0.0));
     assert_eq!((note.x, note.y), (10.0, 20.0));
     assert!(note.x.is_finite() && note.y.is_finite());
 }
@@ -1478,7 +1482,7 @@ fn f12_pending_delete_blocks_file_actions_and_other_modal_keys_do_not_confirm() 
     use gridmap_helper::ui::{ChromeAction, InspectorDeleteRequest};
 
     let ctx = egui::Context::default();
-    let mut app = GridMapApp::new_headless();
+    let mut app = GridMapApp::new_headless_with_demo();
     let target = LocationId::from("loc-observatory");
     let before = app.tabs.active().expect("demo tab").project.clone();
     {
@@ -1568,7 +1572,7 @@ fn f14_delete_confirmation_ignores_keys_with_focused_text_input_or_hidden_inspec
     use gridmap_helper::ui::InspectorDeleteRequest;
 
     let ctx = egui::Context::default();
-    let mut app = GridMapApp::new_headless();
+    let mut app = GridMapApp::new_headless_with_demo();
     let before = app.tabs.active().expect("demo tab").project.clone();
     {
         let GridMapApp { tabs, canvas, .. } = &mut app;

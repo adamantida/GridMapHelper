@@ -83,12 +83,14 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                         name: "Северные ворота".to_owned(),
                         u: 0.84,
                         v: 0.3,
+                        size: None,
                     },
                     Anchor {
                         id: AnchorId::from("pin-pass-view"),
                         name: "Смотровая площадка".to_owned(),
                         u: 0.64,
                         v: 0.8,
+                        size: None,
                     },
                 ],
                 z_index: 3,
@@ -110,6 +112,7 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                     name: "Рыночная площадь".to_owned(),
                     u: 0.73,
                     v: 0.55,
+                    size: None,
                 }],
                 z_index: 0,
                 group_id: None,
@@ -156,7 +159,7 @@ fn full_project() -> (Project, AssetStore, Viewport) {
                 text: "В порту видели корабль без флага.".to_owned(),
                 z_index: 12,
                 group_id: Some(GroupId::from("grp-north")),
-                attachment: Some(NoteAttachment {
+                attachment: Some(NoteAttachment::Location {
                     location_id: LocationId::from("loc-pass"),
                     u: 0.25,
                     v: -1.5,
@@ -215,6 +218,9 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
         "\"hidden\"",
         "\"locked\"",
         "\"parentId\"",
+        "\"size\"",
+        "\"offsetX\"",
+        "\"offsetY\"",
     ] {
         assert!(
             !raw.contains(legacy_marker),
@@ -271,6 +277,15 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
     assert_eq!(pass.anchors[0].u, 0.84);
     assert_eq!(pass.anchors[0].v, 0.3);
     assert_eq!(pass.anchors[1].id, AnchorId::from("pin-pass-view"));
+    for location in &loaded.project.locations {
+        for anchor in &location.anchors {
+            assert_eq!(
+                anchor.size, None,
+                "legacy fixture anchor {} must default size=None",
+                anchor.id
+            );
+        }
+    }
 
     let pass_asset = loaded
         .assets
@@ -421,8 +436,16 @@ fn legacy_fixture_roundtrips_through_write_and_read() {
     assert_eq!(value["project"]["roads"][0]["zIndex"], json!(5));
     assert_eq!(value["project"]["notes"][0]["zIndex"], json!(0));
     assert_eq!(value["project"]["notes"][0]["attachedTo"], Value::Null);
-    assert_eq!(value["project"]["notes"][0]["attachU"], json!(0.0));
-    assert_eq!(value["project"]["notes"][0]["attachV"], json!(0.0));
+    assert!(
+        value["project"]["notes"][0].get("attachU").is_none(),
+        "zero attachU must be omitted from legacy rewrite"
+    );
+    assert!(
+        value["project"]["notes"][0].get("attachV").is_none(),
+        "zero attachV must be omitted from legacy rewrite"
+    );
+    assert!(value["project"]["notes"][0].get("offsetX").is_none());
+    assert!(value["project"]["notes"][0].get("offsetY").is_none());
     assert_eq!(value["project"]["groups"], json!([]));
     for collection in ["nodes", "roads", "notes"] {
         for entity in value["project"][collection]
@@ -436,6 +459,20 @@ fn legacy_fixture_roundtrips_through_write_and_read() {
             assert!(
                 entity.get("locked").is_none(),
                 "legacy default locked must not be written back: {entity}"
+            );
+        }
+    }
+    for node in value["project"]["nodes"]
+        .as_array()
+        .expect("legacy nodes must be an array")
+    {
+        for anchor in node["anchors"]
+            .as_array()
+            .expect("legacy anchors must be an array")
+        {
+            assert!(
+                anchor.get("size").is_none(),
+                "legacy default anchor size must not be written back: {anchor}"
             );
         }
     }
@@ -522,6 +559,20 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
         "wire format uses src, not domain image"
     );
     assert!(pass_node.get("z_index").is_none());
+    for node in value["project"]["nodes"]
+        .as_array()
+        .expect("full nodes must be an array")
+    {
+        for anchor in node["anchors"]
+            .as_array()
+            .expect("full anchors must be an array")
+        {
+            assert!(
+                anchor.get("size").is_none(),
+                "default anchor size must be omitted from JSON: {anchor}"
+            );
+        }
+    }
     let harbor_node = &value["project"]["nodes"][1];
     assert_eq!(harbor_node["id"], json!("loc-harbor"));
     assert_eq!(harbor_node["zIndex"], json!(0));
@@ -565,6 +616,14 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
     assert_eq!(attached["attachU"], json!(0.25));
     assert_eq!(attached["attachV"], json!(-1.5));
     assert!(
+        attached.get("offsetX").is_none(),
+        "Location target must not write offsetX: {attached}"
+    );
+    assert!(
+        attached.get("offsetY").is_none(),
+        "Location target must not write offsetY: {attached}"
+    );
+    assert!(
         attached.get("attachment").is_none(),
         "wire format uses flat attachedTo/attachU/attachV"
     );
@@ -573,8 +632,16 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
     assert_eq!(free["id"], json!("note-free"));
     assert_eq!(free["tone"], json!("wine"));
     assert_eq!(free["attachedTo"], Value::Null);
-    assert_eq!(free["attachU"], json!(0.0));
-    assert_eq!(free["attachV"], json!(0.0));
+    assert!(
+        free.get("attachU").is_none(),
+        "zero attachU must be omitted: {free}"
+    );
+    assert!(
+        free.get("attachV").is_none(),
+        "zero attachV must be omitted: {free}"
+    );
+    assert!(free.get("offsetX").is_none());
+    assert!(free.get("offsetY").is_none());
     assert_eq!(free["groupId"], Value::Null);
 
     assert!(value["viewport"]["x"].is_number());
@@ -1249,4 +1316,611 @@ fn invalid_group_tree_is_rejected_on_write_and_read() {
         matches!(&error, LoadError::UnknownReference { field, id } if *field == "groups.parentId" && id == "grp-missing"),
         "{error:?}"
     );
+}
+
+fn note_with_attachment(id: &str, x: f32, y: f32, attachment: NoteAttachment) -> Note {
+    Note {
+        id: NoteId::from(id),
+        x,
+        y,
+        width: NOTE_DEFAULT_WIDTH,
+        height: None,
+        tone: NoteTone::Parchment,
+        title: id.to_owned(),
+        text: String::new(),
+        z_index: DEFAULT_BLOCK_Z,
+        group_id: None,
+        attachment: Some(attachment),
+        hidden: false,
+        locked: false,
+    }
+}
+
+#[test]
+fn anchor_size_roundtrips_through_file_and_rejects_invalid_sizes() {
+    let (mut project, assets, viewport) = full_project();
+    project.locations[0].anchors[0].size = Some(MIN_ANCHOR_SIZE);
+    project.locations[0].anchors[1].size = None;
+    project.locations[1].anchors[0].size = Some(MAX_ANCHOR_SIZE);
+
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("anchor-size.gridmap");
+    write_project_file(&path, &project, &assets, Some(viewport))
+        .expect("anchors with custom sizes must write");
+    let text = fs::read_to_string(&path).expect("written file must be readable");
+    let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
+    let nodes = value["project"]["nodes"]
+        .as_array()
+        .expect("nodes must be an array");
+    assert_eq!(nodes[0]["anchors"][0]["size"], json!(4.0_f32));
+    assert!(
+        nodes[0]["anchors"][1].get("size").is_none(),
+        "anchor with size=None must omit size: {}",
+        nodes[0]["anchors"][1]
+    );
+    assert_eq!(nodes[1]["anchors"][0]["size"], json!(32.0_f32));
+    assert!(
+        nodes[0]["anchors"][0].get("width").is_none(),
+        "anchor wire format uses size, not width"
+    );
+
+    let loaded = read_project_file(&path).expect("written sized anchors must load");
+    assert_eq!(
+        loaded.project, project,
+        "anchor sizes must survive file roundtrip"
+    );
+    assert_eq!(
+        loaded.project.locations[0].anchors[0].size,
+        Some(MIN_ANCHOR_SIZE)
+    );
+    assert_eq!(loaded.project.locations[0].anchors[1].size, None);
+    assert_eq!(
+        loaded.project.locations[1].anchors[0].size,
+        Some(MAX_ANCHOR_SIZE)
+    );
+
+    // Невалидные размеры: запись отклоняется, существующий файл не меняется.
+    let original_bytes = fs::read(&path).expect("written file must be readable");
+    for bad in [MIN_ANCHOR_SIZE - 0.5, MAX_ANCHOR_SIZE + 0.5, 0.0] {
+        let mut broken = project.clone();
+        broken.locations[0].anchors[0].size = Some(bad);
+        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+            .expect_err("out-of-range anchor size must be rejected on write");
+        assert!(
+            matches!(&error, LoadError::OutOfRange { field, .. } if field.as_str() == "anchors.size"),
+            "size={bad}: {error:?}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("file must stay readable"),
+            original_bytes,
+            "failed write must preserve existing file"
+        );
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut broken = project.clone();
+        broken.locations[0].anchors[0].size = Some(bad);
+        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+            .expect_err("non-finite anchor size must be rejected on write");
+        assert!(
+            matches!(&error, LoadError::InvalidNumber { field, .. } if field.as_str() == "anchors.size"),
+            "size={bad}: {error:?}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("file must stay readable"),
+            original_bytes
+        );
+    }
+
+    // Чтение файла с невалидным размером отклоняется.
+    let mut broken_dto = ProjectFile::from_domain(&project, &assets, Some(viewport))
+        .expect("DTO construction must succeed before validation");
+    broken_dto.project.nodes[0].anchors[0].size = Some(MAX_ANCHOR_SIZE + 1.0);
+    let broken_path = dir.path().join("broken-anchor-size.gridmap");
+    fs::write(
+        &broken_path,
+        serde_json::to_string_pretty(&broken_dto).expect("broken DTO must serialize"),
+    )
+    .expect("broken file must be writable");
+    let error = read_project_file(&broken_path)
+        .expect_err("out-of-range anchor size must be rejected on read");
+    assert!(
+        matches!(&error, LoadError::OutOfRange { field, .. } if field.as_str() == "anchors.size"),
+        "{error:?}"
+    );
+
+    // Старый файл без полей size читается с None и переписывается без size.
+    let (baseline_project, baseline_assets, baseline_viewport) = full_project();
+    let baseline_path = dir.path().join("baseline-size.gridmap");
+    write_project_file(
+        &baseline_path,
+        &baseline_project,
+        &baseline_assets,
+        Some(baseline_viewport),
+    )
+    .expect("baseline must write");
+    let baseline_text = fs::read_to_string(&baseline_path).expect("baseline must be readable");
+    let mut legacy_value: Value = serde_json::from_str(&baseline_text).expect("baseline JSON");
+    for node in legacy_value["project"]["nodes"]
+        .as_array_mut()
+        .expect("nodes array")
+    {
+        let anchors = node
+            .get_mut("anchors")
+            .expect("node must contain anchors")
+            .as_array_mut()
+            .expect("anchors array");
+        for anchor in anchors {
+            assert!(
+                anchor
+                    .as_object_mut()
+                    .expect("anchor object")
+                    .remove("size")
+                    .is_none(),
+                "baseline without custom sizes must not contain size keys"
+            );
+        }
+    }
+    let legacy_path = dir.path().join("legacy-no-anchor-size.gridmap");
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_value).expect("legacy JSON must serialize"),
+    )
+    .expect("legacy file must be writable");
+    let legacy_loaded =
+        read_project_file(&legacy_path).expect("legacy file without size must load");
+    assert_eq!(legacy_loaded.project, baseline_project);
+    for location in &legacy_loaded.project.locations {
+        for anchor in &location.anchors {
+            assert_eq!(anchor.size, None);
+        }
+    }
+    let rewritten_path = dir.path().join("legacy-no-anchor-size-rewritten.gridmap");
+    write_project_file(
+        &rewritten_path,
+        &legacy_loaded.project,
+        &legacy_loaded.assets,
+        legacy_loaded.viewport,
+    )
+    .expect("legacy project must rewrite");
+    let rewritten: Value = serde_json::from_str(
+        &fs::read_to_string(&rewritten_path).expect("rewritten must be readable"),
+    )
+    .expect("rewritten JSON must parse");
+    for node in rewritten["project"]["nodes"]
+        .as_array()
+        .expect("nodes array")
+    {
+        for anchor in node["anchors"].as_array().expect("anchors array") {
+            assert!(
+                anchor.get("size").is_none(),
+                "default size must not be written back: {anchor}"
+            );
+        }
+    }
+}
+
+#[test]
+fn note_attachments_all_targets_roundtrip_through_file_and_legacy_location() {
+    let (mut project, assets, viewport) = full_project();
+    project.notes[1].attachment = Some(NoteAttachment::Anchor {
+        anchor_id: AnchorId::from("pin-pass-north"),
+        offset_x: 42.5,
+        offset_y: -17.25,
+    });
+    project.notes.push(note_with_attachment(
+        "note-path",
+        10.0,
+        20.0,
+        NoteAttachment::Path {
+            path_id: PathId::from("way-salt"),
+        },
+    ));
+    project.notes.push(note_with_attachment(
+        "note-group",
+        -10.0,
+        -20.0,
+        NoteAttachment::Group {
+            group_id: GroupId::from("grp-north"),
+        },
+    ));
+    project.notes.push(note_with_attachment(
+        "note-anchor-zero",
+        0.0,
+        0.0,
+        NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-harbor-market"),
+            offset_x: 0.0,
+            offset_y: 0.0,
+        },
+    ));
+    project.notes.push(note_with_attachment(
+        "note-anchor-far",
+        0.0,
+        0.0,
+        NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-pass-view"),
+            offset_x: -5000.0,
+            offset_y: 3000.0,
+        },
+    ));
+
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("note-targets.gridmap");
+    write_project_file(&path, &project, &assets, Some(viewport))
+        .expect("all attachment targets must write");
+    let text = fs::read_to_string(&path).expect("written file must be readable");
+    let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
+    let notes = value["project"]["notes"]
+        .as_array()
+        .expect("notes must be an array");
+    let note_json = |id: &str| -> &Value {
+        notes
+            .iter()
+            .find(|note| note["id"] == json!(id))
+            .unwrap_or_else(|| panic!("note {id} must be serialized"))
+    };
+
+    let rumor = note_json("note-rumor");
+    assert_eq!(rumor["attachedTo"], json!("loc-pass"));
+    assert_eq!(rumor["attachU"], json!(0.25));
+    assert_eq!(rumor["attachV"], json!(-1.5));
+    assert!(rumor.get("offsetX").is_none());
+    assert!(rumor.get("offsetY").is_none());
+
+    let anchor_note = note_json("note-free");
+    assert_eq!(anchor_note["attachedTo"], json!("pin-pass-north"));
+    assert_eq!(anchor_note["offsetX"], json!(42.5_f32));
+    assert_eq!(anchor_note["offsetY"], json!(-17.25_f32));
+    assert!(anchor_note.get("attachU").is_none());
+    assert!(anchor_note.get("attachV").is_none());
+
+    let path_note = note_json("note-path");
+    assert_eq!(path_note["attachedTo"], json!("way-salt"));
+    for key in ["attachU", "attachV", "offsetX", "offsetY"] {
+        assert!(
+            path_note.get(key).is_none(),
+            "Path target must omit {key}: {path_note}"
+        );
+    }
+    let group_note = note_json("note-group");
+    assert_eq!(group_note["attachedTo"], json!("grp-north"));
+    for key in ["attachU", "attachV", "offsetX", "offsetY"] {
+        assert!(
+            group_note.get(key).is_none(),
+            "Group target must omit {key}: {group_note}"
+        );
+    }
+    let zero_anchor = note_json("note-anchor-zero");
+    assert_eq!(zero_anchor["attachedTo"], json!("pin-harbor-market"));
+    for key in ["attachU", "attachV", "offsetX", "offsetY"] {
+        assert!(
+            zero_anchor.get(key).is_none(),
+            "zero anchor offsets must omit {key}: {zero_anchor}"
+        );
+    }
+    let far_anchor = note_json("note-anchor-far");
+    assert_eq!(far_anchor["attachedTo"], json!("pin-pass-view"));
+    assert_eq!(far_anchor["offsetX"], json!(-5000.0_f32));
+    assert_eq!(far_anchor["offsetY"], json!(3000.0_f32));
+
+    let loaded = read_project_file(&path).expect("all attachment targets must load");
+    assert_eq!(
+        loaded.project, project,
+        "all attachment targets must survive file roundtrip"
+    );
+    assert_eq!(
+        loaded.project.notes[0].attachment,
+        Some(NoteAttachment::Location {
+            location_id: LocationId::from("loc-pass"),
+            u: 0.25,
+            v: -1.5,
+        })
+    );
+    assert_eq!(
+        loaded.project.notes[1].attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-pass-north"),
+            offset_x: 42.5,
+            offset_y: -17.25,
+        })
+    );
+    assert_eq!(
+        loaded.project.notes[2].attachment,
+        Some(NoteAttachment::Path {
+            path_id: PathId::from("way-salt"),
+        })
+    );
+    assert_eq!(
+        loaded.project.notes[3].attachment,
+        Some(NoteAttachment::Group {
+            group_id: GroupId::from("grp-north"),
+        })
+    );
+    assert_eq!(
+        loaded.project.notes[4].attachment,
+        Some(NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-harbor-market"),
+            offset_x: 0.0,
+            offset_y: 0.0,
+        })
+    );
+
+    // Нулевая привязка к локации: attachedTo пишется, нулевые attachU/V опускаются.
+    let (mut zero_project, zero_assets, zero_viewport) = full_project();
+    zero_project.notes[1].attachment = Some(NoteAttachment::Location {
+        location_id: LocationId::from("loc-pass"),
+        u: 0.0,
+        v: 0.0,
+    });
+    let zero_path = dir.path().join("zero-location-attachment.gridmap");
+    write_project_file(&zero_path, &zero_project, &zero_assets, Some(zero_viewport))
+        .expect("zero location attachment must write");
+    let zero_value: Value =
+        serde_json::from_str(&fs::read_to_string(&zero_path).expect("zero file must be readable"))
+            .expect("zero JSON must parse");
+    let zero_notes = zero_value["project"]["notes"]
+        .as_array()
+        .expect("notes must be an array");
+    let zero_note = zero_notes
+        .iter()
+        .find(|note| note["id"] == json!("note-free"))
+        .expect("note-free must be serialized");
+    assert_eq!(zero_note["attachedTo"], json!("loc-pass"));
+    assert!(zero_note.get("attachU").is_none());
+    assert!(zero_note.get("attachV").is_none());
+    assert!(zero_note.get("offsetX").is_none());
+    assert!(zero_note.get("offsetY").is_none());
+    let zero_loaded = read_project_file(&zero_path).expect("zero location attachment must load");
+    assert_eq!(zero_loaded.project, zero_project);
+
+    // Старый файл (attachedTo локации + attachU/V, без size/offset ключей):
+    // читается как Location и переписывается с сохранением привязки.
+    let legacy_dir = tempdir().expect("temp dir must be created");
+    let legacy_source = legacy_dir.path().join("legacy-source.gridmap");
+    let (legacy_project, legacy_assets, legacy_viewport) = full_project();
+    write_project_file(
+        &legacy_source,
+        &legacy_project,
+        &legacy_assets,
+        Some(legacy_viewport),
+    )
+    .expect("legacy source must write");
+    let mut legacy_value: Value = serde_json::from_str(
+        &fs::read_to_string(&legacy_source).expect("legacy source must be readable"),
+    )
+    .expect("legacy source JSON");
+    for node in legacy_value["project"]["nodes"]
+        .as_array_mut()
+        .expect("nodes must be an array")
+    {
+        let anchors = node
+            .get_mut("anchors")
+            .expect("node must contain anchors")
+            .as_array_mut()
+            .expect("anchors must be an array");
+        for anchor in anchors {
+            anchor
+                .as_object_mut()
+                .expect("anchor must be an object")
+                .remove("size");
+        }
+    }
+    for note in legacy_value["project"]["notes"]
+        .as_array_mut()
+        .expect("notes must be an array")
+    {
+        let object = note.as_object_mut().expect("note must be an object");
+        object.remove("offsetX");
+        object.remove("offsetY");
+    }
+    let legacy_path = legacy_dir.path().join("legacy-location-attachment.gridmap");
+    fs::write(
+        &legacy_path,
+        serde_json::to_string_pretty(&legacy_value).expect("legacy JSON must serialize"),
+    )
+    .expect("legacy file must be writable");
+    let legacy_loaded =
+        read_project_file(&legacy_path).expect("legacy location attachment must load");
+    assert_eq!(legacy_loaded.project, legacy_project);
+    assert_eq!(
+        legacy_loaded.project.notes[0].attachment,
+        Some(NoteAttachment::Location {
+            location_id: LocationId::from("loc-pass"),
+            u: 0.25,
+            v: -1.5,
+        })
+    );
+    let rewritten_path = legacy_dir.path().join("legacy-rewritten.gridmap");
+    write_project_file(
+        &rewritten_path,
+        &legacy_loaded.project,
+        &legacy_loaded.assets,
+        legacy_loaded.viewport,
+    )
+    .expect("legacy project must rewrite");
+    let rewritten: Value = serde_json::from_str(
+        &fs::read_to_string(&rewritten_path).expect("rewritten must be readable"),
+    )
+    .expect("rewritten JSON must parse");
+    let rewritten_notes = rewritten["project"]["notes"]
+        .as_array()
+        .expect("notes must be an array");
+    let rewritten_rumor = rewritten_notes
+        .iter()
+        .find(|note| note["id"] == json!("note-rumor"))
+        .expect("note-rumor must be serialized");
+    assert_eq!(rewritten_rumor["attachedTo"], json!("loc-pass"));
+    assert_eq!(rewritten_rumor["attachU"], json!(0.25));
+    assert_eq!(rewritten_rumor["attachV"], json!(-1.5));
+    assert!(rewritten_rumor.get("offsetX").is_none());
+    assert!(rewritten_rumor.get("offsetY").is_none());
+    let rewritten_free = rewritten_notes
+        .iter()
+        .find(|note| note["id"] == json!("note-free"))
+        .expect("note-free must be serialized");
+    assert_eq!(rewritten_free["attachedTo"], Value::Null);
+    for key in ["attachU", "attachV", "offsetX", "offsetY"] {
+        assert!(
+            rewritten_free.get(key).is_none(),
+            "unattached note must omit {key}"
+        );
+    }
+    let reread = read_project_file(&rewritten_path).expect("rewritten must load");
+    assert_eq!(reread.project, legacy_project);
+}
+
+#[test]
+fn invalid_note_attachment_targets_and_coordinates_are_rejected_on_write_and_read() {
+    let (project, assets, viewport) = full_project();
+    let dir = tempdir().expect("temp dir must be created");
+    let path = dir.path().join("attachment-errors.gridmap");
+    write_project_file(&path, &project, &assets, Some(viewport)).expect("baseline must write");
+    let original_bytes = fs::read(&path).expect("baseline must be readable");
+
+    let missing_targets = [
+        (
+            "loc-missing",
+            NoteAttachment::Location {
+                location_id: LocationId::from("loc-missing"),
+                u: 0.25,
+                v: -1.5,
+            },
+        ),
+        (
+            "pin-missing",
+            NoteAttachment::Anchor {
+                anchor_id: AnchorId::from("pin-missing"),
+                offset_x: 1.0,
+                offset_y: 2.0,
+            },
+        ),
+        (
+            "way-missing",
+            NoteAttachment::Path {
+                path_id: PathId::from("way-missing"),
+            },
+        ),
+        (
+            "grp-missing",
+            NoteAttachment::Group {
+                group_id: GroupId::from("grp-missing"),
+            },
+        ),
+    ];
+    for (missing, attachment) in missing_targets {
+        let mut broken = project.clone();
+        broken.notes[0].attachment = Some(attachment);
+        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+            .expect_err("unknown attachment target must be rejected on write");
+        assert!(
+            matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == missing),
+            "target {missing}: {error:?}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("file must stay readable"),
+            original_bytes
+        );
+    }
+
+    // Ссылка на заметку как на цель отклоняется при чтении файла.
+    let mut broken_dto = ProjectFile::from_domain(&project, &assets, Some(viewport))
+        .expect("DTO construction must succeed before validation");
+    broken_dto.project.notes[0].attached_to = Some("note-rumor".to_owned());
+    let note_target_path = dir.path().join("note-as-target.gridmap");
+    fs::write(
+        &note_target_path,
+        serde_json::to_string_pretty(&broken_dto).expect("broken DTO must serialize"),
+    )
+    .expect("broken file must be writable");
+    let error = read_project_file(&note_target_path)
+        .expect_err("note id must not be accepted as an attachment target");
+    assert!(
+        matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == "note-rumor"),
+        "{error:?}"
+    );
+
+    // Вторая заметка, ссылающаяся на ID первой заметки, тоже отклоняется.
+    let mut broken_dto = ProjectFile::from_domain(&project, &assets, Some(viewport))
+        .expect("DTO construction must succeed before validation");
+    assert_eq!(broken_dto.project.notes.len(), 2);
+    broken_dto.project.notes[1].attached_to = Some("note-rumor".to_owned());
+    let other_note_path = dir.path().join("other-note-target.gridmap");
+    fs::write(
+        &other_note_path,
+        serde_json::to_string_pretty(&broken_dto).expect("broken DTO must serialize"),
+    )
+    .expect("broken file must be writable");
+    let error = read_project_file(&other_note_path)
+        .expect_err("other note id must not be accepted as an attachment target");
+    assert!(
+        matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == "note-rumor"),
+        "{error:?}"
+    );
+
+    // attachU/V вне диапазона отклоняются при записи и чтении.
+    for (field, u, v) in [
+        ("notes.attachU", MAX_ATTACH + 0.5, 0.0),
+        ("notes.attachU", MIN_ATTACH - 0.5, 0.0),
+        ("notes.attachV", 0.0, MAX_ATTACH + 0.5),
+        ("notes.attachV", 0.0, MIN_ATTACH - 0.5),
+    ] {
+        let mut broken = project.clone();
+        broken.notes[0].attachment = Some(NoteAttachment::Location {
+            location_id: LocationId::from("loc-pass"),
+            u,
+            v,
+        });
+        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+            .expect_err("out-of-range attachment coordinates must be rejected on write");
+        assert!(
+            matches!(&error, LoadError::OutOfRange { field: actual, .. } if actual.as_str() == field),
+            "u={u}, v={v}: {error:?}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("file must stay readable"),
+            original_bytes
+        );
+    }
+    let mut out_of_range_dto = ProjectFile::from_domain(&project, &assets, Some(viewport))
+        .expect("DTO construction must succeed before validation");
+    out_of_range_dto.project.notes[0].attach_u = MAX_ATTACH + 0.5;
+    let out_of_range_path = dir.path().join("attach-u-range.gridmap");
+    fs::write(
+        &out_of_range_path,
+        serde_json::to_string_pretty(&out_of_range_dto).expect("range DTO must serialize"),
+    )
+    .expect("broken file must be writable");
+    let error = read_project_file(&out_of_range_path)
+        .expect_err("out-of-range attachU must be rejected on read");
+    assert!(
+        matches!(&error, LoadError::OutOfRange { field, .. } if field.as_str() == "notes.attachU"),
+        "{error:?}"
+    );
+
+    // Нефинитные offsetX/offsetY отклоняются при записи, файл не меняется.
+    for (field, x, y) in [
+        ("notes.offsetX", f32::NAN, 0.0),
+        ("notes.offsetX", f32::INFINITY, 0.0),
+        ("notes.offsetX", f32::NEG_INFINITY, 0.0),
+        ("notes.offsetY", 0.0, f32::NAN),
+        ("notes.offsetY", 0.0, f32::INFINITY),
+        ("notes.offsetY", 0.0, f32::NEG_INFINITY),
+    ] {
+        let mut broken = project.clone();
+        broken.notes[0].attachment = Some(NoteAttachment::Anchor {
+            anchor_id: AnchorId::from("pin-pass-north"),
+            offset_x: x,
+            offset_y: y,
+        });
+        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+            .expect_err("non-finite attachment offsets must be rejected on write");
+        assert!(
+            matches!(&error, LoadError::InvalidNumber { field: actual, .. } if actual.as_str() == field),
+            "offset_x={x}, offset_y={y}: {error:?}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("file must stay readable"),
+            original_bytes
+        );
+    }
 }

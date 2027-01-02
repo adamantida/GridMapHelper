@@ -109,6 +109,7 @@ fn demo_project() -> Project {
         name: name.to_owned(),
         u,
         v,
+        size: None,
     };
     let path = |id: &str,
                 from: &str,
@@ -234,7 +235,7 @@ fn demo_project() -> Project {
                 text: "На перевале снова видели огни.".to_owned(),
                 z_index: 0,
                 group_id: Some(group_id.clone()),
-                attachment: Some(NoteAttachment {
+                attachment: Some(NoteAttachment::Location {
                     location_id: LocationId::from("loc-a"),
                     u: 0.1,
                     v: 0.1,
@@ -1935,7 +1936,15 @@ fn context_menu_note_tone_attachment_and_group_items() {
     assert_eq!(model.name, "Слух из таверны");
     assert_eq!(
         menu_sections(&model),
-        vec!["Тон заметки", "Прикрепить к…", "Слой", "Группа"]
+        vec![
+            "Тон заметки",
+            "Прикрепить к локации",
+            "Прикрепить к точке",
+            "Прикрепить к пути",
+            "Прикрепить к группе",
+            "Слой",
+            "Группа",
+        ]
     );
     assert_eq!(
         menu_labels(&model),
@@ -1947,9 +1956,18 @@ fn context_menu_note_tone_attachment_and_group_items() {
             "Пергамент",
             "Ночная",
             "Печать",
-            "Открепить",
+            "Отвязать",
             "Старый перевал",
             "Северная гавань",
+            "Старый перевал · Северные ворота",
+            "Старый перевал · Смотровая площадка",
+            "Северная гавань · Рыночная площадь",
+            "Северная гавань · Южные ворота",
+            "Путь · Соляной тракт",
+            "Путь · Гибкая тропа",
+            "Путь · Угольный спуск",
+            "Путь · Обходной путь",
+            "Группа · Северный путь",
             "Наверх",
             "Выше",
             "Ниже",
@@ -1990,7 +2008,7 @@ fn context_menu_note_tone_attachment_and_group_items() {
         );
     }
     assert_eq!(
-        menu_command(&model, "Открепить"),
+        menu_command(&model, "Отвязать"),
         ContextCommand::DetachNote(note_1.clone())
     );
     let current = menu_item(&model, "Старый перевал");
@@ -2035,12 +2053,17 @@ fn context_menu_note_tone_attachment_and_group_items() {
     assert_eq!(model.name, "Тайна обсерватории");
     assert_eq!(
         menu_sections(&model),
-        vec!["Тон заметки", "Прикрепить к…", "Слой"]
+        vec![
+            "Тон заметки",
+            "Прикрепить к локации",
+            "Прикрепить к точке",
+            "Прикрепить к пути",
+            "Прикрепить к группе",
+            "Слой",
+        ]
     );
     assert!(model.items.iter().all(|item| {
-        item.label != "Открепить"
-            && item.label != "Разгруппировать"
-            && item.label != "Сгруппировать"
+        item.label != "Отвязать" && item.label != "Разгруппировать" && item.label != "Сгруппировать"
     }));
     assert!(menu_item(&model, "Ночная").active);
     assert!(!menu_item(&model, "Пергамент").active);
@@ -2076,23 +2099,40 @@ fn context_menu_note_tone_attachment_and_group_items() {
         &ContextTarget::Note(note_2.clone()),
         &Selection::Note(note_2.clone()),
     );
-    assert_eq!(menu_sections(&free), vec!["Тон заметки", "Слой"]);
+    assert_eq!(
+        menu_sections(&free),
+        vec!["Тон заметки", "Прикрепить к группе", "Слой"]
+    );
+    assert!(free.items.iter().all(|item| {
+        item.label != "Прикрепить к локации"
+            && item.label != "Прикрепить к точке"
+            && item.label != "Прикрепить к пути"
+            && item.label != "Отвязать"
+    }));
     assert!(
         free.items
             .iter()
-            .all(|item| item.label != "Прикрепить к…" && item.label != "Открепить")
+            .any(|item| item.label == "Прикрепить к группе")
     );
     let attached = context_menu_for(
         &no_locations,
         &ContextTarget::Note(note_1.clone()),
         &Selection::Note(note_1.clone()),
     );
-    assert!(attached.items.iter().any(|item| item.label == "Открепить"));
+    assert!(attached.items.iter().any(|item| item.label == "Отвязать"));
     assert!(
         attached
             .items
             .iter()
-            .all(|item| item.label != "Прикрепить к…")
+            .all(|item| item.label != "Прикрепить к локации"
+                && item.label != "Прикрепить к точке"
+                && item.label != "Прикрепить к пути")
+    );
+    assert!(
+        attached
+            .items
+            .iter()
+            .any(|item| item.label == "Прикрепить к группе")
     );
 
     // A multi selection including the note offers grouping next to ungrouping.
@@ -3347,9 +3387,12 @@ fn input_drag_moves_locations_notes_resize_and_waypoints_through_actions() {
     assert_close(note.x, 60.0, 1e-3);
     assert_close(note.y, 40.0, 1e-3);
     let attachment = note.attachment.clone().expect("note stays attached");
-    assert_eq!(attachment.location_id, loc_a);
-    assert_close(attachment.u, 0.2, 1e-3);
-    assert_close(attachment.v, 0.2, 1e-3);
+    let NoteAttachment::Location { location_id, u, v } = attachment else {
+        panic!("expected Location attachment");
+    };
+    assert_eq!(location_id, loc_a);
+    assert_close(u, 0.2, 1e-3);
+    assert_close(v, 0.2, 1e-3);
     release_world(&mut tab, &mut state, [130.0, 130.0], SelectModifiers::ALT);
     assert_eq!(tab.history.undo_len(), 1);
 
@@ -3377,8 +3420,11 @@ fn input_drag_moves_locations_notes_resize_and_waypoints_through_actions() {
     assert_close(note.x, 60.0, 1e-3);
     assert_close(note.y, 40.0, 1e-3);
     let attachment = note.attachment.clone().expect("note stays attached");
-    assert_close(attachment.u, 0.1, 1e-3);
-    assert_close(attachment.v, 0.1, 1e-3);
+    let NoteAttachment::Location { u, v, .. } = attachment else {
+        panic!("expected Location attachment");
+    };
+    assert_close(u, 0.1, 1e-3);
+    assert_close(v, 0.1, 1e-3);
     let other = tab
         .project
         .notes
@@ -4453,11 +4499,12 @@ fn input_delete_keys_request_confirmation_and_cascade_through_actions() {
         .find(|note| note.id == note_1)
         .expect("note-1");
     assert_eq!(
-        restored
-            .attachment
-            .as_ref()
-            .map(|attachment| attachment.location_id.clone()),
-        Some(loc_a.clone())
+        restored.attachment,
+        Some(NoteAttachment::Location {
+            location_id: loc_a.clone(),
+            u: 0.1,
+            v: 0.1,
+        })
     );
 
     // Anchor with attached paths asks for confirmation; without paths it deletes at once.
@@ -7221,6 +7268,7 @@ fn qa12_shifted_label_project() -> Project {
             name: "Точка".to_owned(),
             u,
             v: 0.5,
+            size: None,
         }],
         z_index: 0,
         group_id: None,
@@ -7350,12 +7398,14 @@ fn qa03_long_cyrillic_label_project() -> Project {
                     name: "Начало".to_owned(),
                     u: 0.2,
                     v: 0.2,
+                    size: None,
                 },
                 Anchor {
                     id: AnchorId::from("pin-b"),
                     name: "Конец".to_owned(),
                     u: 0.8,
                     v: 0.8,
+                    size: None,
                 },
             ],
             z_index: 0,
@@ -7551,8 +7601,13 @@ fn regression_t10_qa04_long_note_menu_scrolls_and_keeps_all_items_reachable() {
         &Selection::Note(note_id.clone()),
     );
     let labels: Vec<&str> = model.items.iter().map(|item| item.label.as_str()).collect();
-    for required in ["Прикрепить к…", "Слой", "Группа", "Удалить заметку"]
-    {
+    for required in [
+        "Прикрепить к локации",
+        "Прикрепить к группе",
+        "Слой",
+        "Группа",
+        "Удалить заметку",
+    ] {
         assert!(labels.contains(&required), "missing menu item {required}");
     }
     let attach_count = model
@@ -9867,6 +9922,7 @@ mod editor_power_qa_tests {
                 name: "Вход".to_owned(),
                 u: 0.5,
                 v: 0.5,
+                size: None,
             }],
             z_index: 1,
             group_id: None,
@@ -11066,6 +11122,7 @@ mod editor_power_qa_tests {
                 name: "Выход".to_owned(),
                 u: 0.9,
                 v: 0.5,
+                size: None,
             }],
             z_index: 0,
             group_id: None,
@@ -11086,6 +11143,7 @@ mod editor_power_qa_tests {
                 name: "Вход".to_owned(),
                 u: 0.1,
                 v: 0.5,
+                size: None,
             }],
             z_index: 0,
             group_id: None,
@@ -11337,5 +11395,1491 @@ mod editor_power_qa_tests {
             .collect();
         assert!(texts.iter().any(|text| text == "Обход заметки"));
         assert!(texts.iter().any(|text| text == "Длинная заметка на пути"));
+    }
+
+    fn frame_shapes_named(
+        ctx: &Context,
+        viewport: Rect,
+        project: &Project,
+        show_hidden: bool,
+        show_anchor_names: bool,
+        overlay: &CanvasOverlay,
+    ) -> (CanvasFrameInfo, Vec<ClippedShape>) {
+        let assets = AssetStore::default();
+        let mut textures = TextureCache::default();
+        let state =
+            CanvasRenderState::new(project, &assets, Camera::default(), TabId::new(1), overlay)
+                .with_show_hidden(show_hidden)
+                .with_show_anchor_names(show_anchor_names);
+        let mut info = None;
+        let mut output = ctx.run_ui(input(), |ui| {
+            info = Some(render_canvas(ui.painter(), viewport, &state, &mut textures));
+        });
+        output.textures_delta.clear();
+        (info.expect("render_canvas must run"), output.shapes)
+    }
+
+    fn circle_radii(shapes: &[ClippedShape]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit_shapes(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Circle(circle) = shape {
+                    out.push(circle.radius);
+                }
+            });
+        }
+        out
+    }
+
+    fn line_segments_of_color(shapes: &[ClippedShape], color: Color32) -> Vec<[Pos2; 2]> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit_shapes(&clipped.shape, &mut |shape| {
+                if let egui::Shape::LineSegment { points, stroke } = shape
+                    && stroke.color == color
+                {
+                    out.push(*points);
+                }
+            });
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // Критерии 3 и 5: размер якорей, имена точек, ручка размера
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn anchor_names_render_with_plaques_clip_flip_and_never_capture_hit_test() {
+        let ctx = headless_ctx();
+        let viewport = input_viewport();
+        let project = demo_project();
+        let overlay = CanvasOverlay::new();
+        let panel_2 = palette::palette().panel_2;
+        let (info, shapes) = frame_shapes_named(&ctx, viewport, &project, false, true, &overlay);
+        assert_eq!(info.anchors_drawn, 4);
+        assert_eq!(info.anchor_names_drawn, 4);
+        let texts = text_positions(&shapes);
+        for name in [
+            "Северные ворота",
+            "Смотровая площадка",
+            "Рыночная площадь",
+            "Южные ворота",
+        ] {
+            let (_, pos, size) = texts
+                .iter()
+                .find(|(text, _, _)| text == name)
+                .unwrap_or_else(|| panic!("anchor name {name:?} must be painted"));
+            assert!(size.x > 0.0 && size.y > 0.0);
+            let plaque = filled_rects(&shapes, panel_2)
+                .into_iter()
+                .find(|rect| rect.contains(*pos));
+            assert!(plaque.is_some(), "name {name:?} must sit on a dark plaque");
+        }
+        // Name plaque of pin-a is drawn to the right of its marker.
+        let anchor = anchor_of(
+            &project,
+            &LocationId::from("loc-a"),
+            &AnchorId::from("pin-a"),
+        );
+        let radius = layout::anchor_marker_radius(anchor);
+        let (_, pos, _) = texts
+            .iter()
+            .find(|(text, _, _)| text == "Северные ворота")
+            .expect("pin-a name");
+        assert!(pos.x > 60.0 + radius, "name must be right of the marker");
+
+        // The name plaque does not intercept anchor hit-testing or selection clicks.
+        let plaque_point = [60.0 + radius + 18.0, 40.0];
+        assert!(
+            hit_test_anchor_with_hidden(&project, plaque_point, false).is_none(),
+            "anchor name plaque must not extend anchor hit radius"
+        );
+        let hit = hit_test_with_labels_note_heights_and_hidden(
+            &project,
+            plaque_point,
+            None,
+            None,
+            &[],
+            None,
+            false,
+        );
+        assert!(
+            !matches!(hit, Some(HitTarget::Anchor { ref anchor_id, .. }) if anchor_id == &AnchorId::from("pin-a")),
+            "anchor name plaque must not be hit-tested as the anchor: {hit:?}"
+        );
+        let mut tab = menu_tab(project.clone());
+        let mut state = CanvasState::new();
+        click_world(&mut tab, &mut state, plaque_point, SelectModifiers::NONE);
+        release_world(&mut tab, &mut state, plaque_point, SelectModifiers::NONE);
+        assert_ne!(
+            tab.selection,
+            Selection::Anchor(AnchorId::from("pin-a")),
+            "clicking the name plaque must not select the anchor"
+        );
+
+        // Long names are clamped to ANCHOR_NAME_MAX_WIDTH (180 px) and stay on screen.
+        let mut long_project = demo_project();
+        long_project.locations[0].anchors[0].name =
+            "Очень длинное имя точки привязки которое обязательно обрежется на плашке".to_owned();
+        let (info, shapes) =
+            frame_shapes_named(&ctx, viewport, &long_project, false, true, &overlay);
+        assert_eq!(info.anchor_names_drawn, 4);
+        let long_texts: Vec<_> = text_positions(&shapes)
+            .into_iter()
+            .filter(|(text, _, _)| text.starts_with("Очень длинное имя"))
+            .collect();
+        assert_eq!(long_texts.len(), 1, "long anchor name must be painted once");
+        assert!(
+            long_texts[0].2.x <= 180.0 + 0.01,
+            "long anchor name must be clamped to 180 px, got {}",
+            long_texts[0].2.x
+        );
+        assert!(long_texts[0].1.x + long_texts[0].2.x <= viewport.right());
+
+        // Near the right viewport edge the plaque flips to the left side.
+        let mut edge_project = demo_project();
+        edge_project.locations[1].x = 1180.0;
+        let (info, shapes) =
+            frame_shapes_named(&ctx, viewport, &edge_project, false, true, &overlay);
+        assert_eq!(info.anchor_names_drawn, 4);
+        let (_, pos, size) = text_positions(&shapes)
+            .into_iter()
+            .find(|(text, _, _)| text == "Рыночная площадь")
+            .expect("pin-c name at the right edge");
+        assert!(
+            pos.x + size.x <= viewport.right() - 2.0 + 0.01,
+            "flipped plaque must stay inside the viewport"
+        );
+        assert!(
+            pos.x
+                < 1180.0 + 150.0
+                    - layout::anchor_marker_radius(anchor_of(
+                        &edge_project,
+                        &LocationId::from("loc-b"),
+                        &AnchorId::from("pin-c")
+                    )),
+            "right-edge plaque must be drawn to the left of the marker"
+        );
+
+        // show_anchor_names=false hides names but keeps markers and hit-testing.
+        let (info, shapes) = frame_shapes_named(&ctx, viewport, &project, false, false, &overlay);
+        assert_eq!(info.anchors_drawn, 4);
+        assert_eq!(info.anchor_names_drawn, 0);
+        let texts: Vec<String> = text_positions(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        for name in [
+            "Северные ворота",
+            "Смотровая площадка",
+            "Рыночная площадь",
+            "Южные ворота",
+        ] {
+            assert!(
+                !texts.iter().any(|text| text == name),
+                "{name:?} must be hidden"
+            );
+        }
+        assert_eq!(
+            hit_test_anchor_with_hidden(&project, [60.0, 40.0], false),
+            Some((AnchorId::from("pin-a"), LocationId::from("loc-a")))
+        );
+
+        // Hidden anchors show names only in ghost mode (semi-transparent).
+        let project = hidden_project();
+        let (info, shapes) = frame_shapes_named(&ctx, viewport, &project, false, true, &overlay);
+        assert_eq!(info.anchors_drawn, 4);
+        assert_eq!(info.anchor_names_drawn, 4);
+        assert!(
+            !text_positions(&shapes)
+                .iter()
+                .any(|(text, _, _)| text == "Вход")
+        );
+        let (info, shapes) = frame_shapes_named(&ctx, viewport, &project, true, true, &overlay);
+        assert_eq!(info.anchors_drawn, 5);
+        assert_eq!(info.anchor_names_drawn, 5);
+        assert!(
+            text_positions(&shapes)
+                .iter()
+                .any(|(text, _, _)| text == "Вход"),
+            "hidden anchor name must appear in ghost mode"
+        );
+        let opacity = text_opacity(&shapes, "Вход").expect("ghost anchor name");
+        assert_close(opacity, 0.4, 1e-3);
+        let (info, shapes) = frame_shapes_named(&ctx, viewport, &project, true, false, &overlay);
+        assert_eq!(info.anchor_names_drawn, 0);
+        assert!(
+            !text_positions(&shapes)
+                .iter()
+                .any(|(text, _, _)| text == "Вход")
+        );
+        // CanvasRenderState defaults and builder.
+        let assets = AssetStore::default();
+        let state = CanvasRenderState::new(
+            &project,
+            &assets,
+            Camera::default(),
+            TabId::new(1),
+            &overlay,
+        );
+        assert!(state.show_anchor_names);
+        assert!(!state.with_show_anchor_names(false).show_anchor_names);
+    }
+
+    #[test]
+    fn anchor_size_drives_marker_radius_hit_test_and_ghost_stays_standard() {
+        let ctx = headless_ctx();
+        let viewport = input_viewport();
+        let overlay = CanvasOverlay::new();
+        let loc_a = LocationId::from("loc-a");
+        let pin_a = AnchorId::from("pin-a");
+        let default_radius =
+            layout::anchor_marker_radius(anchor_of(&demo_project(), &loc_a, &pin_a));
+        assert_close(default_radius, crate::theme::ANCHOR_RADIUS, 1e-5);
+
+        // Marker circles use Anchor.size; default anchors keep the theme radius.
+        let mut sized = demo_project();
+        sized.locations[0].anchors[0].size = Some(20.0);
+        let (info, shapes) = frame_shapes_named(&ctx, viewport, &sized, false, true, &overlay);
+        assert_eq!(info.anchors_drawn, 4);
+        let radii = circle_radii(&shapes);
+        assert!(
+            radii.iter().any(|radius| (radius - 20.0).abs() <= 1e-3),
+            "sized anchor must draw a 20 px radius circle: {radii:?}"
+        );
+        assert!(
+            radii
+                .iter()
+                .any(|radius| (radius - default_radius).abs() <= 1e-3),
+            "default anchors must keep the standard radius"
+        );
+        // Selected marker scales its ring/dot with the custom size.
+        let mut overlay = CanvasOverlay::new();
+        overlay.apply_selection(&Selection::Anchor(pin_a.clone()), &sized);
+        let (_, selected_shapes) =
+            frame_shapes_named(&ctx, viewport, &sized, false, false, &overlay);
+        let selected_radii = circle_radii(&selected_shapes);
+        assert!(selected_radii.iter().any(|r| (r - 20.0).abs() <= 1e-3));
+
+        // Geometry hit-test uses ANCHOR_HIT_RADIUS.max(size + 4.0).
+        use crate::geometry::hit_test::anchor_hit_radius;
+        let base = demo_project();
+        assert_close(
+            anchor_hit_radius(anchor_of(&base, &loc_a, &pin_a)),
+            14.0,
+            1e-5,
+        );
+        let point_20 = [60.0 + 20.0, 40.0];
+        assert!(hit_test_anchor_with_hidden(&base, point_20, false).is_none());
+        let mut project = demo_project();
+        project.locations[0].anchors[0].size = Some(20.0);
+        assert_close(
+            anchor_hit_radius(anchor_of(&project, &loc_a, &pin_a)),
+            24.0,
+            1e-5,
+        );
+        assert_eq!(
+            hit_test_anchor_with_hidden(&project, point_20, false),
+            Some((pin_a.clone(), loc_a.clone()))
+        );
+        let hit = hit_test_with_labels_note_heights_and_hidden(
+            &project,
+            point_20,
+            None,
+            None,
+            &[],
+            None,
+            false,
+        );
+        assert!(
+            matches!(hit, Some(HitTarget::Anchor { ref anchor_id, .. }) if anchor_id == &pin_a),
+            "full hit-test must use the enlarged anchor radius: {hit:?}"
+        );
+        let point_25 = [60.0 + 25.0, 40.0];
+        assert!(hit_test_anchor_with_hidden(&project, point_25, false).is_none());
+        project.locations[0].anchors[0].size = Some(28.0);
+        assert_eq!(
+            hit_test_anchor_with_hidden(&project, point_25, false),
+            Some((pin_a.clone(), loc_a.clone()))
+        );
+        // Small custom sizes never shrink below the standard hit radius.
+        project.locations[0].anchors[0].size = Some(4.0);
+        assert_close(
+            anchor_hit_radius(anchor_of(&project, &loc_a, &pin_a)),
+            14.0,
+            1e-5,
+        );
+        assert!(hit_test_anchor_with_hidden(&project, point_20, false).is_none());
+
+        // Ghost preview always uses the standard ANCHOR_RADIUS, never Anchor.size.
+        let ghost = AnchorGhost {
+            location_id: loc_a.clone(),
+            u: 0.5,
+            v: 0.5,
+            world: [150.0, 100.0],
+        };
+        let mut ghost_shapes = Vec::new();
+        let output = ctx.run_ui(input(), |ui| {
+            paint_anchor_ghost(ui.painter(), viewport, Camera::default(), &ghost);
+        });
+        ghost_shapes.extend(output.shapes.iter().cloned());
+        let mut output = output;
+        output.textures_delta.clear();
+        drop(output);
+        let ghost_radii = circle_radii(&ghost_shapes);
+        assert!(
+            ghost_radii
+                .iter()
+                .any(|radius| (radius - default_radius).abs() <= 1e-3),
+            "ghost marker must keep the standard radius: {ghost_radii:?}"
+        );
+        assert!(
+            ghost_radii
+                .iter()
+                .all(|radius| (radius - 20.0).abs() > 1e-3),
+            "ghost must not use a custom Anchor.size"
+        );
+    }
+
+    #[test]
+    fn anchor_resize_handle_in_v_drags_size_with_clamp_undo_esc_and_guards() {
+        let ctx = headless_ctx();
+        let viewport = input_viewport();
+        let loc_a = LocationId::from("loc-a");
+        let pin_a = AnchorId::from("pin-a");
+        let default_radius =
+            layout::anchor_marker_radius(anchor_of(&demo_project(), &loc_a, &pin_a));
+        let resize_bg = palette::palette().resize_bg;
+
+        let mut tab = input_tab();
+        let mut state = CanvasState::new();
+        let center = anchor_world_pos_by_id(&tab.project, &pin_a).expect("pin-a");
+        let handle =
+            layout::anchor_resize_handle_world_pos(center, default_radius, tab.camera.zoom);
+        // Not selected: no resize handle target in hover.
+        hover_world(&mut tab, &mut state, handle);
+        assert_eq!(state.hover.anchor_resize_handle, None);
+        // Selecting the anchor with a plain click starts no drag.
+        let outcome = click_world(&mut tab, &mut state, center, SelectModifiers::NONE);
+        assert!(outcome.repaint);
+        assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
+        assert!(tab.drag.is_none());
+        assert_eq!(tab.history.undo_len(), 0);
+
+        // Hover over the handle in V targets it and propagates into the overlay.
+        hover_world(&mut tab, &mut state, handle);
+        assert_eq!(state.hover.anchor_resize_handle, Some(pin_a.clone()));
+        let mut overlay = CanvasOverlay::new();
+        state.apply_to_overlay(&mut overlay);
+        assert_eq!(overlay.hover_anchor_resize_handle, Some(pin_a.clone()));
+        overlay.apply_selection(&tab.selection, &tab.project);
+        assert_eq!(overlay.selected_anchor, Some(pin_a.clone()));
+        assert!(
+            !overlay.show_anchor_resize_handle,
+            "apply_selection alone must not enable the tool-dependent handle"
+        );
+        overlay.show_anchor_resize_handle = true;
+        let (_, shapes) = frame_shapes_named(&ctx, viewport, &tab.project, false, false, &overlay);
+        let hover_fill = palette::palette().resize_bg_hover;
+        let handles = filled_rects(&shapes, hover_fill);
+        assert_eq!(
+            handles.len(),
+            1,
+            "selected anchor in V must draw one handle"
+        );
+        assert_close(handles[0].center().x, handle[0], 1e-3);
+        assert_close(handles[0].center().y, handle[1], 1e-3);
+        overlay.hover_anchor_resize_handle = None;
+        let (_, shapes) = frame_shapes_named(&ctx, viewport, &tab.project, false, false, &overlay);
+        let handles = filled_rects(&shapes, resize_bg);
+        assert_eq!(handles.len(), 1, "unhovered handle uses the normal fill");
+        assert_close(handles[0].center().x, handle[0], 1e-3);
+        assert_close(handles[0].center().y, handle[1], 1e-3);
+        // With no selection, even the overlay flag cannot draw a handle.
+        let mut no_selection = CanvasOverlay::new();
+        no_selection.show_anchor_resize_handle = true;
+        let (_, shapes) =
+            frame_shapes_named(&ctx, viewport, &tab.project, false, false, &no_selection);
+        assert!(filled_rects(&shapes, resize_bg).is_empty());
+
+        // Pressing the handle starts a ResizeAnchor drag transaction, not an anchor move.
+        let outcome = press_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+        assert!(outcome.repaint);
+        assert_eq!(tab.selection, Selection::Anchor(pin_a.clone()));
+        let session = tab.drag.clone().expect("resize anchor session");
+        assert!(matches!(
+            &session.kind,
+            DragKind::ResizeAnchor { anchor_id, location_id }
+                if anchor_id == &pin_a && location_id == &loc_a
+        ));
+        assert_close(session.start_size, default_radius, 1e-5);
+        assert_eq!((session.dx, session.dy), (0.0, 0.0));
+        assert!(!session.moved);
+        assert!(matches!(
+            state.capture,
+            Some(PointerCapture::Drag { started: false, .. })
+        ));
+        assert!(tab.history.in_transaction());
+
+        // Drag along the handle diagonal: radius = start + (dx + dy) / sqrt(2).
+        let delta = 7.0;
+        let outcome = drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + delta, handle[1] + delta],
+            SelectModifiers::NONE,
+        );
+        assert!(outcome.repaint);
+        let expected = (default_radius + (delta + delta) / 2.0_f32.sqrt())
+            .clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE);
+        let size = anchor_of(&tab.project, &loc_a, &pin_a)
+            .size
+            .expect("size must be written as Some during drag");
+        assert_close(size, expected, 1e-4);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(tab.history.in_transaction());
+        // Clamp to MAX_ANCHOR_SIZE and MIN_ANCHOR_SIZE.
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] + 500.0, handle[1] + 500.0],
+            SelectModifiers::NONE,
+        );
+        assert_eq!(
+            anchor_of(&tab.project, &loc_a, &pin_a).size,
+            Some(MAX_ANCHOR_SIZE)
+        );
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle[0] - 500.0, handle[1] - 500.0],
+            SelectModifiers::NONE,
+        );
+        assert_eq!(
+            anchor_of(&tab.project, &loc_a, &pin_a).size,
+            Some(MIN_ANCHOR_SIZE)
+        );
+        // Final mid-range position before release.
+        let final_point = [handle[0] + 2.0, handle[1] + 2.0];
+        drag_world(&mut tab, &mut state, final_point, SelectModifiers::NONE);
+        let final_radius =
+            (default_radius + 4.0 / 2.0_f32.sqrt()).clamp(MIN_ANCHOR_SIZE, MAX_ANCHOR_SIZE);
+        assert_close(
+            anchor_of(&tab.project, &loc_a, &pin_a).size.expect("size"),
+            final_radius,
+            1e-4,
+        );
+        let outcome = release_world(&mut tab, &mut state, final_point, SelectModifiers::NONE);
+        assert!(outcome.repaint);
+        assert!(tab.drag.is_none());
+        assert!(state.capture.is_none());
+        assert!(!tab.history.in_transaction());
+        assert_eq!(tab.history.undo_len(), 1, "one transaction per drag");
+
+        // Undo/Redo restore the anchor marker size.
+        assert!(tab.undo());
+        assert_eq!(anchor_of(&tab.project, &loc_a, &pin_a).size, None);
+        assert_eq!(tab.history.undo_len(), 0);
+        assert!(tab.redo());
+        assert_close(
+            anchor_of(&tab.project, &loc_a, &pin_a).size.expect("size"),
+            final_radius,
+            1e-4,
+        );
+
+        // Click on the handle without movement commits no history and keeps the size.
+        let handle2 = layout::anchor_resize_handle_world_pos(center, final_radius, tab.camera.zoom);
+        let outcome = click_world(&mut tab, &mut state, handle2, SelectModifiers::NONE);
+        assert!(outcome.repaint);
+        assert!(tab.drag.is_none());
+        assert_eq!(tab.history.undo_len(), 1);
+        assert_close(
+            anchor_of(&tab.project, &loc_a, &pin_a).size.expect("size"),
+            final_radius,
+            1e-4,
+        );
+
+        // Esc cancels an active resize drag and restores the pointer-down snapshot.
+        let before_cancel = tab.project.clone();
+        let undo_before = tab.history.undo_len();
+        press_world(&mut tab, &mut state, handle2, SelectModifiers::NONE);
+        drag_world(
+            &mut tab,
+            &mut state,
+            [handle2[0] + 20.0, handle2[1] + 20.0],
+            SelectModifiers::NONE,
+        );
+        assert_ne!(
+            anchor_of(&tab.project, &loc_a, &pin_a).size,
+            Some(final_radius)
+        );
+        let outcome = key_input(&mut tab, &mut state, Key::Escape);
+        assert!(outcome.repaint);
+        assert!(state.capture.is_none());
+        assert!(tab.drag.is_none());
+        assert!(!tab.history.in_transaction());
+        assert_eq!(tab.project, before_cancel);
+        assert_eq!(tab.history.undo_len(), undo_before);
+        assert_close(
+            anchor_of(&tab.project, &loc_a, &pin_a).size.expect("size"),
+            final_radius,
+            1e-4,
+        );
+
+        // Direct action: clamp, reset to standard, no-op and locked/hidden guards.
+        let mut direct = input_tab();
+        assert!(actions::set_anchor_size(&mut direct, &pin_a, Some(100.0)));
+        assert_eq!(
+            anchor_of(&direct.project, &loc_a, &pin_a).size,
+            Some(MAX_ANCHOR_SIZE)
+        );
+        assert!(!actions::set_anchor_size(&mut direct, &pin_a, Some(100.0)));
+        assert!(actions::set_anchor_size(&mut direct, &pin_a, Some(1.0)));
+        assert_eq!(
+            anchor_of(&direct.project, &loc_a, &pin_a).size,
+            Some(MIN_ANCHOR_SIZE)
+        );
+        assert!(!actions::set_anchor_size(
+            &mut direct,
+            &pin_a,
+            Some(f32::NAN)
+        ));
+        assert!(actions::set_anchor_size(&mut direct, &pin_a, None));
+        assert_eq!(anchor_of(&direct.project, &loc_a, &pin_a).size, None);
+        assert_eq!(direct.history.undo_len(), 3);
+        direct.project.locations[0].locked = true;
+        assert!(!actions::set_anchor_size(&mut direct, &pin_a, Some(12.0)));
+        assert!(!actions::begin_drag(
+            &mut direct,
+            DragKind::ResizeAnchor {
+                anchor_id: pin_a.clone(),
+                location_id: loc_a.clone(),
+            }
+        ));
+
+        // Locked location: no handle in hover/render and no resize drag.
+        let check_locked = |locked: bool, group_locked: bool| {
+            let mut tab = input_tab();
+            tab.selection = Selection::Anchor(pin_a.clone());
+            if locked {
+                tab.project.locations[0].locked = true;
+            }
+            if group_locked {
+                tab.project.groups[0].locked = true;
+            }
+            let mut state = CanvasState::new();
+            hover_world(&mut tab, &mut state, handle);
+            assert_eq!(state.hover.anchor_resize_handle, None);
+            press_world(&mut tab, &mut state, handle, SelectModifiers::NONE);
+            assert!(tab.drag.is_none());
+            assert!(state.capture.is_none());
+            drag_world(
+                &mut tab,
+                &mut state,
+                [handle[0] + 30.0, handle[1] + 30.0],
+                SelectModifiers::NONE,
+            );
+            assert_eq!(anchor_of(&tab.project, &loc_a, &pin_a).size, None);
+            release_world(
+                &mut tab,
+                &mut state,
+                [handle[0] + 30.0, handle[1] + 30.0],
+                SelectModifiers::NONE,
+            );
+            assert_eq!(tab.history.undo_len(), 0);
+            let mut overlay = CanvasOverlay::new();
+            overlay.apply_selection(&Selection::Anchor(pin_a.clone()), &tab.project);
+            overlay.show_anchor_resize_handle = true;
+            let (_, shapes) =
+                frame_shapes_named(&ctx, viewport, &tab.project, false, false, &overlay);
+            assert!(
+                filled_rects(&shapes, resize_bg).is_empty(),
+                "locked location or group must not render an anchor resize handle"
+            );
+        };
+        check_locked(true, false);
+        check_locked(false, true);
+
+        // Hidden location: no handle in normal or ghost mode; no resize drag.
+        let pin_b = AnchorId::from("pin-b");
+        let pin_b_center = anchor_world_pos_by_id(&demo_project(), &pin_b).expect("pin-b");
+        let pin_b_handle =
+            layout::anchor_resize_handle_world_pos(pin_b_center, default_radius, 1.0);
+        let mut hidden_tab = input_tab();
+        hidden_tab.selection = Selection::Anchor(pin_b.clone());
+        hidden_tab.project.locations[0].hidden = true;
+        let mut state = CanvasState::new();
+        for show_hidden in [false, true] {
+            state.show_hidden = show_hidden;
+            hover_world(&mut hidden_tab, &mut state, pin_b_handle);
+            assert_eq!(
+                state.hover.anchor_resize_handle, None,
+                "show_hidden={show_hidden}"
+            );
+            press_world(
+                &mut hidden_tab,
+                &mut state,
+                pin_b_handle,
+                SelectModifiers::NONE,
+            );
+            assert!(
+                !matches!(
+                    hidden_tab.drag.as_ref().map(|session| &session.kind),
+                    Some(DragKind::ResizeAnchor { .. })
+                ),
+                "hidden anchor must not start a resize drag (show_hidden={show_hidden})"
+            );
+            assert!(
+                anchor_of(&hidden_tab.project, &loc_a, &pin_b)
+                    .size
+                    .is_none(),
+                "hidden anchor size must stay untouched (show_hidden={show_hidden})"
+            );
+            release_world(
+                &mut hidden_tab,
+                &mut state,
+                pin_b_handle,
+                SelectModifiers::NONE,
+            );
+            let mut overlay = CanvasOverlay::new();
+            overlay.apply_selection(&Selection::Anchor(pin_b.clone()), &hidden_tab.project);
+            overlay.show_anchor_resize_handle = true;
+            let (_, shapes) = frame_shapes_named(
+                &ctx,
+                viewport,
+                &hidden_tab.project,
+                show_hidden,
+                false,
+                &overlay,
+            );
+            assert!(
+                filled_rects(&shapes, resize_bg).is_empty(),
+                "hidden anchor must not render a resize handle (show_hidden={show_hidden})"
+            );
+        }
+        assert!(!actions::set_anchor_size(
+            &mut hidden_tab,
+            &pin_b,
+            Some(12.0)
+        ));
+
+        // Point tool: no resize handle; pressing the handle does not resize or move.
+        let mut point_tab = input_tab();
+        point_tab.project.locations[0].anchors[0].size = Some(MAX_ANCHOR_SIZE);
+        point_tab.selection = Selection::Anchor(pin_a.clone());
+        let mut state = CanvasState::new();
+        key_input(&mut point_tab, &mut state, Key::P);
+        assert_eq!(point_tab.tool, Tool::Point);
+        let big_handle =
+            layout::anchor_resize_handle_world_pos(center, MAX_ANCHOR_SIZE, point_tab.camera.zoom);
+        hover_world(&mut point_tab, &mut state, big_handle);
+        assert_eq!(state.hover.anchor_resize_handle, None);
+        press_world(
+            &mut point_tab,
+            &mut state,
+            big_handle,
+            SelectModifiers::NONE,
+        );
+        assert!(point_tab.drag.is_none());
+        assert!(state.capture.is_none());
+        drag_world(
+            &mut point_tab,
+            &mut state,
+            [big_handle[0] + 20.0, big_handle[1] + 20.0],
+            SelectModifiers::NONE,
+        );
+        release_world(
+            &mut point_tab,
+            &mut state,
+            [big_handle[0] + 20.0, big_handle[1] + 20.0],
+            SelectModifiers::NONE,
+        );
+        assert_eq!(
+            anchor_of(&point_tab.project, &loc_a, &pin_a).size,
+            Some(MAX_ANCHOR_SIZE)
+        );
+        let mut overlay = CanvasOverlay::new();
+        overlay.apply_selection(&Selection::Anchor(pin_a.clone()), &point_tab.project);
+        assert!(!overlay.show_anchor_resize_handle);
+    }
+
+    fn lines_ending_near(shapes: &[ClippedShape], target: Pos2, eps: f32) -> Vec<[Pos2; 2]> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit_shapes(&clipped.shape, &mut |shape| {
+                if let egui::Shape::LineSegment { points, .. } = shape
+                    && ((points[0] - target).length() <= eps
+                        || (points[1] - target).length() <= eps)
+                {
+                    out.push(*points);
+                }
+            });
+        }
+        out
+    }
+
+    fn with_note_attachment(
+        mut project: Project,
+        note_id: &NoteId,
+        attachment: Option<NoteAttachment>,
+    ) -> Project {
+        project
+            .notes
+            .iter_mut()
+            .find(|note| &note.id == note_id)
+            .expect("note must exist")
+            .attachment = attachment;
+        project
+    }
+
+    // ------------------------------------------------------------------
+    // Критерий 4: подвал заметки, линия-указатель и цели заметок
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn note_footer_and_leader_lines_cover_all_targets_hidden_states_and_render_consistency() {
+        let ctx = headless_ctx();
+        let viewport = input_viewport();
+        let overlay = CanvasOverlay::new();
+        let note_2 = NoteId::from("note-2");
+        let loc_b = LocationId::from("loc-b");
+        let pin_a = AnchorId::from("pin-a");
+        let pin_b = AnchorId::from("pin-b");
+        let way_curved = PathId::from("way-curved");
+        let way_flex = PathId::from("way-flex");
+        let grp_1 = GroupId::from("grp-1");
+        let base = demo_project();
+
+        // Direct footer labels from the shared layout helper.
+        let note = base.notes.iter().find(|note| note.id == note_2).unwrap();
+        assert_eq!(layout::note_target_footer(&base, note), None);
+        for (attachment, expected) in [
+            (
+                NoteAttachment::Location {
+                    location_id: loc_b.clone(),
+                    u: 0.1,
+                    v: 0.1,
+                },
+                "Северная гавань",
+            ),
+            (
+                NoteAttachment::Anchor {
+                    anchor_id: pin_b.clone(),
+                    offset_x: 40.0,
+                    offset_y: 30.0,
+                },
+                "Старый перевал · Смотровая площадка",
+            ),
+            (
+                NoteAttachment::Path {
+                    path_id: way_flex.clone(),
+                },
+                "Путь · Гибкая тропа",
+            ),
+            (
+                NoteAttachment::Group {
+                    group_id: grp_1.clone(),
+                },
+                "Группа · Северный путь",
+            ),
+        ] {
+            let project = with_note_attachment(base.clone(), &note_2, Some(attachment.clone()));
+            let note = project.notes.iter().find(|note| note.id == note_2).unwrap();
+            assert_eq!(
+                layout::note_target_footer(&project, note),
+                Some(expected.to_owned()),
+                "footer for {attachment:?}"
+            );
+        }
+
+        // Without attachment the footer keeps the old hint and no leader is drawn.
+        let (_, shapes) = frame_shapes_named(&ctx, viewport, &base, false, true, &overlay);
+        let texts: Vec<String> = text_positions(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(texts.iter().any(|text| text == "правится здесь"));
+        let base_line = palette::palette().accent.gamma_multiply(0.65);
+        assert!(line_segments_of_color(&shapes, base_line).is_empty());
+
+        // Location: footer label is drawn, leader line is intentionally absent.
+        let location_project = with_note_attachment(
+            base.clone(),
+            &note_2,
+            Some(NoteAttachment::Location {
+                location_id: loc_b.clone(),
+                u: 0.1,
+                v: 0.1,
+            }),
+        );
+        let (_, shapes) =
+            frame_shapes_named(&ctx, viewport, &location_project, false, true, &overlay);
+        let texts: Vec<String> = text_positions(&shapes)
+            .into_iter()
+            .map(|(text, _, _)| text)
+            .collect();
+        assert!(texts.iter().any(|text| text == "Северная гавань"));
+        assert!(
+            line_segments_of_color(&shapes, base_line).is_empty(),
+            "Location attachment must not draw a leader line"
+        );
+
+        // Anchor/Path/Group: footer label + one leader line ending at the target.
+        let cases = [
+            (
+                NoteAttachment::Anchor {
+                    anchor_id: pin_b.clone(),
+                    offset_x: 40.0,
+                    offset_y: 30.0,
+                },
+                "Старый перевал · Смотровая площадка",
+                anchor_world_pos_by_id(&base, &pin_b).expect("pin-b world"),
+            ),
+            (
+                NoteAttachment::Path {
+                    path_id: way_flex.clone(),
+                },
+                "Путь · Гибкая тропа",
+                path_geometry(&base, project_path(&base, &way_flex))
+                    .expect("path geometry")
+                    .midpoint(),
+            ),
+            (
+                NoteAttachment::Group {
+                    group_id: grp_1.clone(),
+                },
+                "Группа · Северный путь",
+                {
+                    let probe = with_note_attachment(
+                        base.clone(),
+                        &note_2,
+                        Some(NoteAttachment::Group {
+                            group_id: grp_1.clone(),
+                        }),
+                    );
+                    let attached = probe.notes.iter().find(|n| n.id == note_2).unwrap();
+                    crate::geometry::note_link_target_point(&probe, attached)
+                        .expect("group target point")
+                },
+            ),
+        ];
+        for (attachment, expected_footer, target_world) in cases {
+            let project = with_note_attachment(base.clone(), &note_2, Some(attachment.clone()));
+            let (info, shapes) =
+                frame_shapes_named(&ctx, viewport, &project, false, true, &overlay);
+            assert_eq!(info.notes_drawn, 2);
+            let texts: Vec<String> = text_positions(&shapes)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect();
+            assert!(
+                texts.iter().any(|text| text == expected_footer),
+                "footer {expected_footer:?} must be painted for {attachment:?}"
+            );
+            let leaders = line_segments_of_color(&shapes, base_line);
+            assert_eq!(leaders.len(), 1, "one leader for {attachment:?}");
+            let target = pos2(target_world[0], target_world[1]);
+            assert!(
+                (leaders[0][0] - target).length() <= 1e-2
+                    || (leaders[0][1] - target).length() <= 1e-2,
+                "leader must end at the target {target:?}, got {:?}",
+                leaders[0]
+            );
+            // Other endpoint lies on the note card boundary.
+            let note = project.notes.iter().find(|n| n.id == note_2).unwrap();
+            let height = layout::note_effective_height_world(&ctx, note);
+            let rect = WorldRect::new(note.x, note.y, crate::geometry::note_width(note), height);
+            let start_world = if (leaders[0][0] - target).length() <= 1e-2 {
+                leaders[0][1]
+            } else {
+                leaders[0][0]
+            };
+            let start = [start_world.x, start_world.y];
+            let on_boundary = (start[0] - rect.x).abs() < 0.05
+                || (start[0] - rect.right()).abs() < 0.05
+                || (start[1] - rect.y).abs() < 0.05
+                || (start[1] - rect.bottom()).abs() < 0.05;
+            assert!(
+                on_boundary,
+                "leader start {start:?} must be on the note edge {rect:?}"
+            );
+        }
+
+        // Hidden target: leader is skipped in normal mode and drawn in ghost mode.
+        let mut hidden_target = with_note_attachment(
+            base.clone(),
+            &note_2,
+            Some(NoteAttachment::Anchor {
+                anchor_id: pin_a.clone(),
+                offset_x: 40.0,
+                offset_y: 30.0,
+            }),
+        );
+        hidden_target.locations[0].hidden = true;
+        let target = pos2(60.0, 40.0);
+        let (_, shapes) = frame_shapes_named(&ctx, viewport, &hidden_target, false, true, &overlay);
+        assert!(
+            lines_ending_near(&shapes, target, 0.1).is_empty(),
+            "leader to a hidden target must be skipped normally"
+        );
+        let (_, shapes) = frame_shapes_named(&ctx, viewport, &hidden_target, true, true, &overlay);
+        assert!(
+            !lines_ending_near(&shapes, target, 0.1).is_empty(),
+            "ghost mode must draw the leader to a hidden target"
+        );
+        assert!(
+            line_segments_of_color(&shapes, base_line).is_empty(),
+            "ghost leader must be rendered semi-transparently",
+        );
+
+        // Hidden note: normal mode hides both footer and leader; ghost restores them.
+        let mut hidden_note = with_note_attachment(
+            base.clone(),
+            &note_2,
+            Some(NoteAttachment::Path {
+                path_id: way_curved.clone(),
+            }),
+        );
+        hidden_note
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_2)
+            .unwrap()
+            .hidden = true;
+        let target = path_geometry(&hidden_note, project_path(&hidden_note, &way_curved))
+            .expect("curved geometry")
+            .midpoint();
+        let target_pos = pos2(target[0], target[1]);
+        let (_, shapes) = frame_shapes_named(&ctx, viewport, &hidden_note, false, true, &overlay);
+        assert!(
+            !text_positions(&shapes)
+                .iter()
+                .any(|(text, _, _)| text == "Путь · Соляной тракт")
+        );
+        assert!(lines_ending_near(&shapes, target_pos, 0.1).is_empty());
+        let (_, shapes) = frame_shapes_named(&ctx, viewport, &hidden_note, true, true, &overlay);
+        assert!(
+            text_positions(&shapes)
+                .iter()
+                .any(|(text, _, _)| text == "Путь · Соляной тракт"),
+            "ghost mode must paint footer of the hidden note"
+        );
+        assert!(
+            !lines_ending_near(&shapes, target_pos, 0.1).is_empty(),
+            "ghost mode must draw the leader of the hidden note"
+        );
+    }
+
+    #[test]
+    fn note_context_menu_attachment_choices_locked_disabled_and_apply_commands() {
+        let viewport = input_viewport();
+        let note_1 = NoteId::from("note-1");
+        let note_2 = NoteId::from("note-2");
+        let loc_a = LocationId::from("loc-a");
+        let loc_b = LocationId::from("loc-b");
+        let pin_a = AnchorId::from("pin-a");
+        let pin_b = AnchorId::from("pin-b");
+        let way_flex = PathId::from("way-flex");
+        let grp_1 = GroupId::from("grp-1");
+        let project = demo_project();
+
+        // Free note: all target choices are present, enabled and inactive; no detach.
+        let model = context_menu_for(
+            &project,
+            &ContextTarget::Note(note_2.clone()),
+            &Selection::Note(note_2.clone()),
+        );
+        assert!(
+            menu_item(&model, "Старый перевал · Северные ворота").command
+                == Some(ContextCommand::AttachNoteToAnchor {
+                    note_id: note_2.clone(),
+                    anchor_id: pin_a.clone(),
+                })
+        );
+        assert_eq!(
+            menu_command(&model, "Старый перевал · Северные ворота"),
+            ContextCommand::AttachNoteToAnchor {
+                note_id: note_2.clone(),
+                anchor_id: pin_a.clone(),
+            }
+        );
+        assert_eq!(
+            menu_command(&model, "Путь · Гибкая тропа"),
+            ContextCommand::AttachNoteToPath {
+                note_id: note_2.clone(),
+                path_id: way_flex.clone(),
+            }
+        );
+        assert_eq!(
+            menu_command(&model, "Группа · Северный путь"),
+            ContextCommand::AttachNoteToGroup {
+                note_id: note_2.clone(),
+                group_id: grp_1.clone(),
+            }
+        );
+        assert_eq!(
+            menu_command(&model, "Старый перевал"),
+            ContextCommand::AttachNote {
+                note_id: note_2.clone(),
+                location_id: loc_a.clone(),
+            }
+        );
+        assert!(model.items.iter().all(|item| item.label != "Отвязать"));
+        for label in [
+            "Старый перевал",
+            "Северная гавань",
+            "Старый перевал · Северные ворота",
+            "Северная гавань · Южные ворота",
+            "Путь · Соляной тракт",
+            "Группа · Северный путь",
+        ] {
+            let item = menu_item(&model, label);
+            assert_eq!(item.kind, ContextMenuItemKind::Choice, "{label}");
+            assert!(item.enabled, "{label}");
+            assert!(!item.active, "{label}");
+        }
+
+        // Attached note: current target is active+disabled, detach and other targets enabled.
+        let model = context_menu_for(
+            &project,
+            &ContextTarget::Note(note_1.clone()),
+            &Selection::Note(note_1.clone()),
+        );
+        assert_eq!(
+            menu_command(&model, "Отвязать"),
+            ContextCommand::DetachNote(note_1.clone())
+        );
+        let current = menu_item(&model, "Старый перевал");
+        assert!(current.active);
+        assert!(!current.enabled);
+        let other_location = menu_item(&model, "Северная гавань");
+        assert!(!other_location.active);
+        assert!(other_location.enabled);
+        let anchor_choice = menu_item(&model, "Северная гавань · Рыночная площадь");
+        assert_eq!(anchor_choice.kind, ContextMenuItemKind::Choice);
+        assert!(anchor_choice.enabled);
+        assert!(!anchor_choice.active);
+        assert_eq!(
+            anchor_choice.command,
+            Some(ContextCommand::AttachNoteToAnchor {
+                note_id: note_1.clone(),
+                anchor_id: AnchorId::from("pin-c"),
+            })
+        );
+
+        // Locked note disables every attachment item, including detach.
+        let mut locked_project = project.clone();
+        for note in &mut locked_project.notes {
+            if note.id == note_2 {
+                note.locked = true;
+                note.attachment = Some(NoteAttachment::Anchor {
+                    anchor_id: pin_a.clone(),
+                    offset_x: 40.0,
+                    offset_y: 30.0,
+                });
+            }
+        }
+        let locked_model = context_menu_for(
+            &locked_project,
+            &ContextTarget::Note(note_2.clone()),
+            &Selection::Note(note_2.clone()),
+        );
+        for disabled in [
+            "Отвязать",
+            "Старый перевал",
+            "Старый перевал · Северные ворота",
+            "Старый перевал · Смотровая площадка",
+            "Путь · Гибкая тропа",
+            "Группа · Северный путь",
+            "Редактировать заголовок",
+            "Пергамент",
+            "Удалить заметку",
+        ] {
+            let item = menu_item(&locked_model, disabled);
+            assert!(
+                !item.enabled,
+                "locked note item {disabled} must be disabled"
+            );
+            assert!(!item.is_actionable());
+        }
+        assert!(menu_item(&locked_model, "Скрыть").enabled);
+        assert_eq!(
+            menu_command(&locked_model, "Разблокировать"),
+            ContextCommand::SetNoteLocked(note_2.clone(), false)
+        );
+        let active = menu_item(&locked_model, "Старый перевал · Северные ворота");
+        assert!(active.active);
+        assert!(!active.enabled);
+
+        // Execute attach commands through apply_context_command: correct enum + history.
+        let mut tab = input_tab();
+        let mut state = CanvasState::new();
+
+        let model = context_menu_for(
+            &tab.project,
+            &ContextTarget::Note(note_2.clone()),
+            &Selection::Note(note_2.clone()),
+        );
+        let outcome = apply_context_command(
+            &mut tab,
+            &mut state,
+            viewport,
+            menu_command(&model, "Старый перевал · Смотровая площадка"),
+        );
+        assert!(outcome.repaint);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+            let Some(NoteAttachment::Anchor {
+                anchor_id,
+                offset_x,
+                offset_y,
+            }) = note.attachment.clone()
+            else {
+                panic!("expected Anchor attachment, got {:?}", note.attachment);
+            };
+            assert_eq!(anchor_id, pin_b);
+            assert_close(offset_x, 420.0 - 270.0, 1e-3);
+            assert_close(offset_y, 330.0 - 100.0, 1e-3);
+        }
+        assert_eq!(tab.history.undo_len(), 1);
+        let model = context_menu_for(
+            &tab.project,
+            &ContextTarget::Note(note_2.clone()),
+            &Selection::Note(note_2.clone()),
+        );
+        let active_anchor = menu_item(&model, "Старый перевал · Смотровая площадка");
+        assert!(active_anchor.active);
+        assert!(!active_anchor.enabled);
+        assert_eq!(
+            menu_command(&model, "Отвязать"),
+            ContextCommand::DetachNote(note_2.clone())
+        );
+
+        // Path target.
+        let outcome = apply_context_command(
+            &mut tab,
+            &mut state,
+            viewport,
+            menu_command(&model, "Путь · Гибкая тропа"),
+        );
+        assert!(outcome.repaint);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+            assert_eq!(
+                note.attachment,
+                Some(NoteAttachment::Path {
+                    path_id: way_flex.clone(),
+                })
+            );
+        }
+        assert_eq!(tab.history.undo_len(), 2);
+
+        // Group target.
+        let model = context_menu_for(
+            &tab.project,
+            &ContextTarget::Note(note_2.clone()),
+            &Selection::Note(note_2.clone()),
+        );
+        let outcome = apply_context_command(
+            &mut tab,
+            &mut state,
+            viewport,
+            menu_command(&model, "Группа · Северный путь"),
+        );
+        assert!(outcome.repaint);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+            assert_eq!(
+                note.attachment,
+                Some(NoteAttachment::Group {
+                    group_id: grp_1.clone(),
+                })
+            );
+        }
+        assert_eq!(tab.history.undo_len(), 3);
+
+        // Location target.
+        let model = context_menu_for(
+            &tab.project,
+            &ContextTarget::Note(note_2.clone()),
+            &Selection::Note(note_2.clone()),
+        );
+        let outcome = apply_context_command(
+            &mut tab,
+            &mut state,
+            viewport,
+            menu_command(&model, "Северная гавань"),
+        );
+        assert!(outcome.repaint);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+            let Some(NoteAttachment::Location { location_id, u, v }) = note.attachment.clone()
+            else {
+                panic!("expected Location attachment");
+            };
+            assert_eq!(location_id, loc_b);
+            assert_close(u, (420.0 - 700.0) / 300.0, 1e-3);
+            assert_close(v, (330.0 - 40.0) / 200.0, 1e-3);
+        }
+        assert_eq!(tab.history.undo_len(), 4);
+
+        // Detach keeps the note in place and clears the attachment.
+        let model = context_menu_for(
+            &tab.project,
+            &ContextTarget::Note(note_2.clone()),
+            &Selection::Note(note_2.clone()),
+        );
+        let outcome = apply_context_command(
+            &mut tab,
+            &mut state,
+            viewport,
+            menu_command(&model, "Отвязать"),
+        );
+        assert!(outcome.repaint);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+            assert_eq!(note.attachment, None);
+        }
+        assert_eq!(tab.history.undo_len(), 5);
+
+        // Locked note (via action) rejects attach and detach commands without repaint.
+        assert!(actions::attach_note_to(
+            &mut tab,
+            &note_2,
+            &actions::NoteTarget::Path(way_flex.clone()),
+        ));
+        assert!(actions::set_note_locked(&mut tab, &note_2, true));
+        let before_lock_attachment = tab
+            .project
+            .notes
+            .iter()
+            .find(|n| n.id == note_2)
+            .unwrap()
+            .attachment
+            .clone();
+        let undo_before = tab.history.undo_len();
+        let outcome = apply_context_command(
+            &mut tab,
+            &mut state,
+            viewport,
+            ContextCommand::AttachNoteToGroup {
+                note_id: note_2.clone(),
+                group_id: grp_1.clone(),
+            },
+        );
+        assert!(!outcome.repaint);
+        let outcome = apply_context_command(
+            &mut tab,
+            &mut state,
+            viewport,
+            ContextCommand::DetachNote(note_2.clone()),
+        );
+        assert!(!outcome.repaint);
+        assert_eq!(
+            tab.project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .unwrap()
+                .attachment,
+            before_lock_attachment
+        );
+        assert_eq!(tab.history.undo_len(), undo_before);
+        // Lock guard also rejects direct attach_note_to on a locked note.
+        assert!(!actions::attach_note_to(
+            &mut tab,
+            &note_2,
+            &actions::NoteTarget::Anchor(pin_a.clone()),
+        ));
+    }
+
+    #[test]
+    fn note_drag_updates_location_uv_and_anchor_offset_while_path_group_links_stay() {
+        let note_2 = NoteId::from("note-2");
+        let loc_a = LocationId::from("loc-a");
+        let pin_a = AnchorId::from("pin-a");
+        let way_curved = PathId::from("way-curved");
+        let grp_1 = GroupId::from("grp-1");
+
+        let drag_note = |tab: &mut AtlasTab, state: &mut CanvasState| {
+            let outcome = press_world(tab, state, [470.0, 380.0], SelectModifiers::NONE);
+            assert!(outcome.repaint);
+            assert_eq!(tab.selection, Selection::Note(note_2.clone()));
+            let outcome = drag_world(tab, state, [510.0, 410.0], SelectModifiers::NONE);
+            assert!(outcome.repaint);
+            let outcome = release_world(tab, state, [510.0, 410.0], SelectModifiers::NONE);
+            assert!(outcome.repaint);
+        };
+
+        // Location attachment: note drag recomputes normalized u/v.
+        let mut tab = input_tab();
+        assert!(actions::attach_note_to(
+            &mut tab,
+            &note_2,
+            &actions::NoteTarget::Location(loc_a.clone()),
+        ));
+        let mut state = CanvasState::new();
+        drag_note(&mut tab, &mut state);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (460.0, 360.0));
+            let Some(NoteAttachment::Location { location_id, u, v }) = note.attachment.clone()
+            else {
+                panic!("expected Location attachment");
+            };
+            assert_eq!(location_id, loc_a);
+            assert_close(u, 460.0 / 300.0, 1e-3);
+            assert_close(v, 360.0 / 200.0, 1e-3);
+        }
+        assert_eq!(tab.history.undo_len(), 2, "attach + drag");
+        assert!(tab.undo());
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+            let Some(NoteAttachment::Location { u, v, .. }) = note.attachment.clone() else {
+                panic!("expected Location attachment");
+            };
+            assert_close(u, 420.0 / 300.0, 1e-3);
+            assert_close(v, 330.0 / 200.0, 1e-3);
+        }
+
+        // Anchor attachment: note drag recomputes world offset from the anchor.
+        let mut tab = input_tab();
+        assert!(actions::attach_note_to(
+            &mut tab,
+            &note_2,
+            &actions::NoteTarget::Anchor(pin_a.clone()),
+        ));
+        let mut state = CanvasState::new();
+        drag_note(&mut tab, &mut state);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (460.0, 360.0));
+            let Some(NoteAttachment::Anchor {
+                anchor_id,
+                offset_x,
+                offset_y,
+            }) = note.attachment.clone()
+            else {
+                panic!("expected Anchor attachment");
+            };
+            assert_eq!(anchor_id, pin_a);
+            assert_close(offset_x, 460.0 - 60.0, 1e-3);
+            assert_close(offset_y, 360.0 - 40.0, 1e-3);
+        }
+        assert_eq!(tab.history.undo_len(), 2);
+        assert!(tab.undo());
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+            let Some(NoteAttachment::Anchor {
+                offset_x, offset_y, ..
+            }) = note.attachment.clone()
+            else {
+                panic!("expected Anchor attachment");
+            };
+            assert_close(offset_x, 420.0 - 60.0, 1e-3);
+            assert_close(offset_y, 330.0 - 40.0, 1e-3);
+        }
+
+        // Path/Group references: note drag moves the card, the link itself is unchanged.
+        for target in [
+            actions::NoteTarget::Path(way_curved.clone()),
+            actions::NoteTarget::Group(grp_1.clone()),
+        ] {
+            let mut tab = input_tab();
+            assert!(actions::attach_note_to(&mut tab, &note_2, &target));
+            let link = tab
+                .project
+                .notes
+                .iter()
+                .find(|n| n.id == note_2)
+                .unwrap()
+                .attachment
+                .clone()
+                .expect("attachment");
+            let mut state = CanvasState::new();
+            drag_note(&mut tab, &mut state);
+            {
+                let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+                assert_eq!((note.x, note.y), (460.0, 360.0));
+                assert_eq!(note.attachment, Some(link.clone()));
+            }
+            release_world(&mut tab, &mut state, [510.0, 410.0], SelectModifiers::NONE);
+            assert_eq!(tab.history.undo_len(), 2);
+        }
+
+        // Anchor-attached note follows the anchor when the anchor is dragged live.
+        let mut tab = input_tab();
+        assert!(actions::attach_note_to(
+            &mut tab,
+            &note_2,
+            &actions::NoteTarget::Anchor(pin_a.clone()),
+        ));
+        let mut state = CanvasState::new();
+        press_world(&mut tab, &mut state, [60.0, 40.0], SelectModifiers::NONE);
+        assert!(matches!(
+            tab.drag.as_ref().map(|session| &session.kind),
+            Some(DragKind::Anchor { anchor_id, .. }) if anchor_id == &pin_a
+        ));
+        drag_world(&mut tab, &mut state, [150.0, 90.0], SelectModifiers::NONE);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_close(note.x, 150.0 + 360.0, 1e-3);
+            assert_close(note.y, 90.0 + 290.0, 1e-3);
+            let Some(NoteAttachment::Anchor {
+                offset_x, offset_y, ..
+            }) = note.attachment.clone()
+            else {
+                panic!("expected Anchor attachment");
+            };
+            assert_close(offset_x, 360.0, 1e-3);
+            assert_close(offset_y, 290.0, 1e-3);
+        }
+        release_world(&mut tab, &mut state, [150.0, 90.0], SelectModifiers::NONE);
+        assert_eq!(tab.history.undo_len(), 2);
+        assert!(tab.undo());
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+        }
+
+        // Anchor-attached note follows its location when the group moves the location.
+        let mut tab = input_tab();
+        assert!(actions::attach_note_to(
+            &mut tab,
+            &note_2,
+            &actions::NoteTarget::Anchor(pin_a.clone()),
+        ));
+        let mut state = CanvasState::new();
+        press_world(&mut tab, &mut state, [100.0, 110.0], SelectModifiers::NONE);
+        assert_eq!(tab.selection, Selection::Group(grp_1.clone()));
+        drag_world(&mut tab, &mut state, [130.0, 130.0], SelectModifiers::NONE);
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_close(note.x, 450.0, 1e-3);
+            assert_close(note.y, 350.0, 1e-3);
+            let Some(NoteAttachment::Anchor {
+                offset_x, offset_y, ..
+            }) = note.attachment.clone()
+            else {
+                panic!("expected Anchor attachment");
+            };
+            assert_close(offset_x, 360.0, 1e-3);
+            assert_close(offset_y, 290.0, 1e-3);
+        }
+        release_world(&mut tab, &mut state, [130.0, 130.0], SelectModifiers::NONE);
+        assert_eq!(tab.history.undo_len(), 2);
+        assert!(tab.undo());
+        {
+            let note = tab.project.notes.iter().find(|n| n.id == note_2).unwrap();
+            assert_eq!((note.x, note.y), (420.0, 330.0));
+        }
     }
 }

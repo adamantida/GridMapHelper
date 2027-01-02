@@ -28,8 +28,8 @@ use crate::geometry::hit_test::{HitTarget, hit_test_with_labels_note_heights_and
 use crate::geometry::labels::PathLabel;
 use crate::geometry::{anchor_world_pos_by_id, default_waypoints};
 use crate::model::{
-    AnchorId, GroupId, LocationId, MAX_GROUPS, MAX_WAYPOINTS, NoteId, NoteTone, PathId,
-    PathRouting, PathShape, Project, effective_group_hidden, effective_group_locked,
+    AnchorId, GroupId, LocationId, MAX_GROUPS, MAX_WAYPOINTS, NoteAttachment, NoteId, NoteTone,
+    PathId, PathRouting, PathShape, Project, effective_group_hidden, effective_group_locked,
     effective_location_hidden, effective_location_locked, effective_note_hidden,
     effective_note_locked, effective_path_hidden, effective_path_locked,
 };
@@ -124,14 +124,35 @@ pub enum ContextCommand {
     EditNoteTitle(NoteId),
     /// «Тон» заметки → `set_note_tone`.
     SetNoteTone(NoteId, NoteTone),
-    /// «Прикрепить к…» → `attach_note`.
+    /// «Прикрепить к локации» → `attach_note` (обёртка `attach_note_to`).
     AttachNote {
         /// Заметка.
         note_id: NoteId,
         /// Локация-владелец.
         location_id: LocationId,
     },
-    /// «Открепить» → `detach_note`.
+    /// «Прикрепить к точке» → `attach_note_to(NoteTarget::Anchor)`.
+    AttachNoteToAnchor {
+        /// Заметка.
+        note_id: NoteId,
+        /// Точка привязки-цель.
+        anchor_id: AnchorId,
+    },
+    /// «Прикрепить к пути» → `attach_note_to(NoteTarget::Path)`.
+    AttachNoteToPath {
+        /// Заметка.
+        note_id: NoteId,
+        /// Путь-цель.
+        path_id: PathId,
+    },
+    /// «Прикрепить к группе» → `attach_note_to(NoteTarget::Group)`.
+    AttachNoteToGroup {
+        /// Заметка.
+        note_id: NoteId,
+        /// Группа-цель.
+        group_id: GroupId,
+    },
+    /// «Отвязать» → `detach_note`.
     DetachNote(NoteId),
     /// «Слой» → `apply_z_order` для текущего выделения.
     ZOrder(ZOrderCommand),
@@ -1035,26 +1056,97 @@ fn note_menu(project: &Project, id: &NoteId, selection: &Selection) -> ContextMe
         ),
         ContextMenuItem::separator(),
     ];
-    if note.attachment.is_some() {
+    let attachment = note.attachment.as_ref();
+    if attachment.is_some() {
         editing.push(ContextMenuItem::action(
-            "Открепить",
+            "Отвязать",
             ContextCommand::DetachNote(id.clone()),
         ));
     }
     if !project.locations.is_empty() {
-        editing.push(ContextMenuItem::section("Прикрепить к…"));
-        let attached_to = note
-            .attachment
-            .as_ref()
-            .map(|attachment| &attachment.location_id);
+        editing.push(ContextMenuItem::section("Прикрепить к локации"));
         for location in &project.locations {
-            let active = attached_to == Some(&location.id);
+            let active = matches!(
+                attachment,
+                Some(NoteAttachment::Location { location_id, .. }) if location_id == &location.id
+            );
             editing.push(
                 ContextMenuItem::choice(
                     display_name(&location.title, "Без названия"),
                     ContextCommand::AttachNote {
                         note_id: id.clone(),
                         location_id: location.id.clone(),
+                    },
+                    active,
+                )
+                .enabled(!active),
+            );
+        }
+    }
+    let has_anchors = project
+        .locations
+        .iter()
+        .any(|location| !location.anchors.is_empty());
+    if has_anchors {
+        editing.push(ContextMenuItem::section("Прикрепить к точке"));
+        for location in &project.locations {
+            for anchor in &location.anchors {
+                let active = matches!(
+                    attachment,
+                    Some(NoteAttachment::Anchor { anchor_id, .. }) if anchor_id == &anchor.id
+                );
+                let label = format!(
+                    "{} · {}",
+                    display_name(&location.title, "Без названия"),
+                    display_name(&anchor.name, "Точка"),
+                );
+                editing.push(
+                    ContextMenuItem::choice(
+                        label,
+                        ContextCommand::AttachNoteToAnchor {
+                            note_id: id.clone(),
+                            anchor_id: anchor.id.clone(),
+                        },
+                        active,
+                    )
+                    .enabled(!active),
+                );
+            }
+        }
+    }
+    if !project.paths.is_empty() {
+        editing.push(ContextMenuItem::section("Прикрепить к пути"));
+        for path in &project.paths {
+            let active = matches!(
+                attachment,
+                Some(NoteAttachment::Path { path_id }) if path_id == &path.id
+            );
+            editing.push(
+                ContextMenuItem::choice(
+                    format!("Путь · {}", display_name(&path.name, "Без названия")),
+                    ContextCommand::AttachNoteToPath {
+                        note_id: id.clone(),
+                        path_id: path.id.clone(),
+                    },
+                    active,
+                )
+                .enabled(!active),
+            );
+        }
+    }
+    if !project.groups.is_empty() {
+        editing.push(ContextMenuItem::section("Прикрепить к группе"));
+        for group in &project.groups {
+            let active = matches!(
+                attachment,
+                Some(NoteAttachment::Group { group_id }) if group_id == &group.id
+            );
+            editing.push(
+                ContextMenuItem::choice(
+                    format!("Группа · {}", display_name(&group.name, "Без названия")),
+                    ContextCommand::AttachNoteToGroup {
+                        note_id: id.clone(),
+                        group_id: group.id.clone(),
                     },
                     active,
                 )
@@ -1458,7 +1550,20 @@ pub fn apply_context_command(
             note_id,
             location_id,
         } => {
-            outcome.repaint = actions::attach_note(tab, &note_id, &location_id);
+            outcome.repaint =
+                actions::attach_note_to(tab, &note_id, &actions::NoteTarget::Location(location_id));
+        }
+        ContextCommand::AttachNoteToAnchor { note_id, anchor_id } => {
+            outcome.repaint =
+                actions::attach_note_to(tab, &note_id, &actions::NoteTarget::Anchor(anchor_id));
+        }
+        ContextCommand::AttachNoteToPath { note_id, path_id } => {
+            outcome.repaint =
+                actions::attach_note_to(tab, &note_id, &actions::NoteTarget::Path(path_id));
+        }
+        ContextCommand::AttachNoteToGroup { note_id, group_id } => {
+            outcome.repaint =
+                actions::attach_note_to(tab, &note_id, &actions::NoteTarget::Group(group_id));
         }
         ContextCommand::DetachNote(note_id) => {
             outcome.repaint = actions::detach_note(tab, &note_id);

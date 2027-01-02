@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -39,12 +40,12 @@ use crate::ui::{
     CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, ExportDialogAction,
     InspectorDeleteRequest, InspectorState, RouteDialogState, SaveDialogAction, SaveDialogError,
     SaveDialogState, SaveError, SaveMode, SearchAction, SearchUiState, TOP_BAR_HEIGHT,
-    add_recent_folder, capture_modal_sizes, check_target_not_open_elsewhere, restore_modal_sizes,
-    save_tab_to, show_about_dialog, show_confirm_dialog, show_drop_overlay, show_empty_state,
-    show_error_dialog, show_export_png_dialog, show_inspector_panel, show_recovery_dialog,
-    show_resize_borders, show_route_calculator, show_save_dialog, show_search_palette,
-    show_settings_dialog, show_shortcuts_dialog, show_toasts, show_top_bar, window_chrome,
-    window_title,
+    WelcomeAction, add_recent_folder, capture_modal_sizes, check_target_not_open_elsewhere,
+    restore_modal_sizes, save_tab_to, show_about_dialog, show_confirm_dialog, show_drop_overlay,
+    show_empty_state, show_error_dialog, show_export_png_dialog, show_inspector_panel,
+    show_recovery_dialog, show_resize_borders, show_route_calculator, show_save_dialog,
+    show_search_palette, show_settings_dialog, show_shortcuts_dialog, show_toasts, show_top_bar,
+    show_welcome_screen, window_chrome, window_title,
 };
 
 pub mod actions;
@@ -90,6 +91,8 @@ pub struct AppUiState {
     pub about_open: bool,
     /// Показывать скрытые объекты полупрозрачно («Вид → Показать скрытые»).
     pub show_hidden: bool,
+    /// Показывать имена точек рядом с маркерами («Вид → Имена точек»).
+    pub show_anchor_names: bool,
     /// Открыта палитра поиска (`Ctrl+F`).
     pub search_open: bool,
     /// Открыто окно настроек («Файл → Настройки…»).
@@ -110,6 +113,7 @@ impl Default for AppUiState {
             shortcuts_open: false,
             about_open: false,
             show_hidden: false,
+            show_anchor_names: true,
             search_open: false,
             settings_open: false,
             export_open: false,
@@ -196,8 +200,10 @@ pub struct EncodingProgress {
 /// Полноценное приложение «Атлас Мастера».
 ///
 /// Поля публичны, чтобы QA мог проверять сценарии без окна: `GridMapApp::default()`
-/// создаёт приложение с демо-вкладкой «Земли Семи Ветров», пустым кэшем текстур и
-/// собственным пулом воркеров (отдельным от пула декодирования `TextureCache`).
+/// (и `new_headless()`) создаёт приложение с пустым стартом — без открытых вкладок,
+/// пустым кэшем текстур и собственным пулом воркеров (отдельным от пула
+/// декодирования `TextureCache`); демо-вкладку можно открыть `open_demo_tab()` или
+/// получить старый старт через `new_headless_with_demo()`.
 pub struct GridMapApp {
     /// Открытые вкладки.
     pub tabs: TabSet,
@@ -281,16 +287,12 @@ impl Default for GridMapApp {
 }
 
 impl GridMapApp {
-    /// Создаёт приложение без окна: демо-вкладка «Земли Семи Ветров», инспектор открыт.
+    /// Создаёт приложение без окна с пустым стартом: ни одной открытой вкладки
+    /// (в центральной области будет экран приветствия), инспектор открыт.
     #[must_use]
     pub fn new_headless() -> Self {
-        let mut tabs = TabSet::new();
-        let demo_id = tabs.new_tab();
-        if let Some(active) = tabs.active_mut() {
-            *active = demo::demo_tab(demo_id);
-        }
         let mut app = Self {
-            tabs,
+            tabs: TabSet::new(),
             textures: TextureCache::new(),
             app_icon: None,
             inspector: InspectorState::default(),
@@ -303,7 +305,7 @@ impl GridMapApp {
             worker_pool: WorkerPool::new(),
             ui: AppUiState::default(),
             settings: AppSettings::default(),
-            recovery: RecoveryManager::new(recovery_dir()),
+            recovery: RecoveryManager::new(inert_headless_recovery_dir()),
             recovery_prompt: None,
             clipboard: ObjectClipboard::default(),
             paste_seq: 0,
@@ -329,6 +331,15 @@ impl GridMapApp {
             pending_search_focus: None,
         };
         app.sync_canvas_from_settings();
+        app
+    }
+
+    /// Создаёт приложение без окна со старым стартом: демо-вкладка «Земли Семи
+    /// Ветров» уже открыта и активна (удобно для тестов и сценариев с демо).
+    #[must_use]
+    pub fn new_headless_with_demo() -> Self {
+        let mut app = Self::new_headless();
+        let _ = app.open_demo_tab();
         app
     }
 
@@ -387,6 +398,7 @@ impl GridMapApp {
     /// Сбрасывает состояние ввода полотна, сохраняя зеркало шаблонов и `show_hidden`.
     fn reset_canvas(&mut self) {
         self.canvas = CanvasState::new();
+        self.pending_search_focus = None;
         self.sync_canvas_from_settings();
     }
 
@@ -464,6 +476,9 @@ impl GridMapApp {
                 self.ui.settings_open = true;
             }
             ChromeAction::ToggleShowHidden => self.toggle_show_hidden(),
+            ChromeAction::ToggleAnchorNames => {
+                self.ui.show_anchor_names = !self.ui.show_anchor_names;
+            }
         }
         ctx.request_repaint();
     }
@@ -477,6 +492,24 @@ impl GridMapApp {
         let new_id = self.tabs.new_tab();
         self.reset_canvas();
         self.switch_route_dialog(from, Some(new_id));
+    }
+
+    /// Открывает демо-атлас «Земли Семи Ветров» в новой вкладке и делает её активной.
+    ///
+    /// Возвращает `TabId` новой вкладки. Камера и ассеты берутся из `demo::demo_tab`,
+    /// состояние ввода полотна сбрасывается с сохранением настроек (шаблоны/ghost).
+    pub fn open_demo_tab(&mut self) -> TabId {
+        if let Some(tab) = self.tabs.active_mut() {
+            self.inspector.commit_pending(tab);
+        }
+        let from = self.tabs.active_id();
+        let tab_id = self.tabs.new_tab();
+        if let Some(active) = self.tabs.active_mut() {
+            *active = demo::demo_tab(tab_id);
+        }
+        self.reset_canvas();
+        self.switch_route_dialog(from, Some(tab_id));
+        tab_id
     }
 
     /// Переключает активную вкладку, фиксируя черновик инспектора прежней вкладки.
@@ -532,10 +565,10 @@ impl GridMapApp {
             self.route_dialog = None;
         }
         if self.tabs.is_empty() {
-            // Последняя вкладка закрыта — оставляем пустой «Новый атлас».
-            self.tabs.new_tab();
+            // Последняя вкладка закрыта — пустой старт с экраном приветствия.
+            // Калькулятор и его сессии/подсветка закрываются вместе с последней вкладкой.
+            self.close_route_dialog();
             self.reset_canvas();
-            self.restore_route_dialog_for_active();
         } else if was_active {
             self.reset_canvas();
             self.restore_route_dialog_for_active();
@@ -660,10 +693,11 @@ impl GridMapApp {
             self.route_dialog = None;
             return;
         }
-        let active_id = self.tabs.active_id();
-        let state = active_id
-            .and_then(|tab_id| self.route_dialogs.remove(&tab_id))
-            .unwrap_or_default();
+        let Some(active_id) = self.tabs.active_id() else {
+            self.route_dialog = None;
+            return;
+        };
+        let state = self.route_dialogs.remove(&active_id).unwrap_or_default();
         self.route_dialog = Some(self.route_state_with_saved_geometry(state));
     }
 
@@ -725,6 +759,12 @@ impl GridMapApp {
 
     /// Переключает плавающее окно калькулятора маршрутов.
     pub fn toggle_route_calculator(&mut self) {
+        if self.tabs.active().is_none() {
+            if self.ui.route_calculator_open {
+                self.close_route_dialog();
+            }
+            return;
+        }
         if self.ui.route_calculator_open || self.route_dialog.is_some() {
             self.close_route_dialog();
         } else {
@@ -990,7 +1030,17 @@ impl GridMapApp {
                 }
                 let title = loaded.project.title.clone();
                 let viewport = loaded.viewport;
-                let fit_rect = self.last_viewport;
+                // Если у файла нет viewport, «Вписать» считает по итоговой области
+                // полотна: с учётом открытого инспектора (как в jump_to_search_target).
+                let window_rect = ctx.content_rect();
+                let fit_rect = if window_rect.is_positive() {
+                    canvas_viewport_rect(
+                        window_rect,
+                        self.ui.inspector_open && self.canvas.pending_delete.is_none(),
+                    )
+                } else {
+                    self.last_viewport
+                };
                 let from = self.tabs.active_id();
                 let tab_id = self
                     .tabs
@@ -1107,8 +1157,10 @@ impl GridMapApp {
     ///
     /// Файлы читаются ограниченно (`read_image_file_bounded`), затем каждый
     /// передаётся в [`GridMapApp::import_image_bytes_async`]; UI-поток изображения не
-    /// декодирует. Ошибки чтения/формата/лимита возвращаются в [`ImportReport`] без
-    /// показа диалогов; локации появляются после `poll_worker_events`.
+    /// декодирует. Если активной вкладки нет (пустой старт), первый успешно
+    /// прошедший проверку файл создаёт новую пустую вкладку. Ошибки
+    /// чтения/формата/лимита возвращаются в [`ImportReport`] без показа диалогов;
+    /// локации появляются после `poll_worker_events`.
     pub fn import_image_files(&mut self, paths: &[PathBuf]) -> ImportReport {
         let mut report = ImportReport::default();
         for path in paths {
@@ -1130,7 +1182,8 @@ impl GridMapApp {
 
     /// Регистрирует изображение для фонового импорта без декодирования в UI-потоке.
     ///
-    /// Проверяет размер и медиатип по сигнатуре, создаёт `Pending`-ассет
+    /// Проверяет размер и медиатип по сигнатуре; если активной вкладки нет
+    /// (пустой старт), создаёт новую пустую вкладку и продолжает импорт. Создаёт `Pending`-ассет
     /// (`register_pending_image_from_bytes`, дедупликация по SHA-256) и ставит
     /// задачу `Decode` в `WorkerPool`. Возвращает токен задачи; параметры будущей
     /// локации сохраняются в [`GridMapApp::pending_imports`]. Локация добавляется в
@@ -1156,6 +1209,16 @@ impl GridMapApp {
                 .to_owned()
         })?;
         let data_url = encode_data_url(media_type, bytes);
+        let created_tab = self.tabs.active().is_none();
+        if created_tab {
+            // Пустой старт: импорт изображения создаёт новую пустую вкладку.
+            self.new_tab();
+            if self.ui.inspector_open {
+                // Welcome-кадр не резервировал место под инспектор; центрируем
+                // новую локацию по итоговой видимой области полотна.
+                self.last_viewport = shrink_viewport_for_inspector(self.last_viewport);
+            }
+        }
         let Self {
             tabs,
             worker_pool,
@@ -1565,7 +1628,9 @@ impl GridMapApp {
 
     /// Открывает палитру поиска по атласу (`Ctrl+F`, «Вид → Найти…»).
     pub fn open_search(&mut self) {
-        self.ui.search_open = true;
+        if self.tabs.active().is_some() {
+            self.ui.search_open = true;
+        }
     }
 
     /// Копирует текущее выделение активной вкладки во внутренний буфер обмена.
@@ -1735,7 +1800,9 @@ impl GridMapApp {
 
     /// Открывает диалог экспорта PNG («Файл → Экспорт PNG…»).
     pub fn open_export_dialog(&mut self) {
-        self.ui.export_open = true;
+        if self.tabs.active().is_some() {
+            self.ui.export_open = true;
+        }
     }
 
     /// Экспортирует видимое содержимое активной вкладки в PNG: системный диалог
@@ -2439,6 +2506,30 @@ fn canvas_viewport_rect(window: Rect, inspector_open: bool) -> Rect {
     Rect::from_min_max(pos2(left, top), pos2(right, bottom))
 }
 
+/// Inert-каталог recovery для headless-приложения: уникальный несуществующий путь
+/// в системном temp (реальный `%APPDATA%/GridMapHelper/recovery` не читается и не
+/// чистится). Тесты могут заменить `app.recovery` на собственный tempdir.
+fn inert_headless_recovery_dir() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "gridmap-headless-recovery-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Сужает область полотна на ширину инспектора (для центрирования импорта,
+/// созданного с пустого старта, где welcome-кадр рисовался без инспектора).
+fn shrink_viewport_for_inspector(viewport: Rect) -> Rect {
+    let mut inspector_w = palette::InspectorDensity::WIDE.width;
+    for _ in 0..2 {
+        let window_width = viewport.width() + DOCK_WIDTH + inspector_w;
+        inspector_w = palette::InspectorDensity::for_window_width(window_width).width;
+    }
+    let right = (viewport.right() - inspector_w).max(viewport.left());
+    Rect::from_min_max(viewport.min, pos2(right, viewport.bottom()))
+}
+
 impl eframe::App for GridMapApp {
     // В eframe 0.38 обязательный метод отрисовки называется `ui` (не `update`).
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2597,6 +2688,7 @@ impl eframe::App for GridMapApp {
         let modal_open = self.any_modal_open();
         let mut canvas_outcome = InputOutcome::default();
         let mut templates_changed = false;
+        let mut welcome_action = WelcomeAction::None;
         {
             let Self {
                 tabs,
@@ -2618,6 +2710,8 @@ impl eframe::App for GridMapApp {
                     let viewport = ui.max_rect();
                     *last_viewport = viewport;
                     let Some(tab) = tabs.active_mut() else {
+                        let _ = pending_search_focus.take();
+                        welcome_action = show_welcome_screen(ui);
                         return;
                     };
                     // Runtime-зеркало настроек и UI-флагов перед обработкой ввода.
@@ -2648,6 +2742,8 @@ impl eframe::App for GridMapApp {
                     overlay.apply_selection(&tab.selection, &tab.project);
                     overlay.show_resize_handles =
                         tab.tool == Tool::Select && matches!(tab.selection, Selection::Location(_));
+                    overlay.show_anchor_resize_handle =
+                        tab.tool == Tool::Select && matches!(tab.selection, Selection::Anchor(_));
                     canvas.apply_to_overlay(&mut overlay);
                     let render_state = CanvasRenderState {
                         project: &tab.project,
@@ -2657,6 +2753,7 @@ impl eframe::App for GridMapApp {
                         overlay: &overlay,
                         route_highlight: tab.route_highlight.as_ref(),
                         show_hidden: canvas.show_hidden,
+                        show_anchor_names: app_ui.show_anchor_names,
                     };
                     let _frame_info = render_canvas(&painter, viewport, &render_state, textures);
                     if let Some(ghost) = &canvas.ghost {
@@ -2685,13 +2782,32 @@ impl eframe::App for GridMapApp {
         if templates_changed {
             self.settings_dirty = true;
         }
+        if !modal_open {
+            let acted = match welcome_action {
+                WelcomeAction::None => false,
+                WelcomeAction::NewAtlas => {
+                    self.new_tab();
+                    true
+                }
+                WelcomeAction::OpenTest => {
+                    let _ = self.open_demo_tab();
+                    true
+                }
+            };
+            if acted {
+                ctx.request_repaint();
+            }
+        }
         panel_outcome.merge(canvas_outcome);
         self.handle_input_outcome(&ctx, panel_outcome);
 
         // 7. Калькулятор маршрутов (плавающее окно).
         let mut route_window_closed = false;
         let mut route_rect: Option<Rect> = None;
-        if self.ui.route_calculator_open && self.canvas.pending_delete.is_none() {
+        if self.ui.route_calculator_open
+            && self.canvas.pending_delete.is_none()
+            && self.tabs.active().is_some()
+        {
             let Self {
                 tabs,
                 route_dialog,
