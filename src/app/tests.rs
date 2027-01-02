@@ -11,7 +11,7 @@ use crate::app::*;
 use crate::assets::{AssetStatus, AssetStore, ImageAsset, encode_data_url};
 use crate::geometry::*;
 use crate::model::*;
-use crate::persistence::{ProjectFile, validate_project_file};
+use crate::persistence::{FileFormat, ProjectFile, validate_project_file};
 
 fn loc_id(id: &str) -> LocationId {
     LocationId::from(id)
@@ -2705,7 +2705,12 @@ fn tabs_create_open_activate_and_deduplicate_paths() {
     let project_a = sample_project();
     let mut assets_a = AssetStore::default();
     assets_a.insert(AssetId::from("asset-a"), demo_asset("asset-a"));
-    let opened = tabs.open_project(project_a.clone(), assets_a, path_a.clone());
+    let opened = tabs.open_project(
+        project_a.clone(),
+        assets_a,
+        path_a.clone(),
+        FileFormat::V1Json,
+    );
     assert_eq!(opened, TabId::new(3));
     assert_eq!(tabs.len(), 3);
     assert_eq!(tabs.active_id(), Some(opened));
@@ -2713,6 +2718,7 @@ fn tabs_create_open_activate_and_deduplicate_paths() {
     assert_eq!(tab.project, project_a);
     assert_eq!(tab.saved_snapshot.as_ref(), Some(&project_a));
     assert_eq!(tab.current_path, Some(path_a.clone()));
+    assert_eq!(tab.format, FileFormat::V1Json);
     assert!(!tab.dirty());
     assert_eq!(tab.save_state(), SaveState::Saved);
     assert!(tab.assets.contains_key(&AssetId::from("asset-a")));
@@ -2722,18 +2728,37 @@ fn tabs_create_open_activate_and_deduplicate_paths() {
     assert!(tabs.activate(t1));
     let mut other_project = project_a.clone();
     other_project.title = "Другой проект".to_owned();
-    let again = tabs.open_project(other_project, AssetStore::default(), path_a.clone());
+    let again = tabs.open_project(
+        other_project,
+        AssetStore::default(),
+        path_a.clone(),
+        FileFormat::V2Cbor,
+    );
     assert_eq!(again, opened);
     assert_eq!(tabs.len(), 3);
     assert_eq!(tabs.active_id(), Some(opened));
     assert_eq!(tabs.get(opened).expect("existing tab").project, project_a);
+    assert_eq!(
+        tabs.get(opened).expect("existing tab").format,
+        FileFormat::V1Json,
+        "reopening an already open path must not change its format"
+    );
 
     let path_b = PathBuf::from("atlas-b.gridmap");
-    let opened_b = tabs.open_project(sample_project(), AssetStore::default(), path_b.clone());
+    let opened_b = tabs.open_project(
+        sample_project(),
+        AssetStore::default(),
+        path_b.clone(),
+        FileFormat::V2Cbor,
+    );
     assert_eq!(opened_b, TabId::new(4));
     assert_eq!(tabs.len(), 4);
     assert_eq!(tabs.active_id(), Some(opened_b));
     assert_eq!(tabs.find_by_path(&path_b), Some(opened_b));
+    assert_eq!(
+        tabs.get(opened_b).expect("opened v2 tab").format,
+        FileFormat::V2Cbor
+    );
 }
 
 #[test]
@@ -2856,6 +2881,7 @@ fn tabs_clean_draft_and_saved_tabs_close_without_confirmation() {
         sample_project(),
         AssetStore::default(),
         PathBuf::from("a.gridmap"),
+        FileFormat::V1Json,
     );
     assert!(!tabs.get(saved).expect("saved").dirty());
     assert!(set_location_title(
@@ -4376,7 +4402,7 @@ mod task11_app_tests {
         Anchor, AnchorId, AssetId, Location, LocationId, MAX_IMAGE_BYTES, MAX_LOCATIONS, PathId,
         Project, Viewport,
     };
-    use crate::persistence::{read_project_file, write_project_file};
+    use crate::persistence::{FileFormat, read_project_file, write_project_file};
     use crate::routes::{RouteGraph, RouteNodeId, alternative_routes};
     use crate::ui::{
         ChromeAction, ConfirmChoice, ErrorDialog, InspectorDeleteRequest, RouteNodeMode, RouteTab,
@@ -4453,7 +4479,7 @@ mod task11_app_tests {
             y: 222.0,
             zoom: 1.25,
         };
-        write_project_file(&path, &project, &assets, Some(viewport))
+        write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
             .expect("project file must be written");
         path
     }
@@ -5023,6 +5049,7 @@ mod task11_app_tests {
             path: dir.path().join("missing").join("closed.gridmap"),
             mode: SaveMode::NewFile,
             name: "closed.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             &ctx,
@@ -5058,6 +5085,7 @@ mod task11_app_tests {
             path: dir.path().join("closed.gridmap"),
             mode: SaveMode::NewFile,
             name: "closed.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         let saved_path = good_target.path.clone();
         app.handle_save_action(
@@ -5127,6 +5155,7 @@ mod task11_app_tests {
             path: dir.path().join("background.gridmap"),
             mode: SaveMode::NewFile,
             name: "background.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         let saved_path = target.path.clone();
         app.handle_save_action(
@@ -5310,6 +5339,7 @@ mod task11_app_tests {
             path: dir.path().join("no-such").join("before-exit.gridmap"),
             mode: SaveMode::NewFile,
             name: "before-exit.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             &ctx,
@@ -5329,6 +5359,7 @@ mod task11_app_tests {
             path: dir.path().join("before-exit.gridmap"),
             mode: SaveMode::NewFile,
             name: "before-exit.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         let saved_path = good_target.path.clone();
         app.handle_save_action(
@@ -5399,6 +5430,7 @@ mod task11_app_tests {
             path: dir.path().join("dirty-demo.gridmap"),
             mode: SaveMode::NewFile,
             name: "dirty-demo.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             &ctx,
@@ -5446,6 +5478,11 @@ mod task11_app_tests {
             assert!(tab.project.paths.is_empty());
             assert!(tab.project.notes.is_empty());
             assert_eq!(tab.current_path, Some(first_path.clone()));
+            assert_eq!(
+                tab.format,
+                FileFormat::V1Json,
+                "a legacy JSON file must open as a v1 tab"
+            );
             assert_eq!(tab.saved_snapshot, Some(tab.project.clone()));
             assert_eq!(tab.save_state(), SaveState::Saved);
             assert!(!tab.dirty());
@@ -5456,11 +5493,21 @@ mod task11_app_tests {
         }
         assert_eq!(window_title(&app.tabs), "Первый атлас — GridMapHelper");
         assert!(app.error.is_none());
+        let all_toast_texts: Vec<&str> = app
+            .toasts
+            .iter()
+            .map(|toast| toast.message.as_str())
+            .collect();
+        assert!(all_toast_texts.contains(&"Атлас «Первый атлас» открыт"));
         assert_eq!(
             app.toasts
                 .last()
                 .map(|toast| (toast.kind, toast.message.as_str())),
-            Some((ToastKind::Success, "Атлас «Первый атлас» открыт"))
+            Some((
+                ToastKind::Info,
+                "Атлас открыт в формате v1 (JSON). Перевести его в формат CBOR можно через меню «Файл» — «Перевести в формат CBOR…»."
+            )),
+            "opening a v1 file must show the conversion suggestion toast"
         );
 
         let second_id = app
@@ -5761,6 +5808,7 @@ mod task11_app_tests {
             path: dir.path().join("no-such").join("atlas.gridmap"),
             mode: SaveMode::NewFile,
             name: "atlas.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             &ctx,
@@ -7268,6 +7316,7 @@ mod task11_app_tests {
             path,
             mode: SaveMode::NewFile,
             name: name.to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             ctx,
@@ -7794,6 +7843,7 @@ mod task11_app_tests {
             path: dir.path().join("missing-tab.gridmap"),
             mode: SaveMode::NewFile,
             name: "missing-tab.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             &ctx,
@@ -8361,6 +8411,7 @@ mod task11_app_tests {
             path: shared.clone(),
             mode: SaveMode::NewFile,
             name: "shared.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         let error = check_target_not_open_elsewhere(&target, second, &tabs)
             .expect_err("other tab owns the file");
@@ -8382,6 +8433,7 @@ mod task11_app_tests {
             path: shared_dot,
             mode: SaveMode::NewFile,
             name: "shared.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         assert_eq!(
             check_target_not_open_elsewhere(&canonical_target, second, &tabs),
@@ -8391,6 +8443,7 @@ mod task11_app_tests {
             path: fresh.clone(),
             mode: SaveMode::NewFile,
             name: "fresh.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         assert_eq!(
             check_target_not_open_elsewhere(&other_target, second, &tabs),
@@ -8484,6 +8537,7 @@ mod task11_app_tests {
             path: shared.clone(),
             mode: SaveMode::NewFile,
             name: "shared.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             &ctx,
@@ -8535,6 +8589,7 @@ mod task11_app_tests {
             path: shared.clone(),
             mode: SaveMode::Current,
             name: "shared.gridmap".to_owned(),
+            format: FileFormat::V2Cbor,
         };
         app.handle_save_action(
             &ctx,
@@ -9334,6 +9389,7 @@ mod task11_app_tests {
                     path: target_path.clone(),
                     mode: SaveMode::NewFile,
                     name: "blocked-import.gridmap".to_owned(),
+                    format: FileFormat::V2Cbor,
                 },
                 title: DEMO_TITLE.to_owned(),
             },
@@ -13378,6 +13434,7 @@ mod qa_settings_recovery_and_integration_tests {
                     path: save_path.clone(),
                     mode: SaveMode::NewFile,
                     name: "saved.gridmap".to_owned(),
+                    format: FileFormat::V2Cbor,
                 },
                 title: "Сохранение".to_owned(),
             },

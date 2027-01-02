@@ -228,7 +228,14 @@ fn read_legacy_layout_fixture_applies_defaults_and_decodes_svg() {
         );
     }
 
+    let fixture_bytes = fs::read(&path).expect("legacy fixture must be readable");
     let loaded = read_project_file(&path).expect("legacy layout fixture must load");
+    assert_eq!(loaded.format, FileFormat::V1Json);
+    assert_eq!(
+        fs::read(&path).expect("legacy fixture must remain readable"),
+        fixture_bytes,
+        "reading a legacy v1 file must not modify it"
+    );
     assert_eq!(loaded.saved_at, "2026-12-20T00:00:00Z");
     assert_eq!(
         loaded.viewport,
@@ -415,8 +422,14 @@ fn legacy_fixture_roundtrips_through_write_and_read() {
     let path = dir.path().join("legacy-roundtrip.gridmap");
 
     let before = Utc::now();
-    write_project_file(&path, &loaded.project, &loaded.assets, loaded.viewport)
-        .expect("legacy project must be written");
+    write_project_file(
+        &path,
+        &loaded.project,
+        &loaded.assets,
+        loaded.viewport,
+        FileFormat::V1Json,
+    )
+    .expect("legacy project must be written");
     let after = Utc::now();
 
     let text = fs::read_to_string(&path).expect("written file must be readable");
@@ -478,6 +491,7 @@ fn legacy_fixture_roundtrips_through_write_and_read() {
     }
 
     let reread = read_project_file(&path).expect("written legacy project must load again");
+    assert_eq!(reread.format, FileFormat::V1Json);
     assert_eq!(reread.project, loaded.project);
     assert_eq!(reread.assets, loaded.assets);
     assert_eq!(reread.viewport, loaded.viewport);
@@ -498,7 +512,7 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
     let path = dir.path().join("full.gridmap");
 
     let before = Utc::now();
-    write_project_file(&path, &project, &assets, Some(viewport))
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
         .expect("full project must be written");
     let after = Utc::now();
 
@@ -506,7 +520,7 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
     assert!(text.ends_with('\n'), "written JSON must end with a newline");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
     assert_eq!(value["format"], json!(FORMAT_ID));
-    assert_eq!(value["version"], json!(FORMAT_VERSION));
+    assert_eq!(value["version"], json!(FORMAT_VERSION_V1));
     assert_eq!(value["project"]["title"], json!("Земли Семи Ветров"));
     assert_eq!(value["project"]["groups"][0]["id"], json!("grp-north"));
     assert_eq!(
@@ -654,6 +668,7 @@ fn write_and_read_roundtrip_preserves_all_new_fields_and_assets() {
     );
 
     let loaded = read_project_file(&path).expect("written full project must load");
+    assert_eq!(loaded.format, FileFormat::V1Json);
     assert_eq!(loaded.project, project);
     assert_eq!(loaded.assets, assets);
     assert_eq!(loaded.viewport, Some(viewport));
@@ -698,7 +713,7 @@ fn write_uses_avif_only_when_ready_and_keeps_original_fallback() {
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("fallback.gridmap");
 
-    write_project_file(&path, &project, &assets, None)
+    write_project_file(&path, &project, &assets, None, FileFormat::V1Json)
         .expect("pending PNG project must be written");
     let text = fs::read_to_string(&path).expect("written file must be readable");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
@@ -716,7 +731,8 @@ fn write_uses_avif_only_when_ready_and_keeps_original_fallback() {
     let asset = assets.get_mut(&png_id).expect("PNG asset must exist");
     asset.avif_data_url = Some(avif_url.clone());
     asset.status = AssetStatus::Ready;
-    write_project_file(&path, &project, &assets, None).expect("ready AVIF project must be written");
+    write_project_file(&path, &project, &assets, None, FileFormat::V1Json)
+        .expect("ready AVIF project must be written");
     let text = fs::read_to_string(&path).expect("written file must be readable");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
     assert_eq!(value["project"]["nodes"][0]["src"], json!(avif_url));
@@ -741,15 +757,21 @@ fn failed_write_preserves_existing_file_and_leaves_no_temp_files() {
     let (project, assets, viewport) = full_project();
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("atlas.gridmap");
-    write_project_file(&path, &project, &assets, Some(viewport))
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
         .expect("initial write must succeed");
     let original_bytes = fs::read(&path).expect("written file must be readable");
 
     let removed_id = project.locations[0].image.clone();
     let mut missing_assets = assets.clone();
     missing_assets.remove(&removed_id);
-    let error = write_project_file(&path, &project, &missing_assets, Some(viewport))
-        .expect_err("missing asset must fail");
+    let error = write_project_file(
+        &path,
+        &project,
+        &missing_assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect_err("missing asset must fail");
     assert!(
         matches!(&error, LoadError::MissingAsset { location_id, asset_id } if location_id.as_str() == "loc-pass" && asset_id.as_str() == removed_id.as_str()),
         "{error:?}"
@@ -765,8 +787,14 @@ fn failed_write_preserves_existing_file_and_leaves_no_temp_files() {
         .get_mut(&removed_id)
         .expect("PNG asset must exist")
         .original_data_url = "data:image/png;base64,bm90IGEgcG5n".to_owned();
-    let error = write_project_file(&path, &project, &bad_assets, Some(viewport))
-        .expect_err("undecodable image must fail validation");
+    let error = write_project_file(
+        &path,
+        &project,
+        &bad_assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect_err("undecodable image must fail validation");
     assert!(
         matches!(&error, LoadError::ImageDecode { field, source: DecodeError::UnsupportedFormat(_) } if field.as_str() == "nodes[0].src"),
         "{error:?}"
@@ -779,8 +807,14 @@ fn failed_write_preserves_existing_file_and_leaves_no_temp_files() {
 
     let mut bad_project = project.clone();
     bad_project.locations[0].group_id = Some(GroupId::from("grp-missing"));
-    let error = write_project_file(&path, &bad_project, &assets, Some(viewport))
-        .expect_err("invalid project must fail validation");
+    let error = write_project_file(
+        &path,
+        &bad_project,
+        &assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect_err("invalid project must fail validation");
     assert!(
         matches!(&error, LoadError::UnknownReference { field, id } if *field == "nodes.groupId" && id == "grp-missing"),
         "{error:?}"
@@ -828,8 +862,14 @@ fn read_project_file_reports_typed_errors() {
 
     let (project, assets, viewport) = full_project();
     let valid_path = dir.path().join("valid.gridmap");
-    write_project_file(&valid_path, &project, &assets, Some(viewport))
-        .expect("valid project must be written");
+    write_project_file(
+        &valid_path,
+        &project,
+        &assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect("valid project must be written");
     let text = fs::read_to_string(&valid_path).expect("valid file must be readable");
 
     let wrong_format = text.replace("\"gridmap-helper/project\"", "\"other/project\"");
@@ -893,7 +933,7 @@ fn read_project_file_reports_typed_errors() {
 #[test]
 fn write_project_file_reports_invalid_path_and_io_errors() {
     let (project, assets, viewport) = full_project();
-    let error = write_project_file("", &project, &assets, Some(viewport))
+    let error = write_project_file("", &project, &assets, Some(viewport), FileFormat::V1Json)
         .expect_err("empty path must be rejected");
     assert!(
         matches!(&error, LoadError::InvalidPath(path) if path.as_os_str().is_empty()),
@@ -903,8 +943,14 @@ fn write_project_file_reports_invalid_path_and_io_errors() {
 
     let dir = tempdir().expect("temp dir must be created");
     let nested = dir.path().join("missing-subdir").join("atlas.gridmap");
-    let error = write_project_file(&nested, &project, &assets, Some(viewport))
-        .expect_err("missing parent directory must fail");
+    let error = write_project_file(
+        &nested,
+        &project,
+        &assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect_err("missing parent directory must fail");
     assert!(
         matches!(&error, LoadError::IoWrite { path, .. } if path == &nested),
         "{error:?}"
@@ -925,7 +971,8 @@ fn note_resize_roundtrip_persists_width_height_and_legacy_file_without_fields_us
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("note-size.gridmap");
 
-    write_project_file(&path, &project, &assets, Some(viewport)).expect("resized note must write");
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
+        .expect("resized note must write");
     let text = fs::read_to_string(&path).expect("written file must be readable");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
     let notes = value["project"]["notes"]
@@ -1032,7 +1079,7 @@ fn hidden_locked_and_group_parent_roundtrip_only_when_set() {
 
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("new-fields.gridmap");
-    write_project_file(&path, &project, &assets, Some(viewport))
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
         .expect("project with new fields must write");
     let text = fs::read_to_string(&path).expect("written file must be readable");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
@@ -1102,8 +1149,14 @@ fn legacy_file_without_new_fields_loads_defaults_and_rewrites_without_new_keys()
     let (project, assets, viewport) = full_project();
     let dir = tempdir().expect("temp dir must be created");
     let modern_path = dir.path().join("modern.gridmap");
-    write_project_file(&modern_path, &project, &assets, Some(viewport))
-        .expect("modern baseline must write");
+    write_project_file(
+        &modern_path,
+        &project,
+        &assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect("modern baseline must write");
     let modern: Value = serde_json::from_str(
         &fs::read_to_string(&modern_path).expect("modern file must be readable"),
     )
@@ -1164,6 +1217,7 @@ fn legacy_file_without_new_fields_loads_defaults_and_rewrites_without_new_keys()
         &loaded.project,
         &loaded.assets,
         loaded.viewport,
+        FileFormat::V1Json,
     )
     .expect("legacy project must rewrite");
     let rewritten: Value = serde_json::from_str(
@@ -1210,7 +1264,7 @@ fn parallel_and_reversed_paths_roundtrip_through_file() {
 
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("parallel.gridmap");
-    write_project_file(&path, &project, &assets, Some(viewport))
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
         .expect("parallel and reversed paths must be writable");
     let loaded = read_project_file(&path).expect("parallel and reversed paths must load");
     assert_eq!(loaded.project, project);
@@ -1229,14 +1283,21 @@ fn invalid_group_tree_is_rejected_on_write_and_read() {
     let (project, assets, viewport) = full_project();
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("group-tree.gridmap");
-    write_project_file(&path, &project, &assets, Some(viewport)).expect("baseline must write");
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
+        .expect("baseline must write");
     let original_bytes = fs::read(&path).expect("baseline must be readable");
 
     // Самородитель: запись отклоняется, файл не меняется.
     let mut self_parent = project.clone();
     self_parent.groups[0].parent_id = Some(self_parent.groups[0].id.clone());
-    let error = write_project_file(&path, &self_parent, &assets, Some(viewport))
-        .expect_err("self-parent group must be rejected on write");
+    let error = write_project_file(
+        &path,
+        &self_parent,
+        &assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect_err("self-parent group must be rejected on write");
     assert!(
         matches!(&error, LoadError::InvalidGroupParent { group, reason } if group == "grp-north" && reason.contains("сам")),
         "{error:?}"
@@ -1257,7 +1318,7 @@ fn invalid_group_tree_is_rejected_on_write_and_read() {
         locked: false,
     });
     cyclic.groups[0].parent_id = Some(GroupId::from("grp-child"));
-    let error = write_project_file(&path, &cyclic, &assets, Some(viewport))
+    let error = write_project_file(&path, &cyclic, &assets, Some(viewport), FileFormat::V1Json)
         .expect_err("cyclic group tree must be rejected on write");
     assert!(
         matches!(&error, LoadError::InvalidGroupParent { reason, .. } if reason.contains("цикл")),
@@ -1271,8 +1332,14 @@ fn invalid_group_tree_is_rejected_on_write_and_read() {
     // Несуществующий parentId: запись отклоняется, файл не меняется.
     let mut missing_parent = project.clone();
     missing_parent.groups[0].parent_id = Some(GroupId::from("grp-missing"));
-    let error = write_project_file(&path, &missing_parent, &assets, Some(viewport))
-        .expect_err("unknown parent must be rejected on write");
+    let error = write_project_file(
+        &path,
+        &missing_parent,
+        &assets,
+        Some(viewport),
+        FileFormat::V1Json,
+    )
+    .expect_err("unknown parent must be rejected on write");
     assert!(
         matches!(&error, LoadError::UnknownReference { field, id } if *field == "groups.parentId" && id == "grp-missing"),
         "{error:?}"
@@ -1345,7 +1412,7 @@ fn anchor_size_roundtrips_through_file_and_rejects_invalid_sizes() {
 
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("anchor-size.gridmap");
-    write_project_file(&path, &project, &assets, Some(viewport))
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
         .expect("anchors with custom sizes must write");
     let text = fs::read_to_string(&path).expect("written file must be readable");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
@@ -1384,7 +1451,7 @@ fn anchor_size_roundtrips_through_file_and_rejects_invalid_sizes() {
     for bad in [MIN_ANCHOR_SIZE - 0.5, MAX_ANCHOR_SIZE + 0.5, 0.0] {
         let mut broken = project.clone();
         broken.locations[0].anchors[0].size = Some(bad);
-        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+        let error = write_project_file(&path, &broken, &assets, Some(viewport), FileFormat::V1Json)
             .expect_err("out-of-range anchor size must be rejected on write");
         assert!(
             matches!(&error, LoadError::OutOfRange { field, .. } if field.as_str() == "anchors.size"),
@@ -1399,7 +1466,7 @@ fn anchor_size_roundtrips_through_file_and_rejects_invalid_sizes() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut broken = project.clone();
         broken.locations[0].anchors[0].size = Some(bad);
-        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+        let error = write_project_file(&path, &broken, &assets, Some(viewport), FileFormat::V1Json)
             .expect_err("non-finite anchor size must be rejected on write");
         assert!(
             matches!(&error, LoadError::InvalidNumber { field, .. } if field.as_str() == "anchors.size"),
@@ -1436,6 +1503,7 @@ fn anchor_size_roundtrips_through_file_and_rejects_invalid_sizes() {
         &baseline_project,
         &baseline_assets,
         Some(baseline_viewport),
+        FileFormat::V1Json,
     )
     .expect("baseline must write");
     let baseline_text = fs::read_to_string(&baseline_path).expect("baseline must be readable");
@@ -1480,6 +1548,7 @@ fn anchor_size_roundtrips_through_file_and_rejects_invalid_sizes() {
         &legacy_loaded.project,
         &legacy_loaded.assets,
         legacy_loaded.viewport,
+        FileFormat::V1Json,
     )
     .expect("legacy project must rewrite");
     let rewritten: Value = serde_json::from_str(
@@ -1546,7 +1615,7 @@ fn note_attachments_all_targets_roundtrip_through_file_and_legacy_location() {
 
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("note-targets.gridmap");
-    write_project_file(&path, &project, &assets, Some(viewport))
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
         .expect("all attachment targets must write");
     let text = fs::read_to_string(&path).expect("written file must be readable");
     let value: Value = serde_json::from_str(&text).expect("written file must be valid JSON");
@@ -1653,8 +1722,14 @@ fn note_attachments_all_targets_roundtrip_through_file_and_legacy_location() {
         v: 0.0,
     });
     let zero_path = dir.path().join("zero-location-attachment.gridmap");
-    write_project_file(&zero_path, &zero_project, &zero_assets, Some(zero_viewport))
-        .expect("zero location attachment must write");
+    write_project_file(
+        &zero_path,
+        &zero_project,
+        &zero_assets,
+        Some(zero_viewport),
+        FileFormat::V1Json,
+    )
+    .expect("zero location attachment must write");
     let zero_value: Value =
         serde_json::from_str(&fs::read_to_string(&zero_path).expect("zero file must be readable"))
             .expect("zero JSON must parse");
@@ -1683,6 +1758,7 @@ fn note_attachments_all_targets_roundtrip_through_file_and_legacy_location() {
         &legacy_project,
         &legacy_assets,
         Some(legacy_viewport),
+        FileFormat::V1Json,
     )
     .expect("legacy source must write");
     let mut legacy_value: Value = serde_json::from_str(
@@ -1736,6 +1812,7 @@ fn note_attachments_all_targets_roundtrip_through_file_and_legacy_location() {
         &legacy_loaded.project,
         &legacy_loaded.assets,
         legacy_loaded.viewport,
+        FileFormat::V1Json,
     )
     .expect("legacy project must rewrite");
     let rewritten: Value = serde_json::from_str(
@@ -1774,7 +1851,8 @@ fn invalid_note_attachment_targets_and_coordinates_are_rejected_on_write_and_rea
     let (project, assets, viewport) = full_project();
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("attachment-errors.gridmap");
-    write_project_file(&path, &project, &assets, Some(viewport)).expect("baseline must write");
+    write_project_file(&path, &project, &assets, Some(viewport), FileFormat::V1Json)
+        .expect("baseline must write");
     let original_bytes = fs::read(&path).expect("baseline must be readable");
 
     let missing_targets = [
@@ -1810,7 +1888,7 @@ fn invalid_note_attachment_targets_and_coordinates_are_rejected_on_write_and_rea
     for (missing, attachment) in missing_targets {
         let mut broken = project.clone();
         broken.notes[0].attachment = Some(attachment);
-        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+        let error = write_project_file(&path, &broken, &assets, Some(viewport), FileFormat::V1Json)
             .expect_err("unknown attachment target must be rejected on write");
         assert!(
             matches!(&error, LoadError::UnknownReference { field, id } if *field == "notes.attachedTo" && id == missing),
@@ -1870,7 +1948,7 @@ fn invalid_note_attachment_targets_and_coordinates_are_rejected_on_write_and_rea
             u,
             v,
         });
-        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+        let error = write_project_file(&path, &broken, &assets, Some(viewport), FileFormat::V1Json)
             .expect_err("out-of-range attachment coordinates must be rejected on write");
         assert!(
             matches!(&error, LoadError::OutOfRange { field: actual, .. } if actual.as_str() == field),
@@ -1912,7 +1990,7 @@ fn invalid_note_attachment_targets_and_coordinates_are_rejected_on_write_and_rea
             offset_x: x,
             offset_y: y,
         });
-        let error = write_project_file(&path, &broken, &assets, Some(viewport))
+        let error = write_project_file(&path, &broken, &assets, Some(viewport), FileFormat::V1Json)
             .expect_err("non-finite attachment offsets must be rejected on write");
         assert!(
             matches!(&error, LoadError::InvalidNumber { field: actual, .. } if actual.as_str() == field),

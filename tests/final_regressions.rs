@@ -30,8 +30,8 @@ use gridmap_helper::model::{
     PathId, PathKind, PathRouting, PathShape, Project, TabId, layer_sort_key,
 };
 use gridmap_helper::persistence::{
-    FORMAT_ID, FORMAT_VERSION, LoadError, ProjectFile, read_project_file, validate_project_file,
-    write_project_file,
+    FORMAT_ID, FORMAT_VERSION_V1, FileFormat, LoadError, ProjectFile, read_project_file,
+    validate_project_file, write_project_file,
 };
 
 const SVG_SMALL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48" viewBox="0 0 64 48"><rect width="64" height="48" fill="#336699"/></svg>"##;
@@ -414,7 +414,7 @@ fn f01_load_validate_and_write_accept_signature_valid_undecodable_images() {
 
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("signature-valid.gridmap");
-    write_project_file(&path, &project, &store, None)
+    write_project_file(&path, &project, &store, None, FileFormat::V1Json)
         .expect("write_project_file must not decode pixels");
 
     let text = fs::read_to_string(&path).expect("written project JSON");
@@ -454,8 +454,14 @@ fn f01_load_validate_and_write_accept_signature_valid_undecodable_images() {
         }
     }
     let second_path = dir.path().join("signature-valid-2.gridmap");
-    write_project_file(&second_path, &loaded.project, &loaded.assets, None)
-        .expect("writing the lazily loaded project back must succeed");
+    write_project_file(
+        &second_path,
+        &loaded.project,
+        &loaded.assets,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect("writing the lazily loaded project back must succeed");
     let reloaded = read_project_file(&second_path).expect("re-read lazily loaded project");
     assert_eq!(reloaded.project.locations.len(), 4);
 }
@@ -510,8 +516,14 @@ fn f01_garbage_image_signature_is_still_rejected_by_validation_and_io() {
             ..
         }
     ));
-    let write_err = write_project_file(dir.path().join("out.gridmap"), &project, &store, None)
-        .expect_err("write garbage must fail");
+    let write_err = write_project_file(
+        dir.path().join("out.gridmap"),
+        &project,
+        &store,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect_err("write garbage must fail");
     assert!(matches!(
         write_err,
         LoadError::ImageDecode {
@@ -550,7 +562,8 @@ fn f01_valid_roundtrip_keeps_asset_dimensions_and_statuses() {
     };
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("roundtrip.gridmap");
-    write_project_file(&path, &project, &store, None).expect("write valid roundtrip");
+    write_project_file(&path, &project, &store, None, FileFormat::V1Json)
+        .expect("write valid roundtrip");
     let file: ProjectFile =
         serde_json::from_str(&fs::read_to_string(&path).expect("roundtrip JSON"))
             .expect("parse roundtrip JSON");
@@ -584,7 +597,7 @@ fn f01_valid_roundtrip_keeps_asset_dimensions_and_statuses() {
 fn project_file_json(src: &str, width: f64, aspect: f64) -> Value {
     json!({
         "format": FORMAT_ID,
-        "version": FORMAT_VERSION,
+        "version": FORMAT_VERSION_V1,
         "savedAt": "2026-12-20T00:00:00Z",
         "project": {
             "title": "Геометрия",
@@ -1450,8 +1463,14 @@ fn f11_narrow_aspect_locations_roundtrip_and_new_location_aspect_is_clamped() {
 
     let dir = tempdir().expect("tempdir");
     let path = dir.path().join("narrow.gridmap");
-    write_project_file(&path, &loaded.project, &loaded.assets, loaded.viewport)
-        .expect("narrow-aspect document must save");
+    write_project_file(
+        &path,
+        &loaded.project,
+        &loaded.assets,
+        loaded.viewport,
+        FileFormat::V1Json,
+    )
+    .expect("narrow-aspect document must save");
     let reread = read_project_file(&path).expect("narrow-aspect document must reopen");
     assert_eq!(reread.project.locations[0].aspect, 0.005);
     assert!((reread.project.locations[0].width / reread.project.locations[0].aspect).is_finite());
