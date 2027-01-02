@@ -107,13 +107,22 @@ impl TabSet {
     }
 
     /// Ищет вкладку, уже открытую из файла `path`.
+    ///
+    /// Идентичность файла определяется через
+    /// [`super::files::paths_refer_to_same_file`]: учитываются канонизация
+    /// существующего файла или родительской папки (`dir\.\atlas.gridmap`) и
+    /// регистронезависимое сравнение путей на Windows. Это единое правило для
+    /// всех вызывающих, включая [`TabSet::open_project`] и
+    /// [`super::files::find_open_tab`].
     pub fn find_by_path(&self, path: &Path) -> Option<TabId> {
-        for tab in &self.tabs {
-            if tab.current_path.as_deref() == Some(path) {
-                return Some(tab.tab_id);
-            }
-        }
-        None
+        self.tabs
+            .iter()
+            .find(|tab| {
+                tab.current_path
+                    .as_deref()
+                    .is_some_and(|open| super::files::paths_refer_to_same_file(open, path))
+            })
+            .map(|tab| tab.tab_id)
     }
 
     /// Открывает проект из файла.

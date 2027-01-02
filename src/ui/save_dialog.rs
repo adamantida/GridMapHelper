@@ -802,8 +802,23 @@ impl SaveError {
     /// Текст ошибки для inline-показа в окне сохранения.
     #[must_use]
     pub fn message(&self) -> String {
+        self.message_for(SavePurpose::Save)
+    }
+
+    /// Текст ошибки для inline-показа с учётом назначения окна.
+    ///
+    /// Для обычного сохранения — «Не удалось сохранить атлас: …», для явной
+    /// конвертации v1 → CBOR — «Не удалось перевести атлас в формат CBOR: …»;
+    /// исходная причина записи сохраняется в обоих случаях.
+    #[must_use]
+    pub fn message_for(&self, purpose: SavePurpose) -> String {
         match self {
-            Self::Write(message) => format!("Не удалось сохранить атлас: {message}"),
+            Self::Write(message) => match purpose {
+                SavePurpose::Save => format!("Не удалось сохранить атлас: {message}"),
+                SavePurpose::ConvertV1ToCbor => {
+                    format!("Не удалось перевести атлас в формат CBOR: {message}")
+                }
+            },
         }
     }
 }
