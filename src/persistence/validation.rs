@@ -1,25 +1,33 @@
-//! Валидация DTO `.gridmap` v1: структура, ссылки, лимиты, границы и изображения.
+//! Валидация DTO `.gridmap` v1 (JSON) и v2 (CBOR): структура, ссылки, лимиты,
+//! границы чисел, изображения v1 и таблица ассетов v2.
 
 use std::collections::HashSet;
 
 use chrono::DateTime;
 
-use crate::assets::{DecodeError, decode_data_url, sniff_image_media_type};
-use crate::model::GroupId;
-use crate::model::limits::LOCATION_WIDTH_MIN;
-use crate::model::limits::{LOCATION_ASPECT_MAX, LOCATION_ASPECT_MIN, LOCATION_WIDTH_MAX};
+use crate::assets::{
+    DecodeError, asset_id_from_hash, content_hash, decode_data_url, sniff_image_media_type,
+};
+use crate::model::limits::LOCATION_WIDTH_MAX;
+use crate::model::limits::{LOCATION_ASPECT_MAX, LOCATION_ASPECT_MIN, LOCATION_WIDTH_MIN};
 use crate::model::limits::{MAX_ANCHOR_SIZE, MIN_ANCHOR_SIZE};
 use crate::model::limits::{MAX_ANCHORS_PER_LOCATION, MAX_GROUP_NAME_CHARS, MAX_GROUPS};
-use crate::model::limits::{MAX_ATTACH, MAX_ID_CHARS, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS};
+use crate::model::limits::{
+    MAX_ATTACH, MAX_ID_CHARS, MAX_IMAGE_BYTES, MAX_LOCATIONS, MAX_NOTES, MAX_PATHS,
+};
 use crate::model::limits::{MAX_NOTE_HEIGHT, MAX_NOTE_WIDTH, MIN_NOTE_HEIGHT, MIN_NOTE_WIDTH};
 use crate::model::limits::{MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_WAYPOINTS};
 use crate::model::limits::{MAX_WAYPOINT_ACROSS, MAX_WAYPOINT_ALONG, MIN_ATTACH};
 use crate::model::limits::{MIN_WAYPOINT_ACROSS, MIN_WAYPOINT_ALONG};
+use crate::model::{Group, GroupId, LocationId, Viewport};
 
 use super::error::LoadError;
-use super::project_file::{FORMAT_ID, FORMAT_VERSION, ProjectDto, ProjectFile, RoadDto};
+use super::project_file::{
+    AnchorDto, FORMAT_ID, FORMAT_VERSION_V1, NodeDto, NoteDto, ProjectFile, RoadDto,
+};
+use super::project_file_v2::{FORMAT_VERSION_V2, NodeDtoV2, ProjectFileV2};
 
-/// Полностью проверяет DTO `.gridmap`: формат, версию, структуру, ссылки, лимиты,
+/// Полностью проверяет DTO `.gridmap` v1: формат, версию, структуру, ссылки, лимиты,
 /// границы чисел, data URL, лимит, медиатип и сигнатуру изображений.
 ///
 /// Пиксели не декодируются: недекодируемость проявится лениво при декодировании
@@ -29,57 +37,156 @@ pub fn validate_project_file(file: &ProjectFile) -> Result<(), LoadError> {
     validate_images(file)
 }
 
-/// Проверяет формат, версию, структуру, ссылки, лимиты и границы чисел;
+/// Полностью проверяет DTO `.gridmap` v2: конверт, общие правила проекта и таблицу
+/// ассетов (уникальность и каноничность id, SHA-256, медиатип, лимиты, ссылки узлов).
+///
+/// Пиксели не декодируются: проверяются SHA-256, размер и сигнатура формата байтов.
+pub fn validate_project_file_v2(file: &ProjectFileV2) -> Result<(), LoadError> {
+    validate_envelope(
+        &file.format,
+        file.version,
+        FORMAT_VERSION_V2,
+        &file.saved_at,
+        file.viewport.as_ref(),
+    )?;
+    validate_project_fields(
+        &file.project.title,
+        &file.project.groups,
+        file.project.nodes.len(),
+        file.project.nodes.iter().map(NodeFields::from_v2),
+        &file.project.roads,
+        &file.project.notes,
+    )?;
+    validate_assets(file)
+}
+
+/// Проверяет формат, версию, структуру, ссылки, лимиты и границы чисел v1;
 /// изображения проверяются отдельно в `validate_images`.
 pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
-    if file.format != FORMAT_ID {
+    validate_envelope(
+        &file.format,
+        file.version,
+        FORMAT_VERSION_V1,
+        &file.saved_at,
+        file.viewport.as_ref(),
+    )?;
+    validate_project_fields(
+        &file.project.title,
+        &file.project.groups,
+        file.project.nodes.len(),
+        file.project.nodes.iter().map(NodeFields::from_v1),
+        &file.project.roads,
+        &file.project.notes,
+    )
+}
+
+/// Общие для v1 и v2 проверки конверта: формат, поддерживаемая версия, `savedAt`,
+/// конечность координат и положительность масштаба viewport.
+fn validate_envelope(
+    format: &str,
+    version: u32,
+    supported_version: u32,
+    saved_at: &str,
+    viewport: Option<&Viewport>,
+) -> Result<(), LoadError> {
+    if format != FORMAT_ID {
         return Err(LoadError::UnsupportedFormat {
-            found: file.format.clone(),
+            found: format.to_owned(),
             expected: FORMAT_ID,
         });
     }
-    if file.version != FORMAT_VERSION {
+    if version != supported_version {
         return Err(LoadError::UnsupportedVersion {
-            found: file.version,
-            supported: FORMAT_VERSION,
+            found: version,
+            supported: supported_version,
         });
     }
-    if file.saved_at.trim().is_empty() || DateTime::parse_from_rfc3339(&file.saved_at).is_err() {
-        return Err(LoadError::InvalidSavedAt(file.saved_at.clone()));
+    if saved_at.trim().is_empty() || DateTime::parse_from_rfc3339(saved_at).is_err() {
+        return Err(LoadError::InvalidSavedAt(saved_at.to_owned()));
     }
-    if let Some(viewport) = &file.viewport {
+    if let Some(viewport) = viewport {
         check_finite("viewport.x", viewport.x)?;
         check_finite("viewport.y", viewport.y)?;
         check_positive("viewport.zoom", viewport.zoom)?;
     }
+    Ok(())
+}
 
-    let project = &file.project;
-    check_text_len("project.title", &project.title, MAX_TITLE_CHARS)?;
-    check_count("project.groups", project.groups.len(), MAX_GROUPS)?;
-    check_count("project.nodes", project.nodes.len(), MAX_LOCATIONS)?;
-    check_count("project.roads", project.roads.len(), MAX_PATHS)?;
-    check_count("project.notes", project.notes.len(), MAX_NOTES)?;
+/// Поля узла (локации), общие для DTO v1 и v2.
+struct NodeFields<'a> {
+    id: &'a LocationId,
+    title: &'a str,
+    description: &'a str,
+    x: f32,
+    y: f32,
+    w: f32,
+    aspect: f32,
+    group_id: Option<&'a GroupId>,
+    anchors: &'a [AnchorDto],
+}
+
+impl<'a> NodeFields<'a> {
+    fn from_v1(node: &'a NodeDto) -> Self {
+        Self {
+            id: &node.id,
+            title: &node.title,
+            description: &node.description,
+            x: node.x,
+            y: node.y,
+            w: node.w,
+            aspect: node.aspect,
+            group_id: node.group_id.as_ref(),
+            anchors: &node.anchors,
+        }
+    }
+
+    fn from_v2(node: &'a NodeDtoV2) -> Self {
+        Self {
+            id: &node.id,
+            title: &node.title,
+            description: &node.description,
+            x: node.x,
+            y: node.y,
+            w: node.w,
+            aspect: node.aspect,
+            group_id: node.group_id.as_ref(),
+            anchors: &node.anchors,
+        }
+    }
+}
+
+/// Единые для v1 и v2 правила проекта: лимиты, строки, числа, глобальная
+/// уникальность ID, дерево групп, ссылки путей/заметок и диапазоны.
+fn validate_project_fields<'a>(
+    title: &'a str,
+    groups: &'a [Group],
+    node_count: usize,
+    nodes: impl IntoIterator<Item = NodeFields<'a>>,
+    roads: &'a [RoadDto],
+    notes: &'a [NoteDto],
+) -> Result<(), LoadError> {
+    check_text_len("project.title", title, MAX_TITLE_CHARS)?;
+    check_count("project.groups", groups.len(), MAX_GROUPS)?;
+    check_count("project.nodes", node_count, MAX_LOCATIONS)?;
+    check_count("project.roads", roads.len(), MAX_PATHS)?;
+    check_count("project.notes", notes.len(), MAX_NOTES)?;
 
     let mut ids: HashSet<&str> = HashSet::new();
 
-    for group in &project.groups {
+    for group in groups {
         register_id(&mut ids, "groups", group.id.as_str())?;
         check_text_len("groups.name", &group.name, MAX_GROUP_NAME_CHARS)?;
     }
-    let group_ids: HashSet<&str> = project
-        .groups
-        .iter()
-        .map(|group| group.id.as_str())
-        .collect();
-    validate_group_tree(project, &group_ids)?;
+    let group_ids: HashSet<&str> = groups.iter().map(|group| group.id.as_str()).collect();
+    validate_group_tree(groups, &group_ids)?;
 
-    let mut location_ids: HashSet<&str> = HashSet::with_capacity(project.nodes.len());
+    let mut location_ids: HashSet<&str> = HashSet::with_capacity(node_count);
     let mut anchor_ids: HashSet<&str> = HashSet::new();
-    for node in &project.nodes {
+    for node in nodes {
         register_id(&mut ids, "nodes", node.id.as_str())?;
         location_ids.insert(node.id.as_str());
-        check_text_len("nodes.title", &node.title, MAX_TITLE_CHARS)?;
-        check_text_len("nodes.description", &node.description, MAX_TEXT_CHARS)?;
+        check_text_len("nodes.title", node.title, MAX_TITLE_CHARS)?;
+        check_text_len("nodes.description", node.description, MAX_TEXT_CHARS)?;
         check_finite("nodes.x", node.x)?;
         check_finite("nodes.y", node.y)?;
         check_positive("nodes.w", node.w)?;
@@ -91,7 +198,7 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
             LOCATION_ASPECT_MIN,
             LOCATION_ASPECT_MAX,
         )?;
-        if let Some(group_id) = &node.group_id
+        if let Some(group_id) = node.group_id
             && !group_ids.contains(group_id.as_str())
         {
             return Err(LoadError::UnknownReference {
@@ -104,7 +211,7 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
             node.anchors.len(),
             MAX_ANCHORS_PER_LOCATION,
         )?;
-        for anchor in &node.anchors {
+        for anchor in node.anchors {
             register_id(&mut ids, "anchors", anchor.id.as_str())?;
             anchor_ids.insert(anchor.id.as_str());
             check_text_len("anchors.name", &anchor.name, MAX_TITLE_CHARS)?;
@@ -116,13 +223,13 @@ pub(crate) fn validate_structure(file: &ProjectFile) -> Result<(), LoadError> {
         }
     }
 
-    let mut path_ids: HashSet<&str> = HashSet::with_capacity(project.roads.len());
-    for road in &project.roads {
+    let mut path_ids: HashSet<&str> = HashSet::with_capacity(roads.len());
+    for road in roads {
         validate_road(road, &mut ids, &anchor_ids)?;
         path_ids.insert(road.id.as_str());
     }
 
-    for note in &project.notes {
+    for note in notes {
         register_id(&mut ids, "notes", note.id.as_str())?;
         check_text_len("notes.title", &note.title, MAX_TITLE_CHARS)?;
         check_text_len("notes.text", &note.text, MAX_TEXT_CHARS)?;
@@ -217,8 +324,8 @@ fn validate_road<'a>(
 
 /// Проверяет дерево групп: parentId существует, не указывает на саму группу
 /// и не образует циклов.
-fn validate_group_tree(project: &ProjectDto, group_ids: &HashSet<&str>) -> Result<(), LoadError> {
-    for group in &project.groups {
+fn validate_group_tree(groups: &[Group], group_ids: &HashSet<&str>) -> Result<(), LoadError> {
+    for group in groups {
         let Some(parent_id) = &group.parent_id else {
             continue;
         };
@@ -235,7 +342,7 @@ fn validate_group_tree(project: &ProjectDto, group_ids: &HashSet<&str>) -> Resul
             });
         }
     }
-    for group in &project.groups {
+    for group in groups {
         let mut path: HashSet<&str> = HashSet::new();
         let mut current = Some(group.id.as_str());
         while let Some(id) = current {
@@ -245,8 +352,7 @@ fn validate_group_tree(project: &ProjectDto, group_ids: &HashSet<&str>) -> Resul
                     reason: "цикл в дереве групп".to_owned(),
                 });
             }
-            current = project
-                .groups
+            current = groups
                 .iter()
                 .find(|candidate| candidate.id.as_str() == id)
                 .and_then(|candidate| candidate.parent_id.as_ref())
@@ -256,7 +362,67 @@ fn validate_group_tree(project: &ProjectDto, group_ids: &HashSet<&str>) -> Resul
     Ok(())
 }
 
-/// Лёгкая проверка изображений: разбор data URL (base64/лимит/медиатип) и
+/// Проверяет таблицу ассетов v2: количество, уникальность и каноничность id,
+/// SHA-256 и медиатип сохранённых байтов, лимит размера, ссылки узлов и
+/// отсутствие неиспользуемых записей.
+fn validate_assets(file: &ProjectFileV2) -> Result<(), LoadError> {
+    check_count("assets", file.assets.len(), MAX_LOCATIONS)?;
+    let mut asset_ids: HashSet<&str> = HashSet::with_capacity(file.assets.len());
+    for asset in &file.assets {
+        register_id(&mut asset_ids, "assets", asset.id.as_str())?;
+        if asset.data.len() > MAX_IMAGE_BYTES {
+            return Err(LoadError::AssetTooLarge {
+                asset_id: asset.id.to_string(),
+                size: asset.data.len(),
+                max: MAX_IMAGE_BYTES,
+            });
+        }
+        let computed = content_hash(&asset.data);
+        if asset.sha256 != computed {
+            return Err(LoadError::AssetHashMismatch {
+                asset_id: asset.id.to_string(),
+                declared: asset.sha256.clone(),
+                computed,
+            });
+        }
+        let canonical = asset_id_from_hash(&asset.sha256);
+        if asset.id != canonical {
+            return Err(LoadError::AssetIdMismatch {
+                asset_id: asset.id.to_string(),
+                expected: canonical.to_string(),
+            });
+        }
+        let detected = sniff_image_media_type(&asset.data);
+        if detected != Some(asset.media_type.as_str()) {
+            return Err(LoadError::AssetMediaTypeMismatch {
+                asset_id: asset.id.to_string(),
+                declared: asset.media_type.clone(),
+                detected: detected.unwrap_or("неизвестный формат").to_owned(),
+            });
+        }
+    }
+
+    let mut used: HashSet<&str> = HashSet::with_capacity(file.assets.len());
+    for node in &file.project.nodes {
+        if !asset_ids.contains(node.image_id.as_str()) {
+            return Err(LoadError::MissingAsset {
+                location_id: node.id.to_string(),
+                asset_id: node.image_id.to_string(),
+            });
+        }
+        used.insert(node.image_id.as_str());
+    }
+    for asset in &file.assets {
+        if !used.contains(asset.id.as_str()) {
+            return Err(LoadError::UnusedAsset {
+                asset_id: asset.id.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Лёгкая проверка изображений v1: разбор data URL (base64/лимит/медиатип) и
 /// сигнатура содержимого; пиксели не декодируются.
 fn validate_images(file: &ProjectFile) -> Result<(), LoadError> {
     let mut checked: HashSet<&str> = HashSet::new();
