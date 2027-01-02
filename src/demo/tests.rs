@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::app::{Selection, TabId, Tool};
 use crate::assets::{
     AssetStatus, asset_id_for_bytes, asset_id_from_hash, content_hash, decode_data_url,
-    decode_image, encode_data_url,
+    decode_image, encode_data_url, sniff_image_media_type,
 };
 use crate::demo::*;
 use crate::geometry::{
@@ -13,7 +13,10 @@ use crate::geometry::{
     layout_path_labels_with,
 };
 use crate::model::*;
-use crate::persistence::{FORMAT_ID, FORMAT_VERSION, ProjectFile, validate_project_file};
+use crate::persistence::{
+    FORMAT_ID, FORMAT_MAGIC, FORMAT_VERSION_V1, FORMAT_VERSION_V2, FileFormat, ProjectFile,
+    ProjectFileV2, validate_project_file, validate_project_file_v2,
+};
 
 fn assert_close(actual: f32, expected: f32) {
     assert!(
@@ -508,11 +511,64 @@ fn demo_tab_carries_project_assets_and_saved_camera() {
     assert!(tab.drag.is_none());
     assert!(tab.inline_edit.is_none());
     assert!(tab.current_path.is_none());
+    assert_eq!(
+        tab.format,
+        FileFormat::V2Cbor,
+        "the demo tab must default to the v2 CBOR format"
+    );
     assert!(tab.saved_snapshot.is_none());
     assert!(tab.route_highlight.is_none());
     assert!(!tab.history.can_undo());
     assert!(!tab.history.can_redo());
     assert!(!tab.history.in_transaction());
+}
+
+#[test]
+fn demo_project_is_a_valid_gridmap_v2_document() {
+    let project = demo_project();
+    let assets = demo_assets();
+    let viewport = demo_viewport();
+    let file = ProjectFileV2::from_domain(&project, &assets, Some(viewport))
+        .expect("демо-проект должен преобразовываться в DTO .gridmap v2");
+    assert_eq!(file.format, FORMAT_ID);
+    assert_eq!(file.version, FORMAT_VERSION_V2);
+    assert_eq!(file.project.title, DEMO_TITLE);
+    assert_eq!(file.project.nodes.len(), 3);
+    assert_eq!(file.project.roads.len(), 3);
+    assert_eq!(file.project.notes.len(), 2);
+    assert_eq!(file.project.groups.len(), 1);
+    assert_eq!(file.assets.len(), 3, "три разных SVG дают три ассета");
+    let ids: Vec<&str> = file.assets.iter().map(|asset| asset.id.as_str()).collect();
+    let sorted = {
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted
+    };
+    assert_eq!(ids, sorted, "ассеты v2 должны быть отсортированы по id");
+    for asset in &file.assets {
+        assert_eq!(asset.media_type, "image/svg+xml");
+        assert_eq!(asset.sha256, content_hash(&asset.data));
+        assert_eq!(asset.id, asset_id_from_hash(&asset.sha256));
+        assert!(!asset.data.is_empty());
+        assert!(
+            sniff_image_media_type(&asset.data) == Some("image/svg+xml"),
+            "данные ассета должны быть исходными SVG-байтами"
+        );
+    }
+    for node in &file.project.nodes {
+        assert!(
+            file.assets.iter().any(|asset| asset.id == node.image_id),
+            "узел {} должен ссылаться на существующий ассет",
+            node.id
+        );
+    }
+    validate_project_file_v2(&file).expect("демо-файл v2 должен проходить полную валидацию");
+    let bytes = file
+        .encode()
+        .expect("демо-файл v2 должен кодироваться в CBOR");
+    assert!(bytes.starts_with(FORMAT_MAGIC));
+    let decoded = ProjectFileV2::decode(&bytes).expect("демо-файл v2 должен декодироваться");
+    assert_eq!(decoded, file);
 }
 
 #[test]
@@ -523,7 +579,7 @@ fn demo_project_is_a_valid_gridmap_v1_document() {
     let file = ProjectFile::from_domain(&project, &assets, Some(viewport))
         .expect("демо-проект должен преобразовываться в DTO .gridmap");
     assert_eq!(file.format, FORMAT_ID);
-    assert_eq!(file.version, FORMAT_VERSION);
+    assert_eq!(file.version, FORMAT_VERSION_V1);
     assert!(!file.saved_at.trim().is_empty());
     assert_eq!(file.viewport, Some(viewport));
     assert_eq!(file.project.title, DEMO_TITLE);

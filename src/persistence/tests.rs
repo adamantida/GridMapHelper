@@ -104,7 +104,7 @@ fn free_note(id: &str) -> NoteDto {
 fn valid_file() -> ProjectFile {
     ProjectFile {
         format: FORMAT_ID.to_owned(),
-        version: FORMAT_VERSION,
+        version: FORMAT_VERSION_V1,
         saved_at: "2026-12-20T00:00:00Z".to_owned(),
         project: ProjectDto {
             title: "Земли Семи Ветров".to_owned(),
@@ -211,7 +211,7 @@ fn task5_limits_match_the_contract() {
 fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     let legacy = json!({
         "format": FORMAT_ID,
-        "version": FORMAT_VERSION,
+        "version": FORMAT_VERSION_V1,
         "savedAt": "2026-12-20T00:00:00Z",
         "project": {
             "title": "Старый атлас",
@@ -251,7 +251,7 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
     });
     let file: ProjectFile = serde_json::from_value(legacy).expect("legacy JSON must deserialize");
     assert_eq!(file.format, FORMAT_ID);
-    assert_eq!(file.version, FORMAT_VERSION);
+    assert_eq!(file.version, FORMAT_VERSION_V1);
     assert_eq!(file.saved_at, "2026-12-20T00:00:00Z");
     assert_eq!(file.viewport, None);
 
@@ -291,6 +291,7 @@ fn legacy_json_without_new_fields_uses_defaults_and_resolves_duration() {
 
     validate_project_file(&file).expect("legacy DTO must validate");
     let loaded = file.to_domain().expect("legacy DTO must convert to domain");
+    assert_eq!(loaded.format, FileFormat::V1Json);
     assert_eq!(loaded.viewport, None);
     assert!(loaded.project.groups.is_empty());
     assert_eq!(loaded.project.paths[0].travel_hours, 72.0);
@@ -516,7 +517,7 @@ fn dto_serializes_in_layout_camel_case_and_roundtrips() {
     let value = serde_json::to_value(&file).expect("ProjectFile must serialize");
 
     assert_eq!(value["format"], json!(FORMAT_ID));
-    assert_eq!(value["version"], json!(FORMAT_VERSION));
+    assert_eq!(value["version"], json!(FORMAT_VERSION_V1));
     assert_eq!(value["savedAt"], json!("2026-12-20T00:00:00Z"));
     assert!(value.get("saved_at").is_none());
     assert!(value["viewport"].get("x").is_some());
@@ -1425,7 +1426,7 @@ fn from_domain_maps_all_fields_uses_avif_and_requires_assets() {
     let dto = ProjectFile::from_domain(&loaded.project, &loaded.assets, Some(viewport))
         .expect("from_domain must succeed");
     assert_eq!(dto.format, FORMAT_ID);
-    assert_eq!(dto.version, FORMAT_VERSION);
+    assert_eq!(dto.version, FORMAT_VERSION_V1);
     assert!(dto.saved_at.ends_with('Z'));
     assert!(
         DateTime::parse_from_rfc3339(&dto.saved_at).is_ok(),

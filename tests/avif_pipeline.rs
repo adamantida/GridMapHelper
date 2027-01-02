@@ -14,7 +14,7 @@ use tempfile::tempdir;
 
 use gridmap_helper::assets::*;
 use gridmap_helper::model::{AssetId, Location, LocationId, Project};
-use gridmap_helper::persistence::{ProjectFile, read_project_file, write_project_file};
+use gridmap_helper::persistence::{FileFormat, ProjectFile, read_project_file, write_project_file};
 
 const WAIT: Duration = Duration::from_secs(20);
 const MAX_MEAN_ABS_DIFF: f64 = 8.0;
@@ -1325,7 +1325,7 @@ fn avif_encode_error_on_valid_source_keeps_original_for_project_save() {
 
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("fallback.gridmap");
-    write_project_file(&path, &project, &store, None)
+    write_project_file(&path, &project, &store, None, FileFormat::V1Json)
         .expect("fallback save must succeed with the valid original PNG");
     let raw = fs::read_to_string(&path).expect("saved fallback file must be readable");
     let saved: ProjectFile = serde_json::from_str(&raw).expect("saved fallback JSON must parse");
@@ -1371,7 +1371,8 @@ fn pipeline_avif_output_roundtrips_through_project_file() {
 
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("pipeline-avif.gridmap");
-    write_project_file(&path, &project, &store, None).expect("ready AVIF project must save");
+    write_project_file(&path, &project, &store, None, FileFormat::V1Json)
+        .expect("ready AVIF project must save");
     let raw = fs::read_to_string(&path).expect("saved AVIF file must be readable");
     let saved: ProjectFile = serde_json::from_str(&raw).expect("saved AVIF JSON must parse");
     assert_eq!(saved.project.nodes[0].src, avif_url);
@@ -1473,7 +1474,7 @@ fn project_file_uses_avif_only_for_ready_assets() {
 
     let dir = tempdir().expect("temp dir must be created");
     let path = dir.path().join("mixed-statuses.gridmap");
-    write_project_file(&path, &project, &store, None)
+    write_project_file(&path, &project, &store, None, FileFormat::V1Json)
         .expect("mixed-status project must save with original fallbacks");
     let raw = fs::read_to_string(&path).expect("saved mixed-status file must be readable");
     let saved: ProjectFile = serde_json::from_str(&raw).expect("saved mixed JSON must parse");

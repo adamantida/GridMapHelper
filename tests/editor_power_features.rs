@@ -36,7 +36,7 @@ use gridmap_helper::model::{
     effective_note_locked, effective_path_hidden, effective_path_locked, group_ancestor_ids,
     group_descendant_ids, group_root_id, note_attachment_label, visible_project,
 };
-use gridmap_helper::persistence::{LoadError, read_project_file, write_project_file};
+use gridmap_helper::persistence::{FileFormat, LoadError, read_project_file, write_project_file};
 use gridmap_helper::routes::{
     CostMatrix, RouteError, RouteGraph, RouteNodeId, alternative_routes, shortest_route,
 };
@@ -999,9 +999,11 @@ fn recovery_list_skips_and_cleans_invalid_corrupt_and_unsafe_entries() {
     );
     assert!(!evil_manifest.exists());
     assert!(!dir_c.join("evil.gridmap").exists());
-    // D. Снимок с неподдерживаемой версией формата.
+    // D. Старый v1-снимок с неподдерживаемой версией формата остаётся JSON.
     let dir_d = root.path().join("d");
-    let entry_d = write_recovery_snapshot(&dir_d, TabId(3), &tab).unwrap();
+    let mut v1_tab = rich_tab(3, "Старый снимок");
+    v1_tab.format = FileFormat::V1Json;
+    let entry_d = write_recovery_snapshot(&dir_d, TabId(3), &v1_tab).unwrap();
     let text = fs::read_to_string(&entry_d.recovery_file).unwrap();
     let bumped = text.replace("\"version\": 1", "\"version\": 2");
     assert_ne!(bumped, text, "в снимке должна быть версия 1");
@@ -1412,7 +1414,8 @@ fn app_import_applies_avif_quality_setting_and_saves_avif_instead_of_original() 
     let file = root.path().join("avif.gridmap");
     {
         let tab = high_app.tabs.active().expect("high tab");
-        write_project_file(&file, &tab.project, &tab.assets, None).expect("save with ready AVIF");
+        write_project_file(&file, &tab.project, &tab.assets, None, FileFormat::V1Json)
+            .expect("save with ready AVIF");
     }
     let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let src = raw["project"]["nodes"][0]["src"]
@@ -1572,7 +1575,14 @@ fn clipboard_copies_location_with_anchors_and_asset_across_tabs_and_saves() {
     // Сохранение/чтение целевой вкладки: ассеты и локации валидны.
     let root = tempdir().unwrap();
     let file = root.path().join("clipboard.gridmap");
-    write_project_file(&file, &target.project, &target.assets, None).expect("pasted atlas saves");
+    write_project_file(
+        &file,
+        &target.project,
+        &target.assets,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect("pasted atlas saves");
     let loaded = read_project_file(&file).expect("pasted atlas loads");
     assert_eq!(loaded.project.locations.len(), 2);
     assert_eq!(loaded.assets.len(), 1);
@@ -1935,7 +1945,14 @@ fn clipboard_copies_nested_group_tree_members_attachments_and_assets() {
     // Сохранение/чтение вложенной группы с вложением.
     let dir = tempdir().unwrap();
     let file = dir.path().join("nested.gridmap");
-    write_project_file(&file, &target.project, &target.assets, None).expect("nested project saves");
+    write_project_file(
+        &file,
+        &target.project,
+        &target.assets,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect("nested project saves");
     let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(raw["project"]["groups"].as_array().unwrap().len(), 3);
     let loaded = read_project_file(&file).expect("nested project loads");
@@ -2040,7 +2057,8 @@ fn parallel_paths_roundtrip_routes_matrix_and_visibility() {
     );
     let root = tempdir().unwrap();
     let file = root.path().join("parallel.gridmap");
-    write_project_file(&file, &project, &assets, None).expect("parallel paths must save");
+    write_project_file(&file, &project, &assets, None, FileFormat::V1Json)
+        .expect("parallel paths must save");
     let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let roads = raw["project"]["roads"].as_array().unwrap();
     assert_eq!(roads.len(), 4, "оба параллельных пути должны быть в файле");
@@ -2759,8 +2777,14 @@ fn nested_groups_hidden_locked_and_attachments_roundtrip_and_validate() {
     let root = tempdir().unwrap();
     let base = nested_tab(1);
     let plain_file = root.path().join("plain.gridmap");
-    write_project_file(&plain_file, &base.project, &base.assets, None)
-        .expect("nested project saves");
+    write_project_file(
+        &plain_file,
+        &base.project,
+        &base.assets,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect("nested project saves");
     let raw: Value = serde_json::from_str(&fs::read_to_string(&plain_file).unwrap()).unwrap();
     let groups = raw["project"]["groups"].as_array().unwrap();
     assert_eq!(groups.len(), 3);
@@ -2813,7 +2837,14 @@ fn nested_groups_hidden_locked_and_attachments_roundtrip_and_validate() {
     flagged.notes[1].hidden = true;
     flagged.paths[0].locked = true;
     let flagged_file = root.path().join("flagged.gridmap");
-    write_project_file(&flagged_file, &flagged, &base.assets, None).expect("flagged project saves");
+    write_project_file(
+        &flagged_file,
+        &flagged,
+        &base.assets,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect("flagged project saves");
     let flagged_raw: Value =
         serde_json::from_str(&fs::read_to_string(&flagged_file).unwrap()).unwrap();
     let raw_groups = flagged_raw["project"]["groups"].as_array().unwrap();
@@ -2904,6 +2935,7 @@ fn nested_groups_hidden_locked_and_attachments_roundtrip_and_validate() {
         &self_parent,
         &base.assets,
         None,
+        FileFormat::V1Json,
     )
     .expect_err("self parent rejected");
     assert!(
@@ -2917,6 +2949,7 @@ fn nested_groups_hidden_locked_and_attachments_roundtrip_and_validate() {
         &cycle,
         &base.assets,
         None,
+        FileFormat::V1Json,
     )
     .expect_err("cycle rejected");
     assert!(
@@ -2930,6 +2963,7 @@ fn nested_groups_hidden_locked_and_attachments_roundtrip_and_validate() {
         &missing_parent,
         &base.assets,
         None,
+        FileFormat::V1Json,
     )
     .expect_err("missing parent rejected");
     assert!(
@@ -2950,7 +2984,8 @@ fn nested_groups_hidden_locked_and_attachments_roundtrip_and_validate() {
             root.path().join("bad-ref.gridmap"),
             &bad_ref,
             &base.assets,
-            None
+            None,
+            FileFormat::V1Json
         )
         .is_err()
     );
@@ -3621,7 +3656,8 @@ fn point_routes_roundtrip_same_location_parallel_bidirectional_hidden() {
     );
     let root = tempdir().unwrap();
     let file = root.path().join("points.gridmap");
-    write_project_file(&file, &project, &assets, None).expect("point project saves");
+    write_project_file(&file, &project, &assets, None, FileFormat::V1Json)
+        .expect("point project saves");
     let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(
         raw["project"]["roads"].as_array().unwrap().len(),
@@ -3924,7 +3960,8 @@ fn anchor_size_roundtrip_json_and_validation() {
     );
     let root = tempdir().unwrap();
     let file = root.path().join("anchor-sizes.gridmap");
-    write_project_file(&file, &project, &assets, None).expect("anchor sizes save");
+    write_project_file(&file, &project, &assets, None, FileFormat::V1Json)
+        .expect("anchor sizes save");
     let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let anchors = raw["project"]["nodes"][0]["anchors"].as_array().unwrap();
     let json_anchor = |id: &str| anchors.iter().find(|anchor| anchor["id"] == id).unwrap();
@@ -3970,6 +4007,7 @@ fn anchor_size_roundtrip_json_and_validation() {
             &bad,
             &assets,
             None,
+            FileFormat::V1Json,
         )
         .expect_err("out-of-range anchor size rejected");
         assert!(
@@ -3979,8 +4017,14 @@ fn anchor_size_roundtrip_json_and_validation() {
     }
     let mut nan = project.clone();
     nan.locations[0].anchors[0].size = Some(f32::NAN);
-    let error = write_project_file(root.path().join("nan-size.gridmap"), &nan, &assets, None)
-        .expect_err("NaN anchor size rejected");
+    let error = write_project_file(
+        root.path().join("nan-size.gridmap"),
+        &nan,
+        &assets,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect_err("NaN anchor size rejected");
     assert!(
         matches!(&error, LoadError::InvalidNumber { field, .. } if field == "anchors.size"),
         "{error:?}"
@@ -4286,7 +4330,8 @@ fn note_attachment_targets_roundtrip_legacy_location_and_validation() {
     );
     let root = tempdir().unwrap();
     let file = root.path().join("attachments.gridmap");
-    write_project_file(&file, &project, &assets, None).expect("attachments save");
+    write_project_file(&file, &project, &assets, None, FileFormat::V1Json)
+        .expect("attachments save");
     let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let notes_json = raw["project"]["notes"].as_array().unwrap();
     let json_note = |id: &str| notes_json.iter().find(|note| note["id"] == id).unwrap();
@@ -4461,6 +4506,7 @@ fn note_attachment_targets_roundtrip_legacy_location_and_validation() {
         &bad_offset,
         &assets,
         None,
+        FileFormat::V1Json,
     )
     .expect_err("NaN anchor offset rejected");
     assert!(
@@ -5078,8 +5124,14 @@ fn clipboard_remaps_note_attachment_targets_and_preserves_anchor_sizes() {
     // Сохранение/чтение целевой вкладки с ремапленными привязками.
     let root = tempdir().unwrap();
     let file = root.path().join("clipboard-targets.gridmap");
-    write_project_file(&file, &target.project, &target.assets, None)
-        .expect("target with remapped attachments saves");
+    write_project_file(
+        &file,
+        &target.project,
+        &target.assets,
+        None,
+        FileFormat::V1Json,
+    )
+    .expect("target with remapped attachments saves");
     let loaded = read_project_file(&file).expect("target with remapped attachments loads");
     assert_eq!(loaded.project.notes.len(), 4);
     assert_eq!(loaded.project.groups.len(), 2);

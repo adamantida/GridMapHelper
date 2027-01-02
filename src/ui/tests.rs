@@ -2431,7 +2431,7 @@ mod task11_ui_tests {
     use crate::assets::{AssetStatus, encode_avif_rgba, encode_data_url};
     use crate::demo::{DEMO_TITLE, demo_tab};
     use crate::model::MAX_TITLE_CHARS;
-    use crate::persistence::{ProjectFile, read_project_file};
+    use crate::persistence::{FileFormat, ProjectFile, read_project_file};
     use crate::theme::StatusKind;
     use crate::ui::*;
 
@@ -3017,6 +3017,7 @@ mod task11_ui_tests {
             path,
             mode,
             name: "atlas.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
 
         assert!(needs_overwrite(&target(
@@ -3230,6 +3231,7 @@ mod task11_ui_tests {
     fn task11_save_tab_to_writes_file_updates_state_history_and_roundtrips() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut tab = demo_tab(TabId::new(1));
+        tab.format = FileFormat::V1Json;
         assert_eq!(tab.save_state(), SaveState::Draft);
         assert_eq!(tab.history.undo_len(), 0);
         let camera = tab.camera;
@@ -3237,12 +3239,14 @@ mod task11_ui_tests {
             path: dir.path().join("Мой атлас.gridmap"),
             mode: SaveMode::NewFile,
             name: "Мой атлас.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         save_tab_to(&mut tab, &target, "Мой атлас").expect("save must succeed");
 
         assert!(target.path.is_file());
         assert_eq!(tab.project.title, "Мой атлас");
         assert_eq!(tab.current_path.as_deref(), Some(target.path.as_path()));
+        assert_eq!(tab.format, FileFormat::V1Json);
         assert_eq!(tab.saved_snapshot, Some(tab.project.clone()));
         assert_eq!(tab.save_state(), SaveState::Saved);
         assert!(!tab.dirty());
@@ -3290,12 +3294,14 @@ mod task11_ui_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("atlas.gridmap");
         let mut tab = demo_tab(TabId::new(1));
+        tab.format = FileFormat::V1Json;
 
         // Saving with the already-current title records no spurious history entry.
         let target = SaveTarget {
             path: path.clone(),
             mode: SaveMode::NewFile,
             name: "atlas.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         save_tab_to(&mut tab, &target, DEMO_TITLE).expect("first save must succeed");
         assert_eq!(tab.history.undo_len(), 0);
@@ -3332,6 +3338,7 @@ mod task11_ui_tests {
             path: dir.path().join("fresh.gridmap"),
             mode: SaveMode::NewFile,
             name: "fresh.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         save_tab_to(&mut tab, &fourth_target, &long_title)
             .expect("long title save to a new file must succeed");
@@ -3347,6 +3354,7 @@ mod task11_ui_tests {
     fn task11_save_tab_to_keeps_project_and_snapshot_on_write_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut tab = demo_tab(TabId::new(1));
+        tab.format = FileFormat::V1Json;
         let project_before = tab.project.clone();
         let camera_before = tab.camera;
 
@@ -3354,6 +3362,7 @@ mod task11_ui_tests {
             path: dir.path().join("no-such-folder").join("atlas.gridmap"),
             mode: SaveMode::NewFile,
             name: "atlas.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         let error = save_tab_to(&mut tab, &missing_target, "Новое имя")
             .expect_err("missing folder must fail");
@@ -3376,6 +3385,7 @@ mod task11_ui_tests {
             path: occupied.clone(),
             mode: SaveMode::NewFile,
             name: "occupied.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         let error = save_tab_to(&mut tab, &dir_target, "Ещё одно имя")
             .expect_err("directory target must fail");
@@ -3396,6 +3406,7 @@ mod task11_ui_tests {
     fn task11_save_tab_to_uses_avif_only_when_ready_and_falls_back_to_original() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut tab = demo_tab(TabId::new(1));
+        tab.format = FileFormat::V1Json;
         let first_image = tab.project.locations[0].image.clone();
         let original_url = tab
             .assets
@@ -3414,6 +3425,7 @@ mod task11_ui_tests {
             path: dir.path().join("pending.gridmap"),
             mode: SaveMode::NewFile,
             name: "pending.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         save_tab_to(&mut tab, &pending_target, "Исходник").expect("pending save must succeed");
         let pending_text =
@@ -3432,6 +3444,7 @@ mod task11_ui_tests {
             path: dir.path().join("failed.gridmap"),
             mode: SaveMode::NewFile,
             name: "failed.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         save_tab_to(&mut tab, &failed_target, "После ошибки")
             .expect("failed-status save must succeed");
@@ -3455,6 +3468,7 @@ mod task11_ui_tests {
             path: dir.path().join("ready.gridmap"),
             mode: SaveMode::NewFile,
             name: "ready.gridmap".to_owned(),
+            format: FileFormat::V1Json,
         };
         save_tab_to(&mut tab, &ready_target, "Готовый AVIF").expect("ready AVIF save must succeed");
         let ready_text =
