@@ -35,8 +35,8 @@ use crate::assets::AssetStore;
 use crate::geometry::Camera;
 use crate::model::TabId;
 use crate::persistence::{
-    FileFormat, LoadError, ProjectFile, ProjectFileV2, read_project_file, validate_project_file,
-    validate_project_file_v2,
+    FileFormat, LoadError, ProjectFile, encode_project_file, read_project_file,
+    validate_project_file,
 };
 
 use super::files::write_file_atomic as write_file_atomic_with_parents;
@@ -752,30 +752,16 @@ fn prepare_snapshot(
     // кодировки (JSON v1 или CBOR v2), поэтому один и тот же проект даёт один хэш.
     let mut hash_file = ProjectFile::from_domain(project, assets, viewport)?;
     validate_project_file(&hash_file)?;
-    let v1_saved_at = hash_file.saved_at.clone();
     hash_file.saved_at.clear();
     let mut hasher = DefaultHasher::new();
     serde_json::to_string(&hash_file)?.hash(&mut hasher);
     title.hash(&mut hasher);
     source_path.hash(&mut hasher);
     let hash = hasher.finish();
-    let (bytes, saved_at) = match format {
-        FileFormat::V1Json => {
-            hash_file.saved_at = v1_saved_at;
-            let mut json = serde_json::to_string_pretty(&hash_file)?;
-            json.push('\n');
-            (json.into_bytes(), hash_file.saved_at)
-        }
-        FileFormat::V2Cbor => {
-            let file = ProjectFileV2::from_domain(project, assets, viewport)?;
-            validate_project_file_v2(&file)?;
-            let saved_at = file.saved_at.clone();
-            (file.encode()?, saved_at)
-        }
-    };
+    let encoded = encode_project_file(project, assets, viewport, format)?;
     Ok(PreparedSnapshot {
-        bytes,
-        saved_at,
+        bytes: encoded.bytes,
+        saved_at: encoded.saved_at,
         hash,
         format,
     })
