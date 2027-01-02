@@ -1,0 +1,42 @@
+# Политика зависимостей GridMapHelper для `cargo deny check`.
+# Приложение собирается только под Windows (MSVC), поэтому проверяем
+# Windows-граф, а не Unix-ветки кроссплатформенных зависимостей.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# RUSTSEC-2026-0543 (chrono не поддерживается) не игнорируется:
+# см. `https://rustsec.org/advisories/RUSTSEC-2026-0543`.
+ignore = []
+
+[licenses]
+# Только разрешительные лицензии. GPL/LGPL не разрешены: например,
+# self_cell распространяется как Apache-2.0 OR GPL-2.0-only, поэтому
+# для него достаточно Apache-2.0.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

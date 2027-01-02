@@ -2,7 +2,10 @@
 name = "GridMapHelper"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
+license = "MIT"
+# В crates.io приложение не публикуется.
+publish = false
 
 [lib]
 # Snake-case crate name keeps `-D warnings` free of `non_snake_case` in the
@@ -18,7 +21,7 @@ egui = "0.38.1"
 
 # Serialization (.gridmap v1 JSON, v2 CBOR)
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 ciborium = "0.2.2"
 serde_bytes = "0.11.19"
 
@@ -28,14 +31,13 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 resvg = "0.51.0"
 # `asm` (default) needs NASM; `threading` keeps ravif multi-threaded in pure Rust.
 ravif = { version = "0.13.0", default-features = false, features = ["threading"] }
-# 0.2.x requires rustc >= 1.100.1; the toolchain here is rustc 1.100.0.
-av1oxide-image = "=0.1.1"
+av1oxide-image = "0.2.1"
 
 # Desktop and infrastructure
 rfd = "0.18.0"
-thiserror = "2.0.21"
+thiserror = "2.0.31"
 chrono = "0.4.46"
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { version = "1.30.1", features = ["v4"] }
 sha2 = "0.11.3"
 
 [dev-dependencies]

@@ -2,15 +2,15 @@
 
 ## Стек
 
-- Rust 2024, `rust-version = "1.100"` (проверено на `cargo 1.100.0` / `rustc 1.100.0`), один исполняемый файл.
+- Rust 2024, `rust-version = "1.101"` (проверено на `cargo 1.101.0` / `rustc 1.101.0`), один исполняемый файл.
 - `eframe` 0.38.1 с рендерером `wgpu` (без `glow`) и `egui` 0.38.1.
-- `serde` + `serde_json` для `.gridmap`, `base64`, `image`, `resvg` 0.51, `ravif` 0.13 (только `threading`), `av1oxide-image = "=0.1.1"` (0.2.x требует rustc ≥ 1.100.1), `rfd` 0.18 для системных диалогов, `thiserror`, `chrono`, `uuid`, `sha2`.
-- Встроенные OFL-шрифты с кириллицей: PT Serif, PT Sans, JetBrains Mono (файлы и тексты лицензий — в `assets/fonts/`).
+- `serde` + `serde_json` для `.gridmap`, `base64`, `image`, `resvg` 0.51, `ravif` 0.13 (только `threading`), `av1oxide-image` 0.2.1 (требует rustc ≥ 1.100.1), `rfd` 0.18 для системных диалогов, `thiserror`, `chrono`, `uuid`, `sha2`.
+- Встроенные OFL-шрифты с кириллицей: Inter, PT Serif, JetBrains Mono (файлы и тексты лицензий — в `assets/fonts/`).
 
 ## Требования
 
 - Windows; Visual Studio Build Tools / Community с рабочей нагрузкой «Разработка классических приложений на C++» (MSVC, Windows SDK) — без неё линковка невозможна. `build.rs` использует `rc.exe` из Windows SDK, чтобы встроить иконку в exe (путь можно переопределить переменной `RC`).
-- Rust 1.100 или новее с `cargo` (редакция 2024).
+- Rust 1.101 или новее с `cargo` (редакция 2024).
 - `cargo-nextest` для запуска тестов: `cargo install cargo-nextest --locked`.
 - `sccache`: `.cargo/config.toml` задаёт `rustc-wrapper = "sccache"`. Установите его (`cargo install sccache --locked`) или уберите/переопределите обёртку, если он не нужен.
 - Для сборки релиза и запуска больше ничего не требуется: внешние CLI-инструменты (ImageMagick, ffmpeg и т.п.) не используются, ассеты, иконка и шрифты встроены в бинарник.
@@ -33,6 +33,8 @@ cargo clippy --all-targets -- -D warnings
 cargo nextest run
 cargo build --release
 ```
+
+Политика зависимостей — `deny.toml` (`cargo deny check`). `bans`, `licenses` и `sources` проходят; `advisories` сообщает о `RUSTSEC-2026-0543` для `chrono` (unmaintained, исправлений нет).
 
 `cargo-nextest` — основной раннер тестов (доктесты он не запускает). Если MSVC-линкеру не хватает памяти на общем тестовом бинарнике, отключите отладочную информацию тестового профиля:
 
@@ -74,6 +76,7 @@ model/ — канонические доменные типы и лимиты, �
 | `build.rs` | Встраивание `assets/icon.ico` в Windows-бинарник через `rc.exe` из Windows SDK (`rustc-link-arg-bins`); на других ОС шаг пропускается |
 | `tests/` | Интеграционные тесты (`persistence_roundtrip.rs`, `path_geometry.rs`, `routes.rs`, `avif_pipeline.rs`, `avif_smoke.rs`, `final_regressions.rs`, `gui_input_regressions.rs`, `editor_power_features.rs`), `support/` и `fixtures/legacy_layout.gridmap` |
 | `docs/` | Документация проекта: формат `.gridmap`, управление, разработка |
+| `LICENSE`, `THIRD_PARTY_NOTICES.md`, `deny.toml` | Лицензия MIT проекта, уведомления о сторонних компонентах и политика зависимостей `cargo deny` |
 
 Модульные тесты лежат в отдельных `src/**/tests.rs` (модель, ассеты, персистентность, геометрия, маршруты, тема, полотно, приложение, UI, демо). Правила зависимостей: `model`, `geometry` и `routes` не зависят от `egui` и файлов; `persistence` — единственный владелец DTO; `app` — единственный владелец изменяемого состояния и побочных эффектов; `ui` и `canvas` только отрисовывают, обрабатывают ввод и возвращают команды в `app`.
 
