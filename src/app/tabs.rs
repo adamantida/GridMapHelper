@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::assets::AssetStore;
 use crate::model::Project;
+use crate::persistence::FileFormat;
 
 use super::state::{ConfirmAction, ConfirmDialog, TabId};
 use super::tab::AtlasTab;
@@ -118,21 +119,23 @@ impl TabSet {
     /// Открывает проект из файла.
     ///
     /// Если вкладка с тем же `current_path` уже открыта, она активируется и
-    /// возвращается её `TabId` (новые данные не добавляются). Иначе добавляется новая
-    /// вкладка с `saved_snapshot = Some(project)` — она не считается грязной — и
-    /// становится активной.
+    /// возвращается её `TabId` (новые данные не добавляются, формат уже открытой
+    /// вкладки не меняется). Иначе добавляется новая вкладка с форматом `format`
+    /// (из `LoadedProject::format`) и `saved_snapshot = Some(project)` — она не
+    /// считается грязной — и становится активной.
     pub fn open_project(
         &mut self,
         project: Project,
         assets: AssetStore,
         current_path: PathBuf,
+        format: FileFormat,
     ) -> TabId {
         if let Some(existing) = self.find_by_path(&current_path) {
             self.activate(existing);
             return existing;
         }
         let tab_id = self.next_tab_id();
-        let mut tab = AtlasTab::with_project(tab_id, project);
+        let mut tab = AtlasTab::with_project_format(tab_id, project, format);
         tab.assets = assets;
         tab.current_path = Some(current_path);
         tab.saved_snapshot = Some(tab.project.clone());

@@ -307,6 +307,16 @@ pub fn default_save_mode(tab: &AtlasTab) -> SaveMode {
     }
 }
 
+/// Назначение окна сохранения: обычное сохранение или явная конвертация v1 → CBOR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SavePurpose {
+    /// Обычное сохранение: «Новый файл» или «Сохранить в текущий» в формате вкладки.
+    #[default]
+    Save,
+    /// Явная конвертация активной v1-вкладки в новый файл CBOR v2.
+    ConvertV1ToCbor,
+}
+
 /// Доступен ли режим для вкладки.
 #[must_use]
 pub fn mode_available(tab: &AtlasTab, mode: SaveMode) -> bool {
@@ -331,6 +341,8 @@ pub enum SaveDialogError {
     ImportInProgress,
     /// Целевой файл уже открыт в другой вкладке (её `current_path` совпадает с целью).
     PathAlreadyOpen(PathBuf),
+    /// При конвертации v1 → CBOR целевой файл совпадает с исходным v1-файлом.
+    TargetIsSource(PathBuf),
 }
 
 impl SaveDialogError {
@@ -353,6 +365,10 @@ impl SaveDialogError {
             }
             Self::PathAlreadyOpen(path) => format!(
                 "Этот файл уже открыт в другой вкладке: «{}». Закройте ту вкладку или выберите другое имя или папку.",
+                path.display()
+            ),
+            Self::TargetIsSource(path) => format!(
+                "Целевой файл совпадает с исходным файлом v1: «{}». Исходный файл должен остаться без изменений — выберите другое имя или папку.",
                 path.display()
             ),
         }
@@ -388,6 +404,8 @@ pub struct SaveTarget {
     pub mode: SaveMode,
     /// Имя файла (для режима `Current` — имя существующего файла).
     pub name: String,
+    /// Формат, в котором будет записан файл.
+    pub format: FileFormat,
 }
 
 /// Нужно ли подтверждение перезаписи: новый файл с таким путём уже существует.
@@ -404,7 +422,82 @@ pub fn encoding_in_progress(tab: &AtlasTab) -> bool {
         .any(|asset| asset.status == AssetStatus::Encoding)
 }
 
+/// Базовое имя файла (без `.gridmap`) по умолчанию для конвертации v1 → CBOR:
+/// `<stem>-v2`, а если такой файл уже есть в `folder` — `<stem>-v2-2`,
+/// `<stem>-v2-3`, …; `stem` — имя исходного файла без расширения.
+#[must_use]
+pub fn convert_default_file_name(folder: &Path, source_path: &Path) -> String {
+    let stem = source_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().trim().to_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| DEFAULT_FILE_SLUG.to_owned());
+    let mut attempt = 0u32;
+    loop {
+        let suffix = if attempt == 0 {
+            "-v2".to_owned()
+        } else {
+            format!("-v2-{}", attempt + 1)
+        };
+        let available = MAX_SAVE_NAME_CHARS.saturating_sub(suffix.chars().count());
+        let mut short_stem: String = stem.chars().take(available).collect();
+        while short_stem.ends_with([' ', '.']) {
+            short_stem.pop();
+        }
+        let base = if short_stem.is_empty() {
+            DEFAULT_FILE_SLUG
+        } else {
+            short_stem.as_str()
+        };
+        let candidate = format!("{base}{suffix}");
+        if !folder.join(format!("{candidate}{GRIDMAP_SUFFIX}")).exists() {
+            return candidate;
+        }
+        attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Проверяет, что цель конвертации v1 → CBOR не совпадает с исходным
+/// `current_path` вкладки.
+///
+/// Сравнение идёт через `app::files::paths_refer_to_same_file`: с канонизацией
+/// существующего файла или папки и регистронезависимым сравнением на Windows.
+pub fn check_convert_target(target: &SaveTarget, tab: &AtlasTab) -> Result<(), SaveDialogError> {
+    let Some(source) = tab.current_path.as_deref() else {
+        return Ok(());
+    };
+    if crate::app::files::paths_refer_to_same_file(&target.path, source) {
+        return Err(SaveDialogError::TargetIsSource(source.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn resolve_new_file_target(
+    state: &SaveDialogState,
+    format: FileFormat,
+) -> Result<SaveTarget, SaveDialogError> {
+    let folder = state
+        .folder
+        .as_deref()
+        .ok_or(SavePathError::FolderNotChosen)?;
+    validate_save_folder(folder)?;
+    let name = validate_save_name(&state.file_name)?;
+    let path = folder.join(&name);
+    Ok(SaveTarget {
+        path,
+        mode: SaveMode::NewFile,
+        name,
+        format,
+    })
+}
+
 fn resolve_target(state: &SaveDialogState, tab: &AtlasTab) -> Result<SaveTarget, SaveDialogError> {
+    if state.purpose == SavePurpose::ConvertV1ToCbor {
+        // Конвертация всегда создаёт новый файл CBOR v2, независимо от state.mode.
+        let target = resolve_new_file_target(state, FileFormat::V2Cbor)?;
+        check_convert_target(&target, tab)?;
+        return Ok(target);
+    }
     match state.mode {
         SaveMode::Current => {
             let path = tab
@@ -419,22 +512,10 @@ fn resolve_target(state: &SaveDialogState, tab: &AtlasTab) -> Result<SaveTarget,
                 path,
                 mode: SaveMode::Current,
                 name,
+                format: tab.format,
             })
         }
-        SaveMode::NewFile => {
-            let folder = state
-                .folder
-                .as_deref()
-                .ok_or(SavePathError::FolderNotChosen)?;
-            validate_save_folder(folder)?;
-            let name = validate_save_name(&state.file_name)?;
-            let path = folder.join(&name);
-            Ok(SaveTarget {
-                path,
-                mode: SaveMode::NewFile,
-                name,
-            })
-        }
+        SaveMode::NewFile => resolve_new_file_target(state, tab.format),
     }
 }
 
@@ -528,20 +609,27 @@ pub fn shorten_path(path: &str, max_chars: usize) -> String {
 /// Предпросмотр полного пути в окне сохранения.
 #[must_use]
 pub fn save_path_preview(state: &SaveDialogState, tab: &AtlasTab) -> String {
+    if state.purpose == SavePurpose::ConvertV1ToCbor {
+        return new_file_preview(state);
+    }
     match state.mode {
         SaveMode::Current => tab
             .current_path
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "Текущий файл не выбран".to_owned()),
-        SaveMode::NewFile => match (&state.folder, validate_save_name(&state.file_name)) {
-            (Some(folder), Ok(name)) => folder.join(name).display().to_string(),
-            (Some(folder), Err(_)) => {
-                format!("{} (проверьте имя файла)", folder.display())
-            }
-            (None, Ok(name)) => format!("Папка не выбрана · {name}"),
-            (None, Err(_)) => "Выберите папку и укажите имя файла".to_owned(),
-        },
+        SaveMode::NewFile => new_file_preview(state),
+    }
+}
+
+fn new_file_preview(state: &SaveDialogState) -> String {
+    match (&state.folder, validate_save_name(&state.file_name)) {
+        (Some(folder), Ok(name)) => folder.join(name).display().to_string(),
+        (Some(folder), Err(_)) => {
+            format!("{} (проверьте имя файла)", folder.display())
+        }
+        (None, Ok(name)) => format!("Папка не выбрана · {name}"),
+        (None, Err(_)) => "Выберите папку и укажите имя файла".to_owned(),
     }
 }
 
@@ -563,6 +651,8 @@ pub struct SaveDialogState {
     pub open: bool,
     /// Вкладка, для которой открыто окно.
     pub tab_id: Option<TabId>,
+    /// Назначение окна: обычное сохранение или явная конвертация v1 → CBOR.
+    pub purpose: SavePurpose,
     /// Пути `current_path` остальных открытых вкладок (заполняет `App`): в них
     /// записывать нельзя — файл уже открыт в другой вкладке.
     pub other_open_paths: Vec<PathBuf>,
@@ -597,14 +687,29 @@ impl SaveDialogState {
     /// Поле названия берётся из `project.title`, имя файла — slug из названия,
     /// режим — [`default_save_mode`], папка — папка текущего файла или первая
     /// недавняя. `progress` — текущий прогресс AVIF `(завершено, всего)`.
+    /// Назначение окна — обычное сохранение ([`SavePurpose::Save`]).
     pub fn open_for(
         &mut self,
         tab: &AtlasTab,
         recent_folders: &[PathBuf],
         progress: Option<(usize, usize)>,
     ) {
+        self.open_for_purpose(tab, recent_folders, progress, SavePurpose::Save);
+    }
+
+    /// Готовит окно к открытию в явном назначении `purpose`.
+    ///
+    /// Для [`SavePurpose::ConvertV1ToCbor`] окно всегда нацелено на новый файл:
+    /// папка по умолчанию — папка исходного `current_path`, имя — уникальное
+    /// `<stem>-v2` (при занятости `-v2-2`, `-v2-3`, …), режим — «Новый файл».
+    pub fn open_for_purpose(
+        &mut self,
+        tab: &AtlasTab,
+        recent_folders: &[PathBuf],
+        progress: Option<(usize, usize)>,
+        purpose: SavePurpose,
+    ) {
         let title: String = tab.project.title.chars().take(MAX_TITLE_CHARS).collect();
-        let mode = default_save_mode(tab);
         let folder = tab
             .current_path
             .as_ref()
@@ -616,14 +721,26 @@ impl SaveDialogState {
                     .find(|folder| folder.is_dir())
                     .cloned()
             });
+        let (mode, file_name) = match purpose {
+            SavePurpose::Save => (default_save_mode(tab), file_slug(&title)),
+            SavePurpose::ConvertV1ToCbor => {
+                let name = match (&folder, tab.current_path.as_deref()) {
+                    (Some(folder), Some(source)) => convert_default_file_name(folder, source),
+                    (None, Some(source)) => convert_default_file_name(Path::new("."), source),
+                    (_, None) => format!("{}-v2", file_slug(&title)),
+                };
+                (SaveMode::NewFile, name)
+            }
+        };
         let (encoding_completed, encoding_total) = progress.unwrap_or((0, 0));
         self.open = true;
         self.tab_id = Some(tab.tab_id);
+        self.purpose = purpose;
         self.other_open_paths.clear();
         self.title = title.clone();
         self.mode = mode;
         self.folder = folder;
-        self.file_name = file_slug(&title);
+        self.file_name = file_name;
         self.name_edited = false;
         self.recent_folders = recent_folders.to_vec();
         self.overwrite_pending = false;
@@ -633,9 +750,20 @@ impl SaveDialogState {
         self.pending_imports = 0;
     }
 
+    /// Готовит окно к явной конвертации активной v1-вкладки в новый файл CBOR.
+    pub fn open_convert_for(
+        &mut self,
+        tab: &AtlasTab,
+        recent_folders: &[PathBuf],
+        progress: Option<(usize, usize)>,
+    ) {
+        self.open_for_purpose(tab, recent_folders, progress, SavePurpose::ConvertV1ToCbor);
+    }
+
     /// Закрывает окно, сбрасывая временные флаги; путь и снимок вкладки не трогаются.
     pub fn close(&mut self) {
         self.open = false;
+        self.purpose = SavePurpose::Save;
         self.other_open_paths.clear();
         self.overwrite_pending = false;
         self.error = None;
@@ -688,11 +816,12 @@ impl fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
-/// Записывает атлас в `target.path` и только после успешной записи применяет
-/// название проекта, обновляет `current_path` и `saved_snapshot`.
+/// Записывает атлас в `target.path` в формате `target.format` и только после
+/// успешной записи применяет название проекта, обновляет `current_path`,
+/// `format` и `saved_snapshot`.
 ///
-/// При ошибке записи проект, история, `current_path` и `saved_snapshot` остаются
-/// прежними; ошибка возвращается вызывающему для inline-показа.
+/// При ошибке записи проект, история, `current_path`, `format` и `saved_snapshot`
+/// остаются прежними; ошибка возвращается вызывающему для inline-показа.
 pub fn save_tab_to(tab: &mut AtlasTab, target: &SaveTarget, title: &str) -> Result<(), SaveError> {
     let new_title: String = title.chars().take(MAX_TITLE_CHARS).collect();
     let mut project = tab.project.clone();
@@ -702,13 +831,13 @@ pub fn save_tab_to(tab: &mut AtlasTab, target: &SaveTarget, title: &str) -> Resu
         &project,
         &tab.assets,
         Some(tab.camera.to_viewport()),
-        FileFormat::V1Json,
+        target.format,
     )
     .map_err(|error| SaveError::Write(error.to_string()))?;
     // Название применяется только после успешной записи файла и оформляется общей
     // командой `app::actions::set_project_title` (одна запись истории при изменении).
     let _ = crate::app::actions::set_project_title(tab, new_title);
-    tab.mark_saved_to(target.path.clone());
+    tab.mark_saved_to_format(target.path.clone(), target.format);
     Ok(())
 }
 
@@ -722,7 +851,8 @@ enum BoxKind {
     Error,
 }
 
-/// Показывает модальное окно «Сохранить атлас».
+/// Показывает модальное окно «Сохранить атлас» (или «Перевести в формат CBOR»
+/// при [`SavePurpose::ConvertV1ToCbor`]).
 ///
 /// Возвращает [`SaveDialogAction::Save`] только после проверки имени, папки,
 /// режима, отсутствия активного AVIF-кодирования и подтверждения перезаписи.
@@ -735,7 +865,8 @@ pub fn show_save_dialog(
     if !state.open {
         return SaveDialogAction::None;
     }
-    if state.mode == SaveMode::Current && tab.current_path.is_none() {
+    let converting = state.purpose == SavePurpose::ConvertV1ToCbor;
+    if !converting && state.mode == SaveMode::Current && tab.current_path.is_none() {
         state.mode = SaveMode::NewFile;
         state.overwrite_pending = false;
     }
@@ -753,8 +884,13 @@ pub fn show_save_dialog(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 save_badge(ui);
+                let heading = if converting {
+                    "Перевести в формат CBOR"
+                } else {
+                    "Сохранить атлас"
+                };
                 ui.add(Label::new(
-                    RichText::new("Сохранить атлас")
+                    RichText::new(heading)
                         .font(FontId::new(17.0, FontRole::SansBold.family()))
                         .color(p.text),
                 ));
@@ -765,6 +901,9 @@ pub fn show_save_dialog(
             let content_width = ui.available_width();
 
             // Закреплённые уведомления над футером: всегда видны и не прокручиваются.
+            let convert_text = converting.then(|| {
+                "Исходный файл v1 останется без изменений. Новый файл не откроется в старых версиях GridMapHelper. Сохраняется текущее состояние вкладки, включая несохранённые правки.".to_owned()
+            });
             let import_text = (state.pending_imports > 0).then(|| {
                 format!(
                     "Идёт импорт изображений: осталось декодировать файлов — {}. Сохранение станет доступно после завершения; «Отмена» закроет окно, а импорт продолжится в фоне.",
@@ -794,7 +933,7 @@ pub fn show_save_dialog(
                         Err(_) => "Файл уже существует. Перезаписать его?".to_owned(),
                     });
             let mut pinned_height = 0.0;
-            for text in [&import_text, &encoding_text, &pinned_error]
+            for text in [&convert_text, &import_text, &encoding_text, &pinned_error]
                 .into_iter()
                 .flatten()
             {
@@ -828,32 +967,35 @@ pub fn show_save_dialog(
                     ) {
                         state.error = None;
                         state.overwrite_pending = false;
-                        if !state.name_edited {
+                        if !state.name_edited && state.purpose == SavePurpose::Save {
                             state.file_name = file_slug(&state.title);
                         }
                     }
                     ui.add_space(14.0);
 
                     // 2. Действие.
-                    section_label(ui, "ДЕЙСТВИЕ");
-                    ui.add_space(8.0);
-                    mode_switch(ui, state, has_current);
-                    if state.mode == SaveMode::Current
-                        && let Some(path) = &tab.current_path
-                    {
+                    // При конвертации переключатель скрыт: всегда новый файл CBOR.
+                    if !converting {
+                        section_label(ui, "ДЕЙСТВИЕ");
                         ui.add_space(8.0);
-                        info_box(
-                            ui,
-                            &format!("Текущий файл: {}", path.display()),
-                            BoxKind::Info,
-                        );
+                        mode_switch(ui, state, has_current);
+                        if state.mode == SaveMode::Current
+                            && let Some(path) = &tab.current_path
+                        {
+                            ui.add_space(8.0);
+                            info_box(
+                                ui,
+                                &format!("Текущий файл: {}", path.display()),
+                                BoxKind::Info,
+                            );
+                        }
+                        ui.add_space(14.0);
                     }
-                    ui.add_space(14.0);
 
                     // 3. Куда сохранить.
                     section_label(ui, "КУДА СОХРАНИТЬ");
                     ui.add_space(8.0);
-                    let editable = state.mode == SaveMode::NewFile;
+                    let editable = converting || state.mode == SaveMode::NewFile;
                     ui.add_enabled_ui(editable, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -934,8 +1076,7 @@ pub fn show_save_dialog(
                     });
                     ui.add_space(10.0);
                     let preview = save_path_preview(state, tab);
-                    let preview_color = if state.mode == SaveMode::NewFile && state.folder.is_none()
-                    {
+                    let preview_color = if editable && state.folder.is_none() {
                         p.muted
                     } else {
                         p.text_2
@@ -959,6 +1100,10 @@ pub fn show_save_dialog(
                 });
 
             // Закреплённые уведомления над футером: всегда видны, не прокручиваются.
+            if let Some(text) = &convert_text {
+                ui.add_space(10.0);
+                info_box(ui, text, BoxKind::Info);
+            }
             if let Some(text) = &import_text {
                 ui.add_space(10.0);
                 info_box(ui, text, BoxKind::Info);
@@ -1008,9 +1153,13 @@ pub fn show_save_dialog(
             let mut cancel_clicked = false;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let primary_label = match state.mode {
-                    SaveMode::NewFile => "Создать и сохранить",
-                    SaveMode::Current => "Сохранить",
+                let primary_label = if converting {
+                    "Перевести в CBOR"
+                } else {
+                    match state.mode {
+                        SaveMode::NewFile => "Создать и сохранить",
+                        SaveMode::Current => "Сохранить",
+                    }
                 };
                 if dialog_button_enabled(
                     ui,

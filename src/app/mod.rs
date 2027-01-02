@@ -34,18 +34,19 @@ use crate::model::{
     Project, effective_group_hidden, effective_location_hidden, effective_note_hidden,
     effective_path_hidden,
 };
-use crate::persistence::read_project_file;
+use crate::persistence::{FileFormat, read_project_file};
 use crate::theme::palette;
 use crate::ui::{
     CHROME_HEIGHT, ChromeAction, ConfirmChoice, ErrorDialog, ExportDialogAction,
     InspectorDeleteRequest, InspectorState, RouteDialogState, SaveDialogAction, SaveDialogError,
-    SaveDialogState, SaveError, SaveMode, SearchAction, SearchUiState, TOP_BAR_HEIGHT,
-    WelcomeAction, add_recent_folder, capture_modal_sizes, check_target_not_open_elsewhere,
-    restore_modal_sizes, save_tab_to, show_about_dialog, show_confirm_dialog, show_drop_overlay,
-    show_empty_state, show_error_dialog, show_export_png_dialog, show_inspector_panel,
-    show_recovery_dialog, show_resize_borders, show_route_calculator, show_save_dialog,
-    show_search_palette, show_settings_dialog, show_shortcuts_dialog, show_toasts, show_top_bar,
-    show_welcome_screen, window_chrome, window_title,
+    SaveDialogState, SaveError, SaveMode, SavePurpose, SearchAction, SearchUiState, TOP_BAR_HEIGHT,
+    WelcomeAction, add_recent_folder, capture_modal_sizes, check_convert_target,
+    check_target_not_open_elsewhere, restore_modal_sizes, save_tab_to, show_about_dialog,
+    show_confirm_dialog, show_drop_overlay, show_empty_state, show_error_dialog,
+    show_export_png_dialog, show_inspector_panel, show_recovery_dialog, show_resize_borders,
+    show_route_calculator, show_save_dialog, show_search_palette, show_settings_dialog,
+    show_shortcuts_dialog, show_toasts, show_top_bar, show_welcome_screen, window_chrome,
+    window_title,
 };
 
 pub mod actions;
@@ -430,6 +431,7 @@ impl GridMapApp {
                 self.pending_after_save = None;
                 self.open_save_dialog();
             }
+            ChromeAction::ConvertToCbor => self.open_convert_dialog(),
             ChromeAction::Exit => self.request_exit(ctx),
             ChromeAction::Minimize => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -841,6 +843,27 @@ impl GridMapApp {
 
     /// Открывает модальное окно «Сохранить атлас» для активной вкладки.
     pub fn open_save_dialog(&mut self) {
+        self.open_save_dialog_for(SavePurpose::Save);
+    }
+
+    /// Открывает окно явной конвертации активной v1-вкладки в новый файл CBOR.
+    ///
+    /// Аналог [`Self::open_save_dialog`], но только для вкладки в формате
+    /// [`FileFormat::V1Json`]; для v2-вкладки или без активной вкладки ничего не
+    /// делает. Фиксирует черновик инспектора и заполняет recent/other_open_paths/
+    /// pending_imports/progress.
+    pub fn open_convert_dialog(&mut self) {
+        let Some(tab) = self.tabs.active() else {
+            return;
+        };
+        if tab.format != FileFormat::V1Json {
+            return;
+        }
+        self.pending_after_save = None;
+        self.open_save_dialog_for(SavePurpose::ConvertV1ToCbor);
+    }
+
+    fn open_save_dialog_for(&mut self, purpose: SavePurpose) {
         let Some(active_id) = self.tabs.active_id() else {
             return;
         };
@@ -869,7 +892,12 @@ impl GridMapApp {
         };
         inspector.commit_pending(tab);
         let progress = encoding_status_for(tab, encoding);
-        save_dialog.open_for(tab, recent_folders.as_slice(), progress);
+        match purpose {
+            SavePurpose::Save => save_dialog.open_for(tab, recent_folders.as_slice(), progress),
+            SavePurpose::ConvertV1ToCbor => {
+                save_dialog.open_convert_for(tab, recent_folders.as_slice(), progress);
+            }
+        }
         save_dialog.other_open_paths = other_open_paths;
         save_dialog.pending_imports = pending_count;
     }
@@ -888,6 +916,12 @@ impl GridMapApp {
                 target,
                 title,
             } => {
+                let converting = self.save_dialog.purpose == SavePurpose::ConvertV1ToCbor;
+                let mut target = target;
+                if converting {
+                    // Явная конвертация всегда пишет CBOR v2 в новый файл.
+                    target.format = FileFormat::V2Cbor;
+                }
                 // Пока вкладка ещё декодирует импортированные изображения, запись
                 // невозможна: новые локации появились бы уже после сохранения.
                 if self
@@ -899,6 +933,20 @@ impl GridMapApp {
                     self.save_dialog.overwrite_pending = false;
                     ctx.request_repaint();
                     return;
+                }
+                // При конвертации нельзя писать в исходный файл v1 (в том числе
+                // с другим регистром/написанием пути на Windows).
+                if converting {
+                    let convert_check = self
+                        .tabs
+                        .get(tab_id)
+                        .map(|tab| check_convert_target(&target, tab));
+                    if let Some(Err(error)) = convert_check {
+                        self.save_dialog.error = Some(error.message());
+                        self.save_dialog.overwrite_pending = false;
+                        ctx.request_repaint();
+                        return;
+                    }
                 }
                 // Файл, уже открытый в другой вкладке, перезаписывать нельзя.
                 if let Err(error) = check_target_not_open_elsewhere(&target, tab_id, &self.tabs) {
@@ -938,7 +986,7 @@ impl GridMapApp {
                         let path = target.path.clone();
                         let pending = self.pending_after_save.take();
                         self.save_dialog.close();
-                        if mode == SaveMode::NewFile
+                        if (mode == SaveMode::NewFile || converting)
                             && let Some(folder) = path
                                 .parent()
                                 .filter(|parent| !parent.as_os_str().is_empty())
@@ -949,7 +997,12 @@ impl GridMapApp {
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        self.push_toast(Toast::success(format!("Атлас сохранён: {name}")));
+                        let toast = if converting {
+                            Toast::success(format!("Атлас переведён в формат CBOR: {name}"))
+                        } else {
+                            Toast::success(format!("Атлас сохранён: {name}"))
+                        };
+                        self.push_toast(toast);
                         match pending {
                             Some(ConfirmAction::CloseTab(id)) => {
                                 let was_active = self.tabs.active_id() == Some(id);
@@ -1030,6 +1083,7 @@ impl GridMapApp {
                 }
                 let title = loaded.project.title.clone();
                 let viewport = loaded.viewport;
+                let format = loaded.format;
                 // Если у файла нет viewport, «Вписать» считает по итоговой области
                 // полотна: с учётом открытого инспектора (как в jump_to_search_target).
                 let window_rect = ctx.content_rect();
@@ -1042,9 +1096,9 @@ impl GridMapApp {
                     self.last_viewport
                 };
                 let from = self.tabs.active_id();
-                let tab_id = self
-                    .tabs
-                    .open_project(loaded.project, loaded.assets, path.clone());
+                let tab_id =
+                    self.tabs
+                        .open_project(loaded.project, loaded.assets, path.clone(), format);
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
                     match viewport {
                         Some(viewport) => tab.camera = Camera::from_viewport(&viewport),
@@ -1064,6 +1118,11 @@ impl GridMapApp {
                     title
                 };
                 self.push_toast(Toast::success(format!("Атлас «{label}» открыт")));
+                if format == FileFormat::V1Json {
+                    self.push_toast(Toast::info(
+                        "Атлас открыт в формате v1 (JSON). Перевести его в формат CBOR можно через меню «Файл» — «Перевести в формат CBOR…».",
+                    ));
+                }
                 ctx.request_repaint();
                 Ok(tab_id)
             }

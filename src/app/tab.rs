@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::assets::AssetStore;
 use crate::geometry::Camera;
 use crate::model::{AnchorId, PathId, Project, effective_path_hidden};
+use crate::persistence::FileFormat;
 
 use super::history::History;
 use super::state::{
@@ -53,6 +54,8 @@ pub struct AtlasTab {
     pub inline_edit: Option<InlineEdit>,
     /// Путь к файлу, из которого открыт или в который сохранён атлас.
     pub current_path: Option<PathBuf>,
+    /// Формат файла, в котором вкладка сохраняется (JSON v1 или CBOR v2).
+    pub format: FileFormat,
     /// Снимок проекта на момент последнего сохранения.
     pub saved_snapshot: Option<Project>,
     /// Подсветка путей выбранного маршрута (не входит в снимки истории).
@@ -66,7 +69,19 @@ impl AtlasTab {
     }
 
     /// Создаёт вкладку с готовым проектом (демо, загруженный файл) и пустой историей.
+    ///
+    /// Формат по умолчанию — [`FileFormat::V2Cbor`]: новые атласы и демо
+    /// сохраняются в CBOR v2. Для загруженного файла используйте
+    /// [`AtlasTab::with_project_format`].
     pub fn with_project(tab_id: TabId, project: Project) -> Self {
+        Self::with_project_format(tab_id, project, FileFormat::V2Cbor)
+    }
+
+    /// Создаёт вкладку с готовым проектом и явным форматом файла.
+    ///
+    /// Используется при загрузке `.gridmap` и восстановлении снимка: формат
+    /// берётся из `LoadedProject::format`.
+    pub fn with_project_format(tab_id: TabId, project: Project, format: FileFormat) -> Self {
         Self {
             tab_id,
             project,
@@ -78,6 +93,7 @@ impl AtlasTab {
             drag: None,
             inline_edit: None,
             current_path: None,
+            format,
             saved_snapshot: None,
             route_highlight: None,
         }
@@ -122,6 +138,13 @@ impl AtlasTab {
     /// Помечает проект сохранённым в файл `path`.
     pub fn mark_saved_to(&mut self, path: PathBuf) {
         self.current_path = Some(path);
+        self.mark_saved();
+    }
+
+    /// Помечает проект сохранённым в файл `path` в формате `format`.
+    pub fn mark_saved_to_format(&mut self, path: PathBuf, format: FileFormat) {
+        self.current_path = Some(path);
+        self.format = format;
         self.mark_saved();
     }
 

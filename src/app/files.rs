@@ -259,22 +259,17 @@ pub fn read_image_file_bounded(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Ищет уже открытую вкладку с тем же файлом.
 ///
-/// Сравнивает точный путь, затем канонические пути (чтобы `dir\.\file.gridmap`
-/// совпадал с уже открытым `dir\file.gridmap`).
+/// Сравнивает пути через [`paths_refer_to_same_file`]: точный путь, канонические
+/// пути (чтобы `dir\.\file.gridmap` совпадал с уже открытым `dir\file.gridmap`)
+/// и регистронезависимо на Windows (`DIR\FILE.GRIDMAP` совпадает с `dir\file.gridmap`).
 #[must_use]
 pub fn find_open_tab(tabs: &TabSet, path: &Path) -> Option<TabId> {
-    if let Some(tab_id) = tabs.find_by_path(path) {
-        return Some(tab_id);
-    }
-    let canonical = std::fs::canonicalize(path).ok()?;
     tabs.tabs()
         .iter()
         .find(|tab| {
             tab.current_path
                 .as_ref()
-                .and_then(|open| std::fs::canonicalize(open).ok())
-                .as_deref()
-                == Some(canonical.as_path())
+                .is_some_and(|open| paths_refer_to_same_file(open, path))
         })
         .map(|tab| tab.tab_id)
 }
@@ -298,16 +293,44 @@ pub fn path_identity(path: &Path) -> Option<PathBuf> {
     Some(canonical_parent.join(name))
 }
 
-/// Указывают ли два пути на один и тот же файл (с учётом канонизации).
+/// Указывают ли два пути на один и тот же файл.
+///
+/// Учитывает точное совпадение, канонизацию существующего файла или
+/// существующей родительской папки и регистронезависимое сравнение путей на
+/// Windows (включая кириллицу).
 #[must_use]
 pub fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
+    if a == b || same_path_ignoring_case(a, b) {
         return true;
     }
     match (path_identity(a), path_identity(b)) {
-        (Some(left), Some(right)) => left == right,
+        (Some(left), Some(right)) => left == right || same_path_ignoring_case(&left, &right),
         _ => false,
     }
+}
+
+#[cfg(target_os = "windows")]
+fn same_path_ignoring_case(a: &Path, b: &Path) -> bool {
+    let mut left = a.components();
+    let mut right = b.components();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(left_part), Some(right_part)) => {
+                if left_part.as_os_str().to_string_lossy().to_lowercase()
+                    != right_part.as_os_str().to_string_lossy().to_lowercase()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn same_path_ignoring_case(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 /// Открывает папку или выделяет файл в системном файловом менеджере.
