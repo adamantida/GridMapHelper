@@ -346,7 +346,6 @@ pub fn render_canvas(
     // Измеренные высоты заметок, геометрия путей и подписи вычисляются один раз за кадр.
     let show_hidden = state.show_hidden;
     let note_heights = measured_note_heights(ctx, state.project);
-    draw_note_leaders(&painter, view, state.project, &note_heights, show_hidden);
     let geometries: HashMap<PathId, PathGeometry> = state
         .project
         .paths
@@ -503,6 +502,10 @@ pub fn render_canvas(
             }
         }
     }
+
+    // Линии-указатели заметок — поверх всех объектов z-порядка (локаций, путей,
+    // заметок), но под оверлеями выделения, маркерами якорей и ручками.
+    draw_note_leaders(&painter, view, state.project, &note_heights, show_hidden);
 
     // Верхний оверлей: сначала кольца выбранных блоков (поверх всех объектов
     // z-порядка), затем рамки групп и мультивыделения, marquee, черновик,
@@ -1684,9 +1687,10 @@ fn draw_waypoint(painter: &Painter, center: Pos2, zoom: f32, hovered: bool) {
 
 /// Тонкие линии-указатели от карточек заметок к целям `Anchor`/`Path`/`Group`.
 ///
-/// Рисуются после фона и до объектов z-порядка, поэтому карточка заметки и
-/// объекты полотна перекрывают линию; hit-test от неё не зависит. Скрытая цель
-/// (или скрытая заметка) участвует только в ghost-режиме `show_hidden`.
+/// Рисуются поверх всех объектов z-порядка (локаций, путей, заметок), но под
+/// кольцами/рамками выделения, черновиком, waypoint-маркерами, якорями и
+/// ручками; hit-test от линии не зависит. Скрытая цель (или скрытая заметка)
+/// участвует только в ghost-режиме `show_hidden`.
 fn draw_note_leaders(
     painter: &Painter,
     view: ViewTransform,

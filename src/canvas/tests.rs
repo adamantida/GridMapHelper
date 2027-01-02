@@ -12882,4 +12882,266 @@ mod editor_power_qa_tests {
             assert_eq!((note.x, note.y), (420.0, 330.0));
         }
     }
+
+    fn shape_text_indices(shapes: &[ClippedShape], text: &str) -> Vec<usize> {
+        shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, clipped)| {
+                let mut found = false;
+                visit_shapes(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(shape) = shape
+                        && shape.galley.text() == text
+                    {
+                        found = true;
+                    }
+                });
+                found
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn shape_match_indices(
+        shapes: &[ClippedShape],
+        pred: &dyn Fn(&egui::Shape) -> bool,
+    ) -> Vec<usize> {
+        shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, clipped)| {
+                let mut found = false;
+                visit_shapes(&clipped.shape, &mut |shape| {
+                    if pred(shape) {
+                        found = true;
+                    }
+                });
+                found
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Регрессия: линия-указатель заметки должна рисоваться поверх всех объектов
+    /// z-порядка (карточек/подписей локаций, заметок, путей и подписей путей) и
+    /// под верхним оверлеем (маркерами/именами якорей, ручками).
+    #[test]
+    fn note_leader_line_is_layered_above_z_order_objects_and_below_overlay() {
+        let ctx = headless_ctx();
+        let viewport = input_viewport();
+        let pin_a = AnchorId::from("pin-a");
+        let pin_b = AnchorId::from("pin-b");
+        let loc_a = Location {
+            id: LocationId::from("loc-a"),
+            title: "Барьер".to_owned(),
+            description: "Описание".to_owned(),
+            image: AssetId::from("asset-a"),
+            x: 200.0,
+            y: 100.0,
+            width: 300.0,
+            aspect: 1.5,
+            anchors: vec![Anchor {
+                id: pin_a.clone(),
+                name: "Цель".to_owned(),
+                u: 0.9,
+                v: 0.5,
+                size: None,
+            }],
+            z_index: 0,
+            group_id: None,
+            hidden: false,
+            locked: false,
+        };
+        let loc_b = Location {
+            id: LocationId::from("loc-b"),
+            title: "Исток".to_owned(),
+            description: String::new(),
+            image: AssetId::from("asset-b"),
+            x: 760.0,
+            y: 100.0,
+            width: 300.0,
+            aspect: 1.5,
+            anchors: vec![Anchor {
+                id: pin_b.clone(),
+                name: "Старт".to_owned(),
+                u: 0.1,
+                v: 0.5,
+                size: None,
+            }],
+            z_index: 0,
+            group_id: None,
+            hidden: false,
+            locked: false,
+        };
+        let path = Path {
+            id: PathId::from("way-layer"),
+            from: pin_b.clone(),
+            to: pin_a.clone(),
+            name: "Трасса".to_owned(),
+            duration: "9 часов".to_owned(),
+            travel_hours: 9.0,
+            kind: PathKind::Road,
+            shape: PathShape::Curved,
+            routing: PathRouting::Over,
+            bidirectional: false,
+            bend: 0.0,
+            waypoints: Vec::new(),
+            description: String::new(),
+            z_index: DEFAULT_PATH_Z,
+            hidden: false,
+            locked: false,
+        };
+        let note = Note {
+            id: NoteId::from("note-leader"),
+            x: 20.0,
+            y: 160.0,
+            width: NOTE_DEFAULT_WIDTH,
+            height: None,
+            tone: NoteTone::Parchment,
+            title: "Заметка-указатель".to_owned(),
+            text: "Текст заметки.".to_owned(),
+            z_index: 0,
+            group_id: None,
+            attachment: Some(NoteAttachment::Anchor {
+                anchor_id: pin_a.clone(),
+                offset_x: -450.0,
+                offset_y: -40.0,
+            }),
+            hidden: false,
+            locked: false,
+        };
+        let project = Project {
+            title: "Слой указателя".to_owned(),
+            locations: vec![loc_a.clone(), loc_b],
+            paths: vec![path],
+            notes: vec![note],
+            groups: Vec::new(),
+        };
+        let p = palette::palette();
+        let base_line = p.accent.gamma_multiply(0.65);
+        let mut overlay = CanvasOverlay::new();
+        overlay.selected_locations.insert(loc_a.id.clone());
+        overlay.show_resize_handles = true;
+        let (info, shapes) = frame_shapes_named(&ctx, viewport, &project, false, true, &overlay);
+        assert_eq!(info.notes_drawn, 1);
+        assert_eq!(info.paths_drawn, 1);
+        assert_eq!(info.anchors_drawn, 2);
+        assert_eq!(info.anchor_names_drawn, 2);
+
+        // Линия-указатель действительно пересекает карточку локации-барьера.
+        let segments = line_segments_of_color(&shapes, base_line);
+        assert_eq!(segments.len(), 1, "expected exactly one note leader line");
+        let [from, to] = segments[0];
+        let target = pos2(470.0, 200.0);
+        assert!(
+            (from - target).length() <= 1e-2 || (to - target).length() <= 1e-2,
+            "leader must end at the anchor target: {from:?} -> {to:?}"
+        );
+        let mid = from + (to - from) * 0.5;
+        let card = crate::geometry::location_card_rect(&loc_a);
+        assert!(
+            card.contains([mid.x, mid.y]),
+            "leader midpoint {mid:?} must lie over the location card {card:?}"
+        );
+
+        let check_order = |shapes: &[ClippedShape]| -> Result<(), String> {
+            let leaders = shape_match_indices(shapes, &|shape| {
+                matches!(
+                    shape,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == base_line
+                )
+            });
+            if leaders.len() != 1 {
+                return Err(format!("expected one leader shape, got {leaders:?}"));
+            }
+            let leader = leaders[0];
+            // Object signatures include the last drawn shapes of each z-order object:
+            // location description, note footer, path label duration (path has z=5 and
+            // is drawn last in the z-order loop).
+            for (label, text) in [
+                ("location title", "Барьер"),
+                ("location description", "Описание"),
+                ("note title", "Заметка-указатель"),
+                ("note footer", "Барьер · Цель"),
+                ("path name", "Трасса"),
+                ("path duration", "9 часов"),
+            ] {
+                let indices = shape_text_indices(shapes, text);
+                let last = indices
+                    .iter()
+                    .max()
+                    .copied()
+                    .ok_or_else(|| format!("missing {label} text {text:?}"))?;
+                if leader <= last {
+                    return Err(format!(
+                        "leader shape {leader} must be drawn after {label} shape {last}"
+                    ));
+                }
+            }
+            // Overlay signatures: anchor markers, anchor name plaques and resize handles.
+            let markers = shape_match_indices(
+                shapes,
+                &|shape| matches!(shape, egui::Shape::Circle(circle) if circle.fill == p.anchor_bg),
+            );
+            let first_marker = markers
+                .iter()
+                .min()
+                .copied()
+                .ok_or_else(|| "missing anchor markers".to_owned())?;
+            if leader >= first_marker {
+                return Err(format!(
+                    "leader shape {leader} must be below anchor markers starting at {first_marker}"
+                ));
+            }
+            for name in ["Цель", "Старт"] {
+                let first_name = shape_text_indices(shapes, name)
+                    .into_iter()
+                    .min()
+                    .ok_or_else(|| format!("missing anchor name {name:?}"))?;
+                if leader >= first_name {
+                    return Err(format!(
+                        "leader shape {leader} must be below anchor name {name:?} at {first_name}"
+                    ));
+                }
+            }
+            let handles = shape_match_indices(
+                shapes,
+                &|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == p.resize_bg),
+            );
+            if handles.len() != 1 {
+                return Err(format!(
+                    "expected one location resize handle, got {handles:?}"
+                ));
+            }
+            if leader >= handles[0] {
+                return Err(format!(
+                    "leader shape {leader} must be below resize handle shape {}",
+                    handles[0]
+                ));
+            }
+            Ok(())
+        };
+        check_order(&shapes).expect("leader must be above z-order objects and below overlay");
+
+        // Logic check against the old buggy order: leader drawn before the z-order
+        // loop (simulated by moving its shape to the front) must be rejected.
+        let leader_index = shape_match_indices(&shapes, &|shape| {
+            matches!(
+                shape,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == base_line
+            )
+        })[0];
+        let mut old_order = shapes.clone();
+        let leader_shape = old_order.remove(leader_index);
+        old_order.insert(0, leader_shape);
+        let old_result = check_order(&old_order);
+        assert!(
+            old_result.is_err(),
+            "order check must fail when the leader is drawn before z-order objects"
+        );
+        assert!(
+            old_result.unwrap_err().contains("must be drawn after"),
+            "old-order failure must point at missing object layering"
+        );
+    }
 }
