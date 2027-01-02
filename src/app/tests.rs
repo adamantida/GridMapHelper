@@ -2762,6 +2762,100 @@ fn tabs_create_open_activate_and_deduplicate_paths() {
 }
 
 #[test]
+fn tabs_path_identity_uses_canonical_and_case_rules_for_find_by_path_and_find_open_tab() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("atlas.gridmap");
+    std::fs::write(&file, b"placeholder").expect("file must be written");
+    let dot = dir.path().join(".").join("atlas.gridmap");
+    let mut tabs = TabSet::new();
+    let opened = tabs.open_project(
+        sample_project(),
+        AssetStore::default(),
+        file.clone(),
+        FileFormat::V1Json,
+    );
+
+    // Единое правило идентичности: точный путь и `.\`-вариант находят одну вкладку.
+    assert_eq!(tabs.find_by_path(&file), Some(opened));
+    assert_eq!(tabs.find_by_path(&dot), Some(opened));
+    assert_eq!(find_open_tab(&tabs, &file), Some(opened));
+    assert_eq!(find_open_tab(&tabs, &dot), Some(opened));
+
+    // Повторное открытие через `.\` активирует существующую вкладку, не создаёт
+    // вторую и не меняет её формат, путь или данные проекта.
+    let blank = tabs.new_tab();
+    assert_eq!(tabs.active_id(), Some(blank));
+    let mut replacement = sample_project();
+    replacement.title = "Другой проект".to_owned();
+    let again = tabs.open_project(
+        replacement,
+        AssetStore::default(),
+        dot.clone(),
+        FileFormat::V2Cbor,
+    );
+    assert_eq!(again, opened);
+    assert_eq!(tabs.len(), 2, "`dir\\.\\atlas.gridmap` must not add a tab");
+    assert_eq!(tabs.active_id(), Some(opened));
+    {
+        let tab = tabs.get(opened).expect("existing tab");
+        assert_eq!(tab.format, FileFormat::V1Json, "format must stay V1Json");
+        assert_eq!(
+            tab.current_path.as_deref(),
+            Some(file.as_path()),
+            "the stored path must not be replaced by the detour spelling"
+        );
+        assert_eq!(tab.project.title, "Земли Семи Ветров");
+        assert!(!tab.dirty());
+    }
+    assert_eq!(tabs.find_by_path(&dot), Some(opened));
+    assert_eq!(find_open_tab(&tabs, &dot), Some(opened));
+
+    #[cfg(windows)]
+    {
+        let upper = dir.path().join("ATLAS.GRIDMAP");
+        let mixed = dir.path().join("atlas.GRIDMAP");
+        assert_eq!(
+            tabs.find_by_path(&upper),
+            Some(opened),
+            "Windows lookup must be case-insensitive"
+        );
+        assert_eq!(find_open_tab(&tabs, &mixed), Some(opened));
+        assert!(tabs.activate(blank));
+        let reopened = tabs.open_project(
+            sample_project(),
+            AssetStore::default(),
+            upper,
+            FileFormat::V2Cbor,
+        );
+        assert_eq!(reopened, opened);
+        assert_eq!(tabs.len(), 2, "case variant must not add a tab on Windows");
+        assert_eq!(tabs.active_id(), Some(opened));
+        let tab = tabs.get(opened).expect("existing tab");
+        assert_eq!(tab.format, FileFormat::V1Json);
+        assert_eq!(tab.current_path.as_deref(), Some(file.as_path()));
+    }
+
+    // Другой файл в той же папке не считается тем же путём и открывается новой вкладкой.
+    let other = dir.path().join("other.gridmap");
+    assert_eq!(tabs.find_by_path(&other), None);
+    assert_eq!(find_open_tab(&tabs, &other), None);
+    let other_tab = tabs.open_project(
+        sample_project(),
+        AssetStore::default(),
+        other.clone(),
+        FileFormat::V2Cbor,
+    );
+    assert_ne!(other_tab, opened);
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(
+        tabs.get(other_tab).expect("other tab").format,
+        FileFormat::V2Cbor
+    );
+    assert_eq!(find_open_tab(&tabs, &other), Some(other_tab));
+    assert_eq!(tabs.find_by_path(&file), Some(opened));
+}
+
+#[test]
 fn tabs_close_dirty_tabs_with_confirmation_and_list_dirty_titles() {
     let mut tabs = TabSet::new();
     let t1 = tabs.new_tab();

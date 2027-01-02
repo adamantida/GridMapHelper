@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, Vec2};
 use gridmap_helper::app::{
-    AppUiState, AtlasTab, GlobalShortcuts, GridMapApp, RecoveryManager, SaveState, Selection,
-    TabId, TabSet, ToastKind, set_location_title, set_project_title,
+    AppUiState, AtlasTab, GlobalShortcuts, GridMapApp, RecoveryManager, SaveState, SavedModalSizes,
+    Selection, TabId, TabSet, ToastKind, set_location_title, set_project_title,
 };
 use gridmap_helper::assets::{AssetStatus, AssetStore, encode_data_url, insert_image_from_bytes};
 use gridmap_helper::model::*;
@@ -20,9 +20,10 @@ use gridmap_helper::persistence::{
 };
 use gridmap_helper::ui::save_dialog::{MAX_SAVE_NAME_CHARS, SavePathError};
 use gridmap_helper::ui::{
-    ChromeAction, SaveDialogAction, SaveDialogError, SaveDialogState, SaveMode, SavePurpose,
-    SaveTarget, check_convert_target, convert_default_file_name, needs_overwrite, plan_save,
-    plan_save_for_tabs, show_save_dialog, window_chrome,
+    ChromeAction, SaveDialogAction, SaveDialogError, SaveDialogState, SaveError, SaveMode,
+    SavePurpose, SaveTarget, check_convert_target, convert_default_file_name, needs_overwrite,
+    plan_save, plan_save_for_tabs, restore_modal_sizes, show_save_dialog, validate_save_name,
+    window_chrome,
 };
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use tempfile::tempdir;
@@ -915,9 +916,10 @@ fn convert_default_file_name_is_unique_and_keeps_stem() {
     let long_path = folder.join(format!("{long_name}.gridmap"));
     fs::write(&long_path, "x").expect("existing long -v2");
     let next_long = convert_default_file_name(folder, Path::new(&long_stem));
-    assert_eq!(
-        next_long.chars().count().min(MAX_SAVE_NAME_CHARS),
-        MAX_SAVE_NAME_CHARS
+    assert_eq!(next_long.chars().count(), MAX_SAVE_NAME_CHARS);
+    assert!(
+        validate_save_name(&next_long).is_ok(),
+        "long unique conversion name must pass validate_save_name: {next_long:?}"
     );
     assert!(next_long.ends_with("-v2-2"));
     assert_ne!(next_long, long_name);
@@ -1256,15 +1258,17 @@ fn app_handle_save_action_conversion_rejects_source_and_path_open_elsewhere() {
 // Отрисовка окна конвертации (headless)
 // ----------------------------------------------------------------------
 
-fn dialog_frame(
+fn dialog_frame_sized(
     ctx: &Context,
     state: &mut SaveDialogState,
     tab: &mut AtlasTab,
+    width: f32,
+    height: f32,
 ) -> (SaveDialogAction, Vec<String>) {
-    let _ = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+    let _ = run_ui_frame(ctx, screen_input_size(width, height), |ui| {
         show_save_dialog(ui.ctx(), state, tab)
     });
-    let (action, shapes) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+    let (action, shapes) = run_ui_frame(ctx, screen_input_size(width, height), |ui| {
         show_save_dialog(ui.ctx(), state, tab)
     });
     let texts = text_positions(&shapes)
@@ -1274,16 +1278,26 @@ fn dialog_frame(
     (action, texts)
 }
 
-fn click_dialog_label(
+fn dialog_frame(
     ctx: &Context,
     state: &mut SaveDialogState,
     tab: &mut AtlasTab,
+) -> (SaveDialogAction, Vec<String>) {
+    dialog_frame_sized(ctx, state, tab, 1440.0, 1400.0)
+}
+
+fn click_dialog_label_sized(
+    ctx: &Context,
+    state: &mut SaveDialogState,
+    tab: &mut AtlasTab,
+    width: f32,
+    height: f32,
     label: &str,
 ) -> SaveDialogAction {
-    let _ = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+    let _ = run_ui_frame(ctx, screen_input_size(width, height), |ui| {
         show_save_dialog(ui.ctx(), state, tab)
     });
-    let (_, shapes) = run_ui_frame(ctx, screen_input_size(1440.0, 1400.0), |ui| {
+    let (_, shapes) = run_ui_frame(ctx, screen_input_size(width, height), |ui| {
         show_save_dialog(ui.ctx(), state, tab)
     });
     let target = text_positions(&shapes)
@@ -1292,7 +1306,7 @@ fn click_dialog_label(
         .map(|(_, pos, size)| pos + size * 0.5)
         .unwrap_or_else(|| panic!("save dialog must paint «{label}»"));
     let now = ctx.input(|input| input.time);
-    let mut press = screen_input_size(1440.0, 1400.0);
+    let mut press = screen_input_size(width, height);
     press.time = Some(now + 1.0);
     press.events = vec![Event::PointerMoved(target), pointer_button(target, true)];
     let (press_action, _) = run_ui_frame(ctx, press, |ui| show_save_dialog(ui.ctx(), state, tab));
@@ -1301,11 +1315,20 @@ fn click_dialog_label(
         SaveDialogAction::None,
         "press alone must not complete «{label}»"
     );
-    let mut release = screen_input_size(1440.0, 1400.0);
+    let mut release = screen_input_size(width, height);
     release.time = Some(now + 1.05);
     release.events = vec![pointer_button(target, false)];
     let (action, _) = run_ui_frame(ctx, release, |ui| show_save_dialog(ui.ctx(), state, tab));
     action
+}
+
+fn click_dialog_label(
+    ctx: &Context,
+    state: &mut SaveDialogState,
+    tab: &mut AtlasTab,
+    label: &str,
+) -> SaveDialogAction {
+    click_dialog_label_sized(ctx, state, tab, 1440.0, 1400.0, label)
 }
 
 fn key_event(key: Key, modifiers: Modifiers) -> Event {
@@ -1843,9 +1866,24 @@ fn conversion_write_error_and_unavailable_folder_keep_dialog_tab_and_source_and_
         app.save_dialog
             .error
             .as_deref()
-            .is_some_and(|message| message.starts_with("Не удалось сохранить атлас:")),
+            .is_some_and(|message| message.starts_with("Не удалось перевести атлас в формат CBOR:")),
         "inline write error expected, got {:?}",
         app.save_dialog.error
+    );
+    assert!(
+        app.save_dialog
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("blocked.gridmap")),
+        "conversion write error must include the underlying write reason, got {:?}",
+        app.save_dialog.error
+    );
+    assert!(
+        !app.save_dialog
+            .error
+            .as_deref()
+            .is_some_and(|message| message.starts_with("Не удалось сохранить атлас:")),
+        "conversion write error must use the conversion prefix"
     );
     assert!(!app.save_dialog.overwrite_pending);
     assert!(blocked.is_dir());
@@ -1917,4 +1955,288 @@ fn conversion_write_error_and_unavailable_folder_keep_dialog_tab_and_source_and_
         read_all(dir.path()),
         vec!["atlas.gridmap", "blocked.gridmap", "recovery"]
     );
+}
+
+#[test]
+fn save_error_message_for_uses_purpose_specific_prefix() {
+    let error = SaveError::Write("диск недоступен".to_owned());
+    let save = error.message_for(SavePurpose::Save);
+    let convert = error.message_for(SavePurpose::ConvertV1ToCbor);
+    assert_eq!(save, "Не удалось сохранить атлас: диск недоступен");
+    assert_eq!(
+        convert,
+        "Не удалось перевести атлас в формат CBOR: диск недоступен"
+    );
+    assert_eq!(error.message(), save);
+    assert_eq!(
+        error.to_string(),
+        save,
+        "Display keeps the ordinary save wording"
+    );
+    assert_eq!(error.message_for(SavePurpose::default()), save);
+    assert_eq!(SavePurpose::default(), SavePurpose::Save);
+    assert_ne!(save, convert);
+}
+
+fn rect_inside(inner: Rect, outer: Rect, tolerance: f32) -> bool {
+    inner.min.x >= outer.min.x - tolerance
+        && inner.min.y >= outer.min.y - tolerance
+        && inner.max.x <= outer.max.x + tolerance
+        && inner.max.y <= outer.max.y + tolerance
+}
+
+#[test]
+fn conversion_dialog_warning_and_primary_stay_inside_modal_at_minimum_size() {
+    let ctx = headless_ctx();
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("atlas.gridmap");
+    write_v1_fixture(&source, "Минимальный размер");
+    let (project, _) = conversion_fixture("Минимальный размер");
+    let mut tab = AtlasTab::with_project_format(TabId::new(21), project, FileFormat::V1Json);
+    tab.current_path = Some(source.clone());
+    let mut state = SaveDialogState::default();
+    state.open_convert_for(&tab, &[dir.path().to_path_buf()], None);
+    restore_modal_sizes(
+        &ctx,
+        &SavedModalSizes {
+            save_dialog: Some([420.0, 320.0]),
+            ..SavedModalSizes::default()
+        },
+    );
+
+    // Минимальное окно 1100×700 и минимальный сохранённый размер модалки 420×320.
+    let _ = run_ui_frame(&ctx, screen_input_size(1100.0, 700.0), |ui| {
+        show_save_dialog(ui.ctx(), &mut state, &mut tab)
+    });
+    let (action, shapes) = run_ui_frame(&ctx, screen_input_size(1100.0, 700.0), |ui| {
+        show_save_dialog(ui.ctx(), &mut state, &mut tab)
+    });
+    assert_eq!(action, SaveDialogAction::None);
+    let modal = ctx
+        .memory(|memory| memory.area_rect(egui::Id::unique("gridmap_save_dialog")))
+        .expect("save dialog must expose its modal area rect");
+    let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 700.0));
+    assert!(
+        rect_inside(modal, window, 1.0),
+        "modal {modal:?} must fit inside the 1100×700 window"
+    );
+    assert!(
+        modal.width() >= 420.0 - 1.0 && modal.height() >= 320.0 - 1.0,
+        "modal must respect its 420×320 minimum, got {modal:?}"
+    );
+    let texts = text_positions(&shapes);
+    let find_rect = |predicate: &dyn Fn(&str) -> bool| -> Rect {
+        let (_, pos, size) = texts
+            .iter()
+            .find(|(text, _, _)| predicate(text))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected conversion dialog text must be painted at minimum size: {:?}",
+                    texts.iter().map(|(text, _, _)| text).collect::<Vec<_>>()
+                )
+            });
+        Rect::from_min_size(*pos, *size)
+    };
+    let warning = find_rect(&|text| text.contains("Исходный файл v1 останется без изменений"));
+    let primary = find_rect(&|text| text == "Перевести в CBOR");
+    let cancel = find_rect(&|text| text == "Отмена");
+    for (name, rect) in [
+        ("conversion warning", warning),
+        ("«Перевести в CBOR» button", primary),
+        ("«Отмена» button", cancel),
+    ] {
+        assert!(
+            rect.width() > 0.0 && rect.height() > 0.0,
+            "{name} must have a non-zero painted rect: {rect:?}"
+        );
+        assert!(
+            rect_inside(rect, modal, 1.0),
+            "{name} {rect:?} must stay inside the modal bounds {modal:?}"
+        );
+        assert!(
+            rect_inside(rect, window, 0.0),
+            "{name} {rect:?} must stay inside the window {window:?}"
+        );
+    }
+    assert!(state.open);
+    assert!(!dir.path().join("atlas-v2.gridmap").exists());
+
+    // Кнопка остаётся кликабельной на минимальном размере и возвращает план V2Cbor.
+    let action = click_dialog_label_sized(
+        &ctx,
+        &mut state,
+        &mut tab,
+        1100.0,
+        700.0,
+        "Перевести в CBOR",
+    );
+    match action {
+        SaveDialogAction::Save { target, .. } => {
+            assert_eq!(target.path, dir.path().join("atlas-v2.gridmap"));
+            assert_eq!(target.mode, SaveMode::NewFile);
+            assert_eq!(target.format, FileFormat::V2Cbor);
+        }
+        other => panic!("expected Save action at minimum size, got {other:?}"),
+    }
+    assert!(!dir.path().join("atlas-v2.gridmap").exists());
+}
+
+#[test]
+fn conversion_dialog_inline_errors_clear_on_edit_and_allow_retry() {
+    let ctx = headless_ctx();
+    let dir = tempdir().expect("tempdir");
+    let source = dir.path().join("atlas.gridmap");
+    write_v1_fixture(&source, "Сброс ошибок");
+    let choose_me = dir.path().join("choose_me");
+    fs::create_dir(&choose_me).expect("recent folder must be created");
+    let existing = dir.path().join("existing.gridmap");
+    fs::write(&existing, "keep-me").expect("existing target must be written");
+    let (project, _) = conversion_fixture("Сброс ошибок");
+    let mut tab = AtlasTab::with_project_format(TabId::new(22), project, FileFormat::V1Json);
+    tab.current_path = Some(source.clone());
+    let mut state = SaveDialogState::default();
+    state.open_convert_for(&tab, &[choose_me.clone(), dir.path().to_path_buf()], None);
+    assert_eq!(state.folder.as_deref(), Some(dir.path()));
+    assert_eq!(state.file_name, "atlas-v2");
+    // Высокая модалка, чтобы поля названия/имени оставались видимыми и при
+    // закреплённом блоке подтверждения перезаписи.
+    restore_modal_sizes(
+        &ctx,
+        &SavedModalSizes {
+            save_dialog: Some([760.0, 900.0]),
+            ..SavedModalSizes::default()
+        },
+    );
+
+    // Inline-ошибка «цель совпадает с исходником» сбрасывается правкой названия.
+    state.file_name = "atlas".to_owned();
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    assert_eq!(action, SaveDialogAction::None);
+    assert_eq!(
+        state.error.as_deref(),
+        Some(
+            SaveDialogError::TargetIsSource(source.clone())
+                .message()
+                .as_str()
+        )
+    );
+    assert!(state.open);
+    assert!(!state.overwrite_pending);
+    type_dialog_field(&ctx, &mut state, &mut tab, "Сброс ошибок", "Новое название");
+    assert_eq!(state.title, "Новое название");
+    assert_eq!(
+        state.file_name, "atlas",
+        "conversion name must not be rebuilt from the title"
+    );
+    assert_eq!(state.error, None, "title edit must clear inline error");
+    assert!(!state.overwrite_pending);
+
+    // Повторная попытка с тем же именем снова упирается в исходник, правка имени чистит ошибку.
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    assert_eq!(action, SaveDialogAction::None);
+    assert!(state.error.is_some());
+    type_dialog_field(&ctx, &mut state, &mut tab, "atlas", "atlas-v2");
+    assert_eq!(state.file_name, "atlas-v2");
+    assert_eq!(state.error, None, "file name edit must clear inline error");
+    assert!(!state.overwrite_pending);
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    match action {
+        SaveDialogAction::Save { target, .. } => {
+            assert_eq!(target.path, dir.path().join("atlas-v2.gridmap"));
+            assert_eq!(target.format, FileFormat::V2Cbor);
+        }
+        other => panic!("retry after fixing the name must return Save, got {other:?}"),
+    }
+    assert!(!dir.path().join("atlas-v2.gridmap").exists());
+
+    // Ошибка недоступной папки сбрасывается выбором другой папки (чип recent).
+    state.folder = Some(dir.path().join("missing-folder"));
+    state.error = None;
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    assert_eq!(action, SaveDialogAction::None);
+    let missing = dir.path().join("missing-folder");
+    let expected = SavePathError::FolderUnavailable(missing.clone()).message();
+    assert_eq!(state.error.as_deref(), Some(expected.as_str()));
+    assert!(state.open);
+    assert!(!state.overwrite_pending);
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "choose_me");
+    assert_eq!(action, SaveDialogAction::None);
+    assert_eq!(state.folder.as_deref(), Some(choose_me.as_path()));
+    assert_eq!(state.error, None, "folder change must clear inline error");
+    assert!(!state.overwrite_pending);
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    match action {
+        SaveDialogAction::Save { target, .. } => {
+            assert_eq!(target.path, choose_me.join("atlas-v2.gridmap"));
+            assert_eq!(target.format, FileFormat::V2Cbor);
+        }
+        other => panic!("retry after choosing a valid folder must return Save, got {other:?}"),
+    }
+    assert!(!choose_me.join("atlas-v2.gridmap").exists());
+
+    // Подтверждение перезаписи: правка названия, папки и имени снимает overwrite_pending.
+    state.folder = Some(dir.path().to_path_buf());
+    state.file_name = "existing".to_owned();
+    state.error = None;
+    state.overwrite_pending = false;
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    assert_eq!(action, SaveDialogAction::None);
+    assert!(state.overwrite_pending);
+    assert_eq!(state.error, None);
+    type_dialog_field(
+        &ctx,
+        &mut state,
+        &mut tab,
+        "Новое название",
+        "Ещё одно название",
+    );
+    assert_eq!(state.title, "Ещё одно название");
+    assert_eq!(state.error, None);
+    assert!(
+        !state.overwrite_pending,
+        "title edit must reset pending overwrite confirmation"
+    );
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    assert_eq!(action, SaveDialogAction::None);
+    assert!(state.overwrite_pending, "existing target must ask again");
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "choose_me");
+    assert_eq!(action, SaveDialogAction::None);
+    assert_eq!(state.folder.as_deref(), Some(choose_me.as_path()));
+    assert_eq!(state.error, None);
+    assert!(
+        !state.overwrite_pending,
+        "folder change must reset pending overwrite confirmation"
+    );
+    state.folder = Some(dir.path().to_path_buf());
+    state.file_name = "existing".to_owned();
+    state.error = None;
+    state.overwrite_pending = false;
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    assert_eq!(action, SaveDialogAction::None);
+    assert!(state.overwrite_pending);
+    type_dialog_field(&ctx, &mut state, &mut tab, "existing", "fresh-name");
+    assert_eq!(state.file_name, "fresh-name");
+    assert_eq!(state.error, None);
+    assert!(
+        !state.overwrite_pending,
+        "file name edit must reset pending overwrite confirmation"
+    );
+    let action = click_dialog_label(&ctx, &mut state, &mut tab, "Перевести в CBOR");
+    match action {
+        SaveDialogAction::Save { target, title, .. } => {
+            assert_eq!(target.path, dir.path().join("fresh-name.gridmap"));
+            assert_eq!(target.mode, SaveMode::NewFile);
+            assert_eq!(target.format, FileFormat::V2Cbor);
+            assert_eq!(title, "Ещё одно название");
+        }
+        other => panic!("retry with fresh name must return Save, got {other:?}"),
+    }
+    assert_eq!(
+        fs::read_to_string(&existing).expect("existing target readable"),
+        "keep-me",
+        "dialog must not overwrite existing file before App handles the action"
+    );
+    assert!(!dir.path().join("fresh-name.gridmap").exists());
+    assert_eq!(tab.current_path.as_deref(), Some(source.as_path()));
+    assert_eq!(tab.format, FileFormat::V1Json);
 }

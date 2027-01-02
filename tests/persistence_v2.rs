@@ -891,6 +891,77 @@ fn v2_avif_ready_asset_is_saved_as_avif_bytes_with_derived_id_and_reloads_ready(
             .bytes,
         avif
     );
+
+    // read -> write -> read: уже прочитанный AVIF-ассет остаётся каноничным и Ready.
+    let second_path = dir.path().join("avif-v2-rewrite.gridmap");
+    write_project_file(
+        &second_path,
+        &loaded.project,
+        &loaded.assets,
+        loaded.viewport,
+        FileFormat::V2Cbor,
+    )
+    .expect("re-read AVIF project must write again");
+    let second_raw = fs::read(&second_path).expect("rewritten AVIF file must be readable");
+    let second_root = decode_cbor_root(&second_raw);
+    let second_map = second_root.as_map().expect("root map");
+    let second_assets = cbor_map_get(second_map, "assets")
+        .as_array()
+        .expect("assets array");
+    assert_eq!(second_assets.len(), 1);
+    let second_asset = second_assets[0].as_map().expect("asset map");
+    assert_eq!(
+        cbor_map_get(second_asset, "data")
+            .as_bytes()
+            .expect("asset bytes"),
+        &avif,
+        "rewriting a loaded AVIF asset must keep the same AVIF bytes"
+    );
+    assert_eq!(
+        cbor_map_get(second_asset, "id").as_text(),
+        Some(expected_id.as_str())
+    );
+    assert_eq!(
+        cbor_map_get(second_asset, "sha256").as_text(),
+        Some(content_hash(&avif).as_str())
+    );
+    assert_eq!(
+        cbor_map_get(second_asset, "mediaType").as_text(),
+        Some("image/avif")
+    );
+    let second_nodes = cbor_map_get(
+        cbor_map_get(second_map, "project")
+            .as_map()
+            .expect("project map"),
+        "nodes",
+    )
+    .as_array()
+    .expect("nodes array");
+    assert_eq!(
+        cbor_map_get(second_nodes[0].as_map().expect("node map"), "imageId").as_text(),
+        Some(expected_id.as_str()),
+        "rewritten node must keep the canonical AVIF imageId"
+    );
+    let loaded_again = read_project_file(&second_path).expect("rewritten AVIF must load");
+    assert_eq!(loaded_again.format, FileFormat::V2Cbor);
+    assert_eq!(loaded_again.project, loaded.project);
+    assert_eq!(loaded_again.assets, loaded.assets);
+    assert_eq!(loaded_again.viewport, viewport);
+    let again_asset = loaded_again
+        .assets
+        .get(&expected_id)
+        .expect("AVIF asset must still be loaded");
+    assert_eq!(again_asset.id, expected_id);
+    assert_eq!(again_asset.status, AssetStatus::Ready);
+    assert_eq!(again_asset.content_hash, content_hash(&avif));
+    assert_eq!(
+        again_asset.avif_data_url.as_deref(),
+        Some(avif_url.as_str())
+    );
+    assert_eq!(again_asset.original_data_url, avif_url);
+    assert_eq!((again_asset.width, again_asset.height), (16, 16));
+    assert_ne!(loaded_again.project.locations[0].image, original_id);
+    assert_eq!(loaded_again.project.locations[0].image, expected_id);
 }
 
 #[test]
@@ -1498,6 +1569,255 @@ fn v2_validation_rejects_asset_hash_id_media_type_size_mismatches_and_unused_ass
     let error = validate_project_file_v2(&duplicate_node).expect_err("duplicate node must fail");
     assert!(
         matches!(&error, LoadError::DuplicateId { entity, id } if *entity == "nodes" && id == "loc-pass"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn v2_decode_rejects_deeply_nested_garbage_and_random_cbor_without_panic() {
+    let mut nested_after_magic = FORMAT_MAGIC.to_vec();
+    nested_after_magic.extend(std::iter::repeat_n(0x81, 300)); // CBOR arrays of length 1
+    nested_after_magic.push(0x00); // integer 0 at the innermost level
+    let error = ProjectFileV2::decode(&nested_after_magic)
+        .expect_err("300 nested arrays after magic must be rejected");
+    assert!(matches!(error, LoadError::CborDecode(_)), "{error:?}");
+    assert!(error.to_string().contains("CBOR"));
+    let dir = tempdir().expect("tempdir");
+    let nested_path = dir.path().join("nested.gridmap");
+    fs::write(&nested_path, &nested_after_magic).expect("write nested file");
+    let error = read_project_file(&nested_path).expect_err("nested file must be rejected");
+    assert!(matches!(error, LoadError::CborDecode(_)), "{error:?}");
+
+    // Глубокая вложенность внутри корректного корневого конверта (поле assets)
+    // тоже отклоняется типизированной ошибкой без паники.
+    let mut nested = CborValue::Null;
+    for _ in 0..300 {
+        nested = CborValue::Array(vec![nested]);
+    }
+    let root = CborValue::Map(vec![
+        (
+            CborValue::Text("format".to_owned()),
+            CborValue::Text(FORMAT_ID.to_owned()),
+        ),
+        (
+            CborValue::Text("version".to_owned()),
+            CborValue::Integer(2_u64.into()),
+        ),
+        (
+            CborValue::Text("savedAt".to_owned()),
+            CborValue::Text("2027-01-01T00:00:00Z".to_owned()),
+        ),
+        (
+            CborValue::Text("project".to_owned()),
+            CborValue::Map(vec![
+                (
+                    CborValue::Text("title".to_owned()),
+                    CborValue::Text("Nested".to_owned()),
+                ),
+                (
+                    CborValue::Text("groups".to_owned()),
+                    CborValue::Array(Vec::new()),
+                ),
+                (
+                    CborValue::Text("nodes".to_owned()),
+                    CborValue::Array(Vec::new()),
+                ),
+                (
+                    CborValue::Text("roads".to_owned()),
+                    CborValue::Array(Vec::new()),
+                ),
+                (
+                    CborValue::Text("notes".to_owned()),
+                    CborValue::Array(Vec::new()),
+                ),
+            ]),
+        ),
+        (CborValue::Text("assets".to_owned()), nested),
+    ]);
+    let mut nested_in_envelope = FORMAT_MAGIC.to_vec();
+    ciborium::ser::into_writer(&root, &mut nested_in_envelope).expect("encode nested envelope");
+    let error = ProjectFileV2::decode(&nested_in_envelope).expect_err("nested assets must fail");
+    assert!(matches!(error, LoadError::CborDecode(_)), "{error:?}");
+
+    // Мусорные/случайные/оборванные последовательности после magic.
+    for (index, garbage) in [
+        vec![0xFF_u8],
+        vec![0xFF, 0xFF, 0xFF, 0xFF],
+        vec![0x00],
+        vec![0xDE, 0xAD, 0xBE, 0xEF],
+        vec![0x9F, 0x81],
+        vec![0xA0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bytes = FORMAT_MAGIC.to_vec();
+        bytes.extend_from_slice(&garbage);
+        let error = ProjectFileV2::decode(&bytes).expect_err("garbage CBOR must be rejected");
+        assert!(
+            matches!(error, LoadError::CborDecode(_)),
+            "garbage {garbage:?}: {error:?}"
+        );
+        let path = dir.path().join(format!("garbage-{index}.gridmap"));
+        fs::write(&path, &bytes).expect("write garbage file");
+        let error = read_project_file(&path).expect_err("garbage file must be rejected");
+        assert!(
+            matches!(error, LoadError::CborDecode(_)),
+            "garbage {garbage:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn encode_project_file_matches_write_bytes_for_v1_and_v2_and_reports_errors() {
+    let fixture = rich_fixture();
+    let dir = tempdir().expect("tempdir");
+    let formats = [FileFormat::V1Json, FileFormat::V2Cbor];
+    for format in formats {
+        let mut matched = false;
+        let mut mismatch = String::new();
+        for attempt in 0..4_u8 {
+            let encoded = encode_project_file(
+                &fixture.project,
+                &fixture.assets,
+                Some(fixture.viewport),
+                format,
+            )
+            .expect("encode_project_file must succeed");
+            let parsed = DateTime::parse_from_rfc3339(&encoded.saved_at)
+                .expect("encoded saved_at must be RFC3339");
+            assert_eq!(parsed.offset().local_minus_utc(), 0, "savedAt must be UTC");
+            assert!(encoded.saved_at.ends_with('Z'));
+            assert!(!encoded.bytes.is_empty());
+            match format {
+                FileFormat::V1Json => {
+                    assert!(!encoded.bytes.starts_with(FORMAT_MAGIC));
+                    assert!(encoded.bytes.ends_with(b"\n"));
+                    let dto: ProjectFile =
+                        serde_json::from_slice(&encoded.bytes).expect("encoded v1 JSON must parse");
+                    assert_eq!(dto.saved_at, encoded.saved_at);
+                    assert_eq!(dto.format, FORMAT_ID);
+                    assert_eq!(dto.version, FORMAT_VERSION_V1);
+                    validate_project_file(&dto).expect("encoded v1 must validate");
+                }
+                FileFormat::V2Cbor => {
+                    assert!(encoded.bytes.starts_with(FORMAT_MAGIC));
+                    let dto =
+                        ProjectFileV2::decode(&encoded.bytes).expect("encoded v2 CBOR must decode");
+                    assert_eq!(dto.saved_at, encoded.saved_at);
+                    assert_eq!(dto.format, FORMAT_ID);
+                    assert_eq!(dto.version, FORMAT_VERSION_V2);
+                    validate_project_file_v2(&dto).expect("encoded v2 must validate");
+                }
+            }
+            let path = dir
+                .path()
+                .join(format!("encode-{format:?}-{attempt}.gridmap"));
+            write_project_file(
+                &path,
+                &fixture.project,
+                &fixture.assets,
+                Some(fixture.viewport),
+                format,
+            )
+            .expect("write_project_file must succeed");
+            let written = fs::read(&path).expect("written file must be readable");
+            if written == encoded.bytes {
+                matched = true;
+                break;
+            }
+            mismatch = format!(
+                "encoded savedAt {} did not match written bytes (attempt {attempt})",
+                encoded.saved_at
+            );
+        }
+        assert!(
+            matched,
+            "encode_project_file bytes must match write_project_file for {format:?}: {mismatch}"
+        );
+
+        let encoded = encode_project_file(
+            &fixture.project,
+            &fixture.assets,
+            Some(fixture.viewport),
+            format,
+        )
+        .expect("encode again");
+        let direct_path = dir.path().join(format!("direct-{format:?}.gridmap"));
+        fs::write(&direct_path, &encoded.bytes).expect("write encoded bytes directly");
+        let loaded = read_project_file(&direct_path).expect("encoded bytes must load");
+        assert_eq!(loaded.format, format);
+        assert_eq!(loaded.project, fixture.project);
+        assert_eq!(loaded.assets, fixture.assets);
+        assert_eq!(loaded.viewport, Some(fixture.viewport));
+        assert_eq!(loaded.saved_at, encoded.saved_at);
+    }
+
+    let empty_assets = AssetStore::default();
+    for format in formats {
+        let error = encode_project_file(&fixture.project, &empty_assets, None, format)
+            .expect_err("missing assets must fail encode_project_file");
+        assert!(
+            matches!(&error, LoadError::MissingAsset { location_id, .. } if location_id == "loc-pass"),
+            "{format:?}: {error:?}"
+        );
+        let mut long_title = fixture.project.clone();
+        long_title.title = "я".repeat(MAX_TITLE_CHARS + 1);
+        let error = encode_project_file(&long_title, &fixture.assets, None, format)
+            .expect_err("too long title must fail encode_project_file");
+        assert!(
+            matches!(&error, LoadError::TextTooLong { field, .. } if *field == "project.title"),
+            "{format:?}: {error:?}"
+        );
+        let mut cyclic = fixture.project.clone();
+        let root_pos = cyclic
+            .groups
+            .iter()
+            .position(|group| group.id == GroupId::from("grp-root"))
+            .expect("grp-root exists");
+        cyclic.groups[root_pos].parent_id = Some(GroupId::from("grp-grand"));
+        let error = encode_project_file(&cyclic, &fixture.assets, None, format)
+            .expect_err("group cycle must fail encode_project_file");
+        assert!(
+            matches!(&error, LoadError::InvalidGroupParent { reason, .. } if reason.contains("цикл")),
+            "{format:?}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn v2_validation_rejects_too_many_assets_before_hash_checks() {
+    let fixture = rich_fixture();
+    let mut file = dto_v2(&fixture.project, &fixture.assets, Some(fixture.viewport));
+    file.assets = (0..=MAX_LOCATIONS)
+        .map(|index| AssetDto {
+            id: AssetId::from(format!("asset-dummy-{index}")),
+            sha256: format!("definitely-not-a-sha256-{index}"),
+            media_type: "image/png".to_owned(),
+            data: vec![0],
+        })
+        .collect();
+    assert_eq!(file.assets.len(), MAX_LOCATIONS + 1);
+    let error = validate_project_file_v2(&file).expect_err("too many assets must fail");
+    assert!(
+        matches!(
+            &error,
+            LoadError::TooManyItems { field, found, max }
+                if *field == "assets" && *found == MAX_LOCATIONS + 1 && *max == MAX_LOCATIONS
+        ),
+        "asset count check must run before hashes/ids: {error:?}"
+    );
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("too-many-assets.gridmap");
+    fs::write(&path, file.encode().expect("encode too-many-assets DTO"))
+        .expect("write too-many-assets file");
+    let error = read_project_file(&path).expect_err("too many assets file must fail");
+    assert!(
+        matches!(
+            &error,
+            LoadError::TooManyItems { field, found, max }
+                if *field == "assets" && *found == MAX_LOCATIONS + 1 && *max == MAX_LOCATIONS
+        ),
         "{error:?}"
     );
 }
