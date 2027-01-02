@@ -31,6 +31,16 @@ pub enum FileFormat {
     V2Cbor,
 }
 
+/// Результат канонического кодирования проекта в байты `.gridmap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedProjectFile {
+    /// Полные байты файла: v1 — pretty JSON с завершающим `\n`, v2 — сигнатура
+    /// `GRIDMAP\0` и один CBOR-элемент.
+    pub bytes: Vec<u8>,
+    /// Время записи `savedAt` (RFC3339 UTC), попавшее в байты.
+    pub saved_at: String,
+}
+
 /// Читает и валидирует `.gridmap`: по сигнатуре `GRIDMAP\0` выбирает CBOR v2,
 /// иначе читает JSON v1. Ассеты регистрируются в `AssetStore` без декодирования
 /// пикселей.
@@ -52,12 +62,47 @@ pub fn read_project_file(path: impl AsRef<Path>) -> Result<LoadedProject, LoadEr
     }
 }
 
+/// Собирает DTO выбранного формата, валидирует его до записи и кодирует проект
+/// в байты `.gridmap`; `savedAt` обновляется.
+///
+/// Единый владелец канонической сериализации для записи файлов и снимков recovery:
+/// v1 — pretty JSON с завершающим `\n`, v2 — сигнатура `GRIDMAP\0` и один
+/// CBOR-элемент.
+pub fn encode_project_file(
+    project: &Project,
+    assets: &AssetStore,
+    viewport: Option<Viewport>,
+    format: FileFormat,
+) -> Result<EncodedProjectFile, LoadError> {
+    match format {
+        FileFormat::V1Json => {
+            let file = ProjectFile::from_domain(project, assets, viewport)?;
+            validate_project_file(&file)?;
+            let saved_at = file.saved_at.clone();
+            let mut json = serde_json::to_string_pretty(&file)?;
+            json.push('\n');
+            Ok(EncodedProjectFile {
+                bytes: json.into_bytes(),
+                saved_at,
+            })
+        }
+        FileFormat::V2Cbor => {
+            let file = ProjectFileV2::from_domain(project, assets, viewport)?;
+            validate_project_file_v2(&file)?;
+            let saved_at = file.saved_at.clone();
+            Ok(EncodedProjectFile {
+                bytes: file.encode()?,
+                saved_at,
+            })
+        }
+    }
+}
+
 /// Записывает проект в `.gridmap` выбранного формата атомарно: временный файл
 /// рядом с целевым → `sync_all` → rename.
 ///
-/// `savedAt` обновляется; v1 пишет pretty JSON с завершающим `\n`, v2 — сигнатуру
-/// `GRIDMAP\0` и один CBOR-элемент. DTO собирается и проверяется до записи, поэтому
-/// при ошибке существующий файл не изменяется.
+/// Байты готовит [`encode_project_file`]: `savedAt` обновляется, DTO собирается
+/// и проверяется до записи, поэтому при ошибке существующий файл не изменяется.
 pub fn write_project_file(
     path: impl AsRef<Path>,
     project: &Project,
@@ -66,24 +111,11 @@ pub fn write_project_file(
     format: FileFormat,
 ) -> Result<(), LoadError> {
     let path = path.as_ref();
-    let bytes = match format {
-        FileFormat::V1Json => {
-            let file = ProjectFile::from_domain(project, assets, viewport)?;
-            validate_project_file(&file)?;
-            let mut json = serde_json::to_string_pretty(&file)?;
-            json.push('\n');
-            json.into_bytes()
-        }
-        FileFormat::V2Cbor => {
-            let file = ProjectFileV2::from_domain(project, assets, viewport)?;
-            validate_project_file_v2(&file)?;
-            file.encode()?
-        }
-    };
+    let encoded = encode_project_file(project, assets, viewport, format)?;
     if path.file_name().is_none() {
         return Err(LoadError::InvalidPath(path.to_path_buf()));
     }
-    write_file_atomic(path, &bytes).map_err(|source| LoadError::IoWrite {
+    write_file_atomic(path, &encoded.bytes).map_err(|source| LoadError::IoWrite {
         path: path.to_path_buf(),
         source,
     })
